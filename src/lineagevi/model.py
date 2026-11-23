@@ -119,6 +119,13 @@ class LineageVI:
         weights are free, which reconstructs expression better but makes the
         sign of each program arbitrary; programs are then oriented after
         training so that their weights sum to a positive value.
+    scale_genes
+        In the autoencoder, divide the total expression of every gene by its
+        standard deviation (default). All genes then weigh equally in the
+        reconstruction loss; without it a few highly expressed genes dominate
+        and most programs go unused. The velocity part of the model keeps
+        working on the abundances as given, and gene-level outputs are in the
+        units of the data.
     seed
         Seed for weight initialisation.
     device
@@ -149,6 +156,7 @@ class LineageVI:
         neighbors_key: str = "knn_indices",
         rate_init: str = "steady_state",
         positive_decoder: bool = True,
+        scale_genes: bool = True,
         seed: int = 0,
         device: str | torch.device | None = None,
     ):
@@ -185,6 +193,9 @@ class LineageVI:
             if names is not None and len(names) == mask.shape[1]
             else [f"GP_{i}" for i in range(mask.shape[1])]
         )
+        total = to_dense(adata.layers[unspliced_layer]) + to_dense(adata.layers[spliced_layer])
+        scale = total.std(axis=0) if scale_genes else np.ones(adata.n_vars)
+        scale = np.where(scale > 0, scale, 1.0).astype(np.float32)
         self.cluster_categories: list[str] | None = None
         if cluster_key is not None:
             self.cluster_categories = sorted(adata.obs[cluster_key].astype(str).unique())
@@ -202,6 +213,7 @@ class LineageVI:
             neighbors_key=neighbors_key,
             rate_init=rate_init,
             positive_decoder=positive_decoder,
+            scale_genes=scale_genes,
             seed=seed,
         )
         torch.manual_seed(seed)
@@ -213,6 +225,7 @@ class LineageVI:
             n_clusters=len(self.cluster_categories or ()),
             cluster_embedding_dim=cluster_embedding_dim,
             positive_decoder=positive_decoder,
+            gene_scale=torch.from_numpy(scale),
         ).to(self.device)
         self.module.eval()
         if rate_init == "steady_state":
@@ -220,6 +233,11 @@ class LineageVI:
             rates = [torch.from_numpy(r.astype(np.float32)) for r in steady_state_rates(u, s)]
             self.module.rate_decoder.set_initial_rates(*rates)
         self.history = pd.DataFrame()
+
+    @property
+    def gene_scale(self) -> np.ndarray:
+        """Per-gene factor by which total expression is divided inside the autoencoder."""
+        return self.module.gene_scale.cpu().numpy()
 
     def __repr__(self) -> str:
         clusters = len(self.cluster_categories or ())
@@ -238,7 +256,7 @@ class LineageVI:
         batch_size: int = 256,
         lr_vae: float = 1e-2,
         lr_velocity: float = 5e-3,
-        kl_weight: float = 0.5,
+        kl_weight: float = 1.0,
         kl_warmup_frac: float = 0.2,
         n_neighbors: int = 10,
         program_loss_weight: float = 0.0,
@@ -264,7 +282,10 @@ class LineageVI:
         lr_vae, lr_velocity
             Adam learning rates of the two regimes.
         kl_weight
-            Final weight of the KL term of the autoencoder loss.
+            Weight of the KL term relative to a standard variational
+            autoencoder with a unit-variance Gaussian likelihood on the
+            (scaled) genes: 1 is the standard objective, smaller values
+            regularise the latent space less.
         kl_warmup_frac
             Fraction of ``epochs_vae`` over which the KL weight rises linearly
             from zero to ``kl_weight``.
@@ -346,6 +367,10 @@ class LineageVI:
             genes, but zero has no special meaning and values can be negative.
         ``reconstruction``
             Decoded total expression.
+
+        Gene-level outputs are in the units of the data. Program-level
+        outputs, like the decoder weights, refer to genes scaled to unit
+        standard deviation (see ``scale_genes``).
         ``velocity``, ``velocity_u``
             Spliced and unspliced velocity per gene.
         ``velocity_gp``
@@ -421,7 +446,12 @@ class LineageVI:
         return programs
 
     def program_weights(self) -> pd.DataFrame:
-        """Decoder weights as a gene x program table (zero outside each program)."""
+        """Decoder weights as a gene x program table (zero outside each program).
+
+        A weight is the change in a gene's expression, in units of its standard
+        deviation, per unit of program activity, so weights are comparable
+        across genes.
+        """
         weights = self.module.decoder.weight.detach().cpu().numpy()
         return pd.DataFrame(weights, index=self.var_names, columns=self.program_names)
 
@@ -563,6 +593,83 @@ class LineageVI:
             self.adata.obs[key_added] = table["cosine_variance"].to_numpy()
         return table
 
+    def diagnostics(
+        self,
+        cluster_key: str | None = None,
+        transitions: Sequence[tuple[str, str]] | None = None,
+    ) -> pd.Series:
+        """One-call health check of a trained model, with the same numbers on every dataset.
+
+        Meant to replace judging a run by its stream plot or its training loss,
+        neither of which can tell a good model from a bad one.
+
+        Parameters
+        ----------
+        cluster_key, transitions
+            Optional column of ``adata.obs`` and known ``(source, target)``
+            cluster pairs. If given, the direction of velocity across those
+            transitions is added.
+
+        Returns
+        -------
+        ``programs_in_use``
+            Programs whose posterior is not at the prior. Few of many means
+            the latent space is over-regularised or the collection does not
+            fit the data.
+        ``median_gene_r2``, ``genes_r2_above_0.5``
+            How well the autoencoder explains individual genes.
+        ``steady_state_agreement``, ``cells_agreeing_with_steady_state``
+            Label-free direction check (see
+            :func:`lineagevi.metrics.steady_state_agreement`); values near -1
+            point to a time-reversed solution.
+        ``direction_mean``, ``direction_min``
+            Cross-boundary direction over the given transitions, and its
+            worst transition.
+        ``val_reconstruction``, ``val_velocity_loss``
+            Final validation losses, for comparison between runs on the same
+            data only.
+        """
+        from . import metrics
+
+        out = self.get_outputs()
+        u, s, _ = self._arrays(self.adata)
+        total = u + s
+        r2 = 1 - ((out["reconstruction"] - total) ** 2).mean(0) / np.maximum(total.var(0), 1e-12)
+        report: dict[str, float] = {
+            "n_cells": self.adata.n_obs,
+            "n_genes": self.module.n_genes,
+            "n_programs": self.module.n_latent,
+            "programs_in_use": int((np.exp(out["latent_logvar"]).mean(0) < 0.5).sum()),
+            "median_gene_r2": float(np.median(r2)),
+            "genes_r2_above_0.5": float((r2 > 0.5).mean()),
+        }
+        annotated = self.adata.copy()
+        annotated.layers["velocity"] = out["velocity"]
+        agreement = metrics.steady_state_agreement(
+            annotated,
+            unspliced_layer=self._hparams["unspliced_layer"],
+            spliced_layer=self._hparams["spliced_layer"],
+        )
+        report["steady_state_agreement"] = float(agreement.median())
+        report["cells_agreeing_with_steady_state"] = float((agreement > 0).mean())
+        if cluster_key is not None and transitions is not None:
+            scores = metrics.cross_boundary_correctness(
+                annotated,
+                cluster_key,
+                transitions,
+                state=self._hparams["spliced_layer"],
+                neighbors_key=self._hparams["neighbors_key"],
+            )["score"]
+            report["direction_mean"] = float(scores.mean())
+            report["direction_min"] = float(scores.min())
+        if len(self.history):
+            last = self.history.groupby("regime").last()
+            if "vae" in last.index and "val_reconstruction" in last:
+                report["val_reconstruction"] = float(last.loc["vae", "val_reconstruction"])
+            if "velocity" in last.index and "val_loss" in last:
+                report["val_velocity_loss"] = float(last.loc["velocity", "val_loss"])
+        return pd.Series(report, name="diagnostics")
+
     # ---------------------------------------------------------- persistence
 
     def save(self, path: str | Path) -> None:
@@ -639,7 +746,7 @@ class LineageVI:
         """Everything downstream of a latent state ``z`` for cells with abundances ``u, s``."""
         v = self.module.velocity(u, s, z, cluster)
         return {
-            "reconstruction": self.module.decode(z),
+            "reconstruction": self.module.decode(z) * self.module.gene_scale,
             "velocity": v.spliced,
             "velocity_u": v.unspliced,
             "velocity_gp": self.module.project_to_programs(v.unspliced + v.spliced),

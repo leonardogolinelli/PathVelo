@@ -37,7 +37,7 @@ def test_velocity_obeys_the_kinetic_equations(trained):
 def test_program_velocity_is_projection_onto_decoder_weights(trained):
     out = trained.get_outputs()
     weights = trained.program_weights().to_numpy()
-    total = out["velocity_u"] + out["velocity"]
+    total = (out["velocity_u"] + out["velocity"]) / trained.gene_scale  # programs see scaled genes
     np.testing.assert_allclose(out["velocity_gp"], total @ weights, rtol=1e-4, atol=1e-4)
     assert (weights[trained.adata.varm["mask"] == 0] == 0).all()
 
@@ -211,3 +211,33 @@ def test_activity_follows_member_gene_expression(trained):
     assert active.sum() >= programs.n_vars - 1
     for p in np.flatnonzero(active):
         assert np.corrcoef(programs.X[:, p], total[:, masks[:, p]].mean(1))[0, 1] > 0
+
+
+def test_autoencoder_sees_every_gene_on_the_same_scale(adata):
+    rescaled = adata.copy()
+    rescaled.layers["Mu"][:, 0] *= 50  # one gene on a much larger scale
+    rescaled.layers["Ms"][:, 0] *= 50
+    a = lvi.LineageVI(adata, n_hidden=32, device="cpu")
+    b = lvi.LineageVI(rescaled, n_hidden=32, device="cpu")
+    total = adata.layers["Mu"] + adata.layers["Ms"]
+    np.testing.assert_allclose(a.gene_scale, total.std(0), rtol=1e-5)
+    assert b.gene_scale[0] == pytest.approx(50 * a.gene_scale[0], rel=1e-4)
+    # the encoder input is identical, so the untrained models give the same latent state
+    np.testing.assert_allclose(a.get_outputs()["latent"], b.get_outputs()["latent"], atol=1e-4)
+    # reconstruction comes back in the units of the data
+    ratio = b.get_outputs()["reconstruction"][:, 0] / a.get_outputs()["reconstruction"][:, 0]
+    np.testing.assert_allclose(ratio, 50, rtol=1e-3)
+
+    unscaled = lvi.LineageVI(adata, n_hidden=32, scale_genes=False, device="cpu")
+    assert (unscaled.gene_scale == 1).all()
+
+
+def test_diagnostics_report(trained):
+    transitions = [("early", "mid"), ("mid", "late"), ("late", "end")]
+    report = trained.diagnostics(cluster_key="stage", transitions=transitions)
+    assert report["n_programs"] == 6 and 0 <= report["programs_in_use"] <= 6
+    assert report["median_gene_r2"] <= 1 and 0 <= report["genes_r2_above_0.5"] <= 1
+    assert -1 <= report["steady_state_agreement"] <= 1
+    assert report["direction_min"] <= report["direction_mean"] <= 1
+    assert {"val_reconstruction", "val_velocity_loss"} <= set(report.index)
+    assert "direction_mean" not in trained.diagnostics().index

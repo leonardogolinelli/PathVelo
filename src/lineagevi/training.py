@@ -92,9 +92,11 @@ def train_vae(
         u, s = data.unspliced[idx], data.spliced[idx]
         mean, logvar = module.encode(u, s)
         z = module.sample(mean, logvar, noise_generator)
-        reconstruction = F.mse_loss(module.decode(z), u + s)
+        reconstruction = F.mse_loss(module.decode(z), (u + s) / module.gene_scale)
         kl = kl_divergence(mean, logvar)
-        loss = reconstruction + weight * kl
+        # Averaging the squared error over genes divides a unit-variance Gaussian log-likelihood
+        # by n_genes / 2, so the KL term gets the same factor: kl_weight = 1 is a standard VAE.
+        loss = reconstruction + weight * 2.0 / module.n_genes * kl
         return loss, {
             "loss": loss.item(),
             "reconstruction": reconstruction.item(),
@@ -224,7 +226,7 @@ def fit(
     batch_size: int = 256,
     lr_vae: float = 1e-2,
     lr_velocity: float = 5e-3,
-    kl_weight: float = 0.5,
+    kl_weight: float = 1.0,
     kl_warmup_frac: float = 0.2,
     n_neighbors: int = 10,
     program_loss_weight: float = 0.0,

@@ -161,6 +161,10 @@ class LineageVIModule(nn.Module):
         Dimension of that embedding.
     positive_decoder
         Constrain the decoder weights to be non-negative (default).
+    gene_scale
+        Per-gene factor by which total expression is divided before it enters
+        the encoder and before it is compared with the reconstruction. The
+        velocity part of the model works on unscaled abundances.
     """
 
     def __init__(
@@ -172,11 +176,14 @@ class LineageVIModule(nn.Module):
         n_clusters: int = 0,
         cluster_embedding_dim: int = 32,
         positive_decoder: bool = True,
+        gene_scale: torch.Tensor | None = None,
     ):
         super().__init__()
         n_genes, n_latent = mask.shape
         self.n_genes = n_genes
         self.n_latent = n_latent
+        scale = torch.ones(n_genes) if gene_scale is None else gene_scale.to(torch.float32)
+        self.register_buffer("gene_scale", scale)
 
         self.encoder = Encoder(n_genes, n_latent, n_hidden, n_layers, dropout)
         self.decoder = MaskedLinearDecoder(mask, positive=positive_decoder)
@@ -193,7 +200,7 @@ class LineageVIModule(nn.Module):
 
     def encode(self, u: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Posterior mean and log-variance given unspliced and spliced abundance."""
-        return self.encoder(u + s)
+        return self.encoder((u + s) / self.gene_scale)
 
     @staticmethod
     def sample(
@@ -204,7 +211,7 @@ class LineageVIModule(nn.Module):
         return mean + noise * torch.exp(0.5 * logvar)
 
     def decode(self, z: torch.Tensor) -> torch.Tensor:
-        """Reconstruct total expression (``u + s``) from program activities."""
+        """Reconstruct scaled total expression, ``(u + s) / gene_scale``, from activities."""
         return self.decoder(z)
 
     @torch.no_grad()
@@ -260,9 +267,11 @@ class LineageVIModule(nn.Module):
         The decoder models total expression as ``u + s ~ W z``, so a
         displacement ``dx`` in gene space is read out in program space as
         ``W^T dx``. To be consistent with that, ``velocity`` should be the
-        velocity of total expression, i.e. unspliced plus spliced velocity.
+        velocity of total expression, i.e. unspliced plus spliced velocity. It
+        is given in the units of the data and scaled here like the expression
+        the decoder was fitted to.
         """
-        return velocity @ self.decoder.weight
+        return (velocity / self.gene_scale) @ self.decoder.weight
 
 
 # ---------------------------------------------------------------------- losses
