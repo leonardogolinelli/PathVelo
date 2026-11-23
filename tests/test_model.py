@@ -241,3 +241,14 @@ def test_diagnostics_report(trained):
     assert report["direction_min"] <= report["direction_mean"] <= 1
     assert {"val_reconstruction", "val_velocity_loss"} <= set(report.index)
     assert "direction_mean" not in trained.diagnostics().index
+
+
+def test_program_contributions_add_up_to_program_velocity(trained):
+    late = (trained.adata.obs["stage"] == "late").to_numpy()
+    table = trained.program_contributions("program_2", groupby="stage", group="late")
+    members = trained.adata.var_names[trained.adata.varm["mask"][:, 2] == 1]
+    assert set(table.index) == set(members)
+    expected = trained.get_outputs()["velocity_gp"][late, 2].mean()
+    assert table["contribution"].sum() == pytest.approx(expected, rel=1e-3, abs=1e-4)
+    assert table["share"].sum() == pytest.approx(1.0) and table["share"].is_monotonic_decreasing
+    assert (table["weight"] >= 0).all()

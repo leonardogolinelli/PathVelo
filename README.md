@@ -144,7 +144,7 @@ control = lvi.LineageVI(adata, mask_key="mask_shuffled")
 
 | module | contents |
 | --- | --- |
-| `lvi.LineageVI` | build, `fit`, `get_outputs`, `annotate`, `to_program_adata`, `program_weights`, `perturb_genes`, `perturb_programs`, `velocity_uncertainty`, `save` / `load` |
+| `lvi.LineageVI` | build, `fit`, `get_outputs`, `annotate`, `to_program_adata`, `program_weights`, `program_contributions`, `perturb_genes`, `perturb_programs`, `velocity_uncertainty`, `save` / `load` |
 | `lvi.pp` | `preprocess`, `add_gene_programs`, `moments`, `knn_indices`, `read_gmt`; gene programs: `list_enrichr_libraries`, `download_enrichr_library`, `program_summary`, `program_overlap`, `remove_redundant_programs`, `shuffle_gene_programs` |
 | `lvi.tl` | `differential`: one-vs-rest test on any layer or program matrix |
 | `lvi.metrics` | `cross_boundary_correctness`, `steady_state_agreement`, `in_cluster_coherence`, `trend_consistency`, `velocity_agreement` |

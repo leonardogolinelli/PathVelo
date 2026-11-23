@@ -457,6 +457,53 @@ class LineageVI:
 
     # ------------------------------------------------------------- analyses
 
+    def program_contributions(
+        self, program: str, *, groupby: str | None = None, group: str | None = None
+    ) -> pd.DataFrame:
+        """Which member genes account for the velocity of a gene program.
+
+        Program velocity is a weighted sum of the velocities of its member
+        genes, so it splits exactly into one term per gene: decoder weight
+        times (scaled) total velocity. The terms add up to the program's
+        velocity; nothing is approximated.
+
+        These are contributions, not causes: a gene with a large share is
+        where the program's change shows, not necessarily what brings it about.
+
+        Parameters
+        ----------
+        program
+            Name of the program.
+        groupby, group
+            Average over cells with ``adata.obs[groupby] == group`` only; by
+            default over all cells.
+
+        Returns
+        -------
+        One row per member gene with its decoder ``weight``, its mean
+        ``velocity`` (total velocity in units of the gene's standard
+        deviation), its ``contribution`` (their product, averaged over cells)
+        and its ``share`` of the summed absolute contributions, largest first.
+        The contributions sum to the mean program velocity of those cells.
+        """
+        cells = self._select_cells(groupby, group)
+        column = positions(self.program_names, program, "programs")[0]
+        out = self._run(cells)
+        weight = self.module.decoder.weight[:, column].detach().cpu().numpy()
+        velocity = (out["velocity_u"] + out["velocity"]) / self.gene_scale
+        contribution = (velocity * weight).mean(0)
+        members = self.module.decoder.mask[:, column].cpu().numpy() > 0
+        table = pd.DataFrame(
+            {
+                "weight": weight[members],
+                "velocity": velocity.mean(0)[members],
+                "contribution": contribution[members],
+            },
+            index=pd.Index(np.asarray(self.var_names)[members], name="gene"),
+        )
+        table["share"] = table["contribution"].abs() / max(table["contribution"].abs().sum(), 1e-12)
+        return table.sort_values("share", ascending=False)
+
     def perturb_genes(
         self,
         genes: Sequence[str] | str,
