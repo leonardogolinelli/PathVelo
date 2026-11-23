@@ -175,7 +175,9 @@ control = lvi.LineageVI(adata, mask_key="mask_shuffled")
   being upregulated. Zero has no special meaning, and a program whose genes
   move in opposite directions is a contrast, not an on/off switch: check
   `sign_coherence` in `model.to_program_adata().var` and the weights in
-  `model.program_weights()`.
+  `model.program_weights()`. `LineageVI(adata, positive_decoder=True)` removes
+  the ambiguity by constraining the decoder weights to be non-negative, at
+  some cost in reconstruction.
 - **Program velocities are projections.** Their scale depends on the size and
   weights of each program, so compare one program across cells rather than
   different programs with each other.

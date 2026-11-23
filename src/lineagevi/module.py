@@ -65,18 +65,27 @@ class MaskedLinearDecoder(nn.Module):
     mask
         Binary tensor of shape ``(n_genes, n_programs)``; ``mask[g, p] = 1`` if
         gene ``g`` belongs to program ``p``.
+    positive
+        Constrain the weights to be non-negative (through a softplus), as in
+        VEGA. A higher program activity then raises the expression of every
+        member gene, so the sign of an activity needs no convention. Genes that
+        move against the rest of their program end up with a weight near zero.
     """
 
-    def __init__(self, mask: torch.Tensor):
+    def __init__(self, mask: torch.Tensor, positive: bool = False):
         super().__init__()
         n_genes, n_programs = mask.shape
+        self.positive = positive
         self.register_buffer("mask", mask.to(torch.float32))
         self.linear = nn.Linear(n_programs, n_genes)
+        if positive:  # start from small positive weights instead of softplus(0) = 0.69
+            nn.init.constant_(self.linear.weight, -2.0)
 
     @property
     def weight(self) -> torch.Tensor:
         """Effective ``(n_genes, n_programs)`` weights, zero outside the mask."""
-        return self.linear.weight * self.mask
+        raw = F.softplus(self.linear.weight) if self.positive else self.linear.weight
+        return raw * self.mask
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
         return F.linear(z, self.weight, self.linear.bias)
@@ -145,6 +154,8 @@ class LineageVIModule(nn.Module):
         latent state before predicting rates.
     cluster_embedding_dim
         Dimension of that embedding.
+    positive_decoder
+        Constrain the decoder weights to be non-negative.
     """
 
     def __init__(
@@ -155,6 +166,7 @@ class LineageVIModule(nn.Module):
         dropout: float = 0.0,
         n_clusters: int = 0,
         cluster_embedding_dim: int = 32,
+        positive_decoder: bool = False,
     ):
         super().__init__()
         n_genes, n_latent = mask.shape
@@ -162,7 +174,7 @@ class LineageVIModule(nn.Module):
         self.n_latent = n_latent
 
         self.encoder = Encoder(n_genes, n_latent, n_hidden, n_layers, dropout)
-        self.decoder = MaskedLinearDecoder(mask)
+        self.decoder = MaskedLinearDecoder(mask, positive=positive_decoder)
 
         self.cluster_embedding: nn.Embedding | None = None
         n_rate_input = n_latent
@@ -206,6 +218,8 @@ class LineageVIModule(nn.Module):
         -------
         The sign (+1 or -1) each latent dimension was multiplied by.
         """
+        if self.decoder.positive:  # already oriented by construction
+            return torch.ones(self.n_latent, device=self.decoder.mask.device)
         sign = torch.where(self.decoder.weight.sum(dim=0) < 0, -1.0, 1.0)
         self.decoder.linear.weight.mul_(sign)
         self.encoder.mean.weight.mul_(sign[:, None])

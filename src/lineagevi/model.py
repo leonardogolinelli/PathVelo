@@ -111,6 +111,11 @@ class LineageVI:
         which anchors the direction of time before training; ``'constant'``
         keeps PyTorch's default initialisation, as in the original
         implementation. See *Limitations* in the README.
+    positive_decoder
+        Constrain the decoder weights to be non-negative. With the default
+        ``False`` the weights are free and each program is oriented after
+        training so that they sum to a positive value; with ``True`` a higher
+        activity raises every member gene by construction.
     seed
         Seed for weight initialisation.
     device
@@ -140,6 +145,7 @@ class LineageVI:
         program_names_key: str = "terms",
         neighbors_key: str = "knn_indices",
         rate_init: str = "steady_state",
+        positive_decoder: bool = False,
         seed: int = 0,
         device: str | torch.device | None = None,
     ):
@@ -192,6 +198,7 @@ class LineageVI:
             program_names_key=program_names_key,
             neighbors_key=neighbors_key,
             rate_init=rate_init,
+            positive_decoder=positive_decoder,
             seed=seed,
         )
         torch.manual_seed(seed)
@@ -202,6 +209,7 @@ class LineageVI:
             dropout=dropout,
             n_clusters=len(self.cluster_categories or ()),
             cluster_embedding_dim=cluster_embedding_dim,
+            positive_decoder=positive_decoder,
         ).to(self.device)
         self.module.eval()
         if rate_init == "steady_state":

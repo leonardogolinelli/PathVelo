@@ -184,3 +184,16 @@ def test_orienting_programs_does_not_change_the_model(adata):
     after = model.get_outputs()
     for key in ("latent", "velocity", "velocity_gp", "reconstruction"):
         np.testing.assert_allclose(after[key], before[key], atol=1e-4)
+
+
+def test_positive_decoder_has_no_negative_weights(adata, tmp_path):
+    model = lvi.LineageVI(adata, n_hidden=32, positive_decoder=True, device="cpu")
+    model.fit(**FAST)
+    weights = model.program_weights().to_numpy()
+    assert (weights >= 0).all() and (weights[adata.varm["mask"] == 0] == 0).all()
+    assert (model.to_program_adata().var["sign_coherence"] == 1).all()
+    model.save(tmp_path / "positive.pt")
+    loaded = lvi.LineageVI.load(tmp_path / "positive.pt", adata, device="cpu")
+    np.testing.assert_array_equal(
+        loaded.get_outputs()["velocity_gp"], model.get_outputs()["velocity_gp"]
+    )
