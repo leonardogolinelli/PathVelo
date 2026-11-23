@@ -107,6 +107,29 @@ def test_cross_boundary_correctness_on_ground_truth(adata):
     assert (forward["n_cells"] > 0).all()
     assert (forward["score"] > 0.2).all()
     assert (backward["score"] < -0.2).all()
+    # the table carries its own control: the same transition the wrong way round, and the net
+    assert np.allclose(forward["reverse"], backward["score"])
+    assert np.allclose(forward["net"], (forward["score"] - forward["reverse"]) / 2)
+    assert (forward["net"] > 0.2).all()
+
+
+def test_cross_boundary_net_is_not_fooled_by_pointing_at_neighbours(adata):
+    """A velocity that points across the boundary from both sides has no direction: net near 0."""
+    x = np.asarray(adata.layers["Ms"])
+    labels = adata.obs["stage"].astype(str).to_numpy()
+    neighbors = np.asarray(adata.obsm["knn_indices"])
+    fake = np.zeros_like(x)
+    for own, other in (("early", "mid"), ("mid", "early")):
+        for i in np.flatnonzero(labels == own):
+            across = neighbors[i][labels[neighbors[i]] == other]
+            if len(across):
+                fake[i] = (x[across] - x[i]).mean(0)
+    adata.layers["fake"] = fake
+    row = lvi.metrics.cross_boundary_correctness(
+        adata, "stage", [("early", "mid")], velocity="fake"
+    ).iloc[0]
+    assert row["score"] > 0.5 and row["reverse"] > 0.5
+    assert abs(row["net"]) < 0.2
 
 
 def test_in_cluster_coherence(adata):

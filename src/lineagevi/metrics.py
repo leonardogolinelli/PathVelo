@@ -41,9 +41,17 @@ def cross_boundary_correctness(
 
     For every cell of a source cluster that has neighbours in the target
     cluster, take the mean cosine similarity between its velocity and the
-    displacements to those neighbours. Values near 1 mean the velocity crosses
-    the boundary in the expected direction, values near -1 that it runs
-    backwards, and values near 0 that it carries no directional information.
+    displacements to those neighbours (``score``).
+
+    ``score`` alone is not evidence of direction. A velocity estimated from a
+    cell's own abundances tends to have a positive cosine with the
+    displacement to *any* neighbour, so ``score`` can be positive in both
+    directions across a boundary. The table therefore also holds the same
+    quantity for the transition taken the wrong way round (``reverse``: do
+    cells of the target point back at the source?) and ``net``, half the
+    difference of the two. Read ``net``: near 1 the velocity crosses the
+    boundary in the expected direction, near -1 it runs backwards, near 0 it
+    carries no directional information.
 
     Parameters
     ----------
@@ -56,26 +64,34 @@ def cross_boundary_correctness(
 
     Returns
     -------
-    One row per transition with the mean score and the number of boundary cells.
+    One row per transition with ``score``, ``reverse``, ``net`` and the number
+    of boundary cells on the source side.
     """
     x, _ = get_matrix(adata, state)
     v, _ = get_matrix(adata, velocity)
     neighbors = np.asarray(adata.obsm[neighbors_key])
     labels = adata.obs[cluster_key].astype(str).to_numpy()
 
-    rows = []
-    for source, target in transitions:
+    def one_way(source: str, target: str) -> tuple[float, int]:
         scores = []
         for i in np.flatnonzero(labels == source):
             across = neighbors[i][labels[neighbors[i]] == target]
             if len(across):
                 scores.append(_cosine(x[across] - x[i], v[i]).mean())
+        return (float(np.mean(scores)) if scores else np.nan), len(scores)
+
+    rows = []
+    for source, target in transitions:
+        score, n_cells = one_way(source, target)
+        reverse, _ = one_way(target, source)
         rows.append(
             {
                 "source": source,
                 "target": target,
-                "score": float(np.mean(scores)) if scores else np.nan,
-                "n_cells": len(scores),
+                "score": score,
+                "reverse": reverse,
+                "net": (score - reverse) / 2,
+                "n_cells": n_cells,
             }
         )
     return pd.DataFrame(rows)
