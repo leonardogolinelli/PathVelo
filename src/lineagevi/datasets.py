@@ -36,7 +36,8 @@ def simulate(
     ``layers['Mu']``/``['Ms']``, the program mask in ``varm['mask']``, program
     names in ``uns['terms']`` and neighbours in ``obsm['knn_indices']``. The
     ground truth is kept in ``obs['time']``, ``obs['stage']`` (four consecutive
-    time bins) and ``layers['true_velocity']``.
+    time bins), ``layers['true_velocity']`` (spliced) and
+    ``layers['true_velocity_u']`` (unspliced).
     """
     rng = np.random.default_rng(seed)
     time = np.sort(rng.uniform(0, 10, n_cells))
@@ -59,6 +60,8 @@ def simulate(
     u = np.where(induced, u_on, u_off)
     s = np.where(induced, s_on, s_off)
     true_velocity = beta * u - gamma * s
+    transcribed = np.where(induced, tau > 0, tau == 0)
+    true_velocity_u = np.where(transcribed, alpha, 0.0) - beta * u
 
     u = np.clip(u + rng.normal(0, noise, u.shape), 0, None)
     s = np.clip(s + rng.normal(0, noise, s.shape), 0, None)
@@ -82,6 +85,7 @@ def simulate(
             "Mu": u.astype(np.float32),
             "Ms": s.astype(np.float32),
             "true_velocity": true_velocity.astype(np.float32),
+            "true_velocity_u": true_velocity_u.astype(np.float32),
         },
     )
     adata.varm["mask"] = mask

@@ -145,6 +145,8 @@ pytest
 ```
 
 The test suite trains small models on simulated data and takes a few seconds.
+The exact package versions of the environment used for development are pinned in
+[`requirements-lock.txt`](requirements-lock.txt).
 
 ## Related work
 

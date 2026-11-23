@@ -142,3 +142,12 @@ def test_program_trends_plot(trained):
     assert axes.shape == (2, 2)
     with pytest.raises(KeyError, match="Unknown programs"):
         lvi.pl.program_trends(trained.adata, "nope", "time")
+
+
+def test_simulated_velocities_are_the_time_derivatives_of_the_abundances():
+    adata = lvi.datasets.simulate(n_cells=4000, n_genes=40, n_programs=4, noise=0.0)
+    time = adata.obs["time"].to_numpy()
+    for abundance, velocity in [("Ms", "true_velocity"), ("Mu", "true_velocity_u")]:
+        slope = np.gradient(adata.layers[abundance].astype(float), time, axis=0)
+        truth = adata.layers[velocity]
+        assert np.corrcoef(slope.ravel(), truth.ravel())[0, 1] > 0.99
