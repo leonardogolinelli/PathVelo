@@ -97,17 +97,55 @@ python examples/pancreas.py --out outputs/pancreas
 | `obsm["knn_indices"]` | indices of each cell's nearest neighbours |
 
 `lvi.pp.preprocess(adata, "gene_sets.gmt")` produces all of these from raw
-spliced/unspliced counts, using scanpy only. Gene sets can be any GMT file;
-`lvi.pp.download_enrichr_library` fetches one from Enrichr.
+spliced/unspliced counts, using scanpy only. Gene sets can be any GMT file; see
+[Choosing gene programs](#choosing-gene-programs).
+
+## Choosing gene programs
+
+The gene programs define the latent space, so everything reported per program
+depends on which collection you use. There is no single right answer, but the
+choice can be made deliberately:
+
+```python
+lvi.pp.list_enrichr_libraries()  # what Enrichr offers, with size and coverage
+gmt = lvi.pp.download_enrichr_library("MSigDB_Hallmark_2020", "gene_sets/hallmark.gmt")
+
+lvi.pp.preprocess(adata, gmt, max_genes_per_program=300, max_program_overlap=0.5)
+lvi.pp.program_summary(adata)  # size, coverage and redundancy on your genes
+
+lvi.pp.shuffle_gene_programs(adata)  # control: same structure, random membership
+control = lvi.LineageVI(adata, mask_key="mask_shuffled")
+```
+
+- **Granularity.** A compact curated collection such as `MSigDB_Hallmark_2020`
+  (50 sets) gives a coarse, readable view but leaves many genes uncovered, and
+  uncovered genes are dropped. Large collections such as
+  `GO_Biological_Process_2025` or `Reactome_Pathways_2024` cover more genes but
+  contain many overlapping terms; limit program size and overlap, and check
+  `program_summary` before training.
+- **Species.** Most Enrichr libraries use human symbols. Matching ignores case,
+  which works for mouse genes that share their name with the human orthologue
+  and silently loses the others.
+- **Always run the shuffled control.** It keeps the size and overlap of every
+  program and randomises which genes belong together. On the simulated data,
+  gene-level velocity is almost unaffected by shuffling (agreement 0.99), while
+  the annotated programs reconstruct expression better (validation error 2.9
+  against 4.7) and give program velocities that follow program activity (trend
+  consistency 0.82 against 0.15). Whatever your collection achieves beyond its
+  control is what the annotation contributes.
+- **Report robustness.**
+  [`examples/gene_program_sensitivity.py`](examples/gene_program_sensitivity.py)
+  repeats the analysis for several collections and their controls and compares
+  the resulting velocities with `lvi.metrics.velocity_agreement`.
 
 ## What is in the package
 
 | module | contents |
 | --- | --- |
 | `lvi.LineageVI` | build, `fit`, `get_outputs`, `annotate`, `to_program_adata`, `program_weights`, `perturb_genes`, `perturb_programs`, `velocity_uncertainty`, `save` / `load` |
-| `lvi.pp` | `preprocess`, `add_gene_programs`, `moments`, `knn_indices`, `read_gmt`, `download_enrichr_library` |
+| `lvi.pp` | `preprocess`, `add_gene_programs`, `moments`, `knn_indices`, `read_gmt`; gene programs: `list_enrichr_libraries`, `download_enrichr_library`, `program_summary`, `program_overlap`, `remove_redundant_programs`, `shuffle_gene_programs` |
 | `lvi.tl` | `differential`: one-vs-rest test on any layer or program matrix |
-| `lvi.metrics` | `cross_boundary_correctness`, `in_cluster_coherence`, `trend_consistency` |
+| `lvi.metrics` | `cross_boundary_correctness`, `in_cluster_coherence`, `trend_consistency`, `velocity_agreement` |
 | `lvi.pl` | `phase_plane`, `program_trends`, `loss_curves` |
 | `lvi.datasets` | `simulate`: toy trajectory with ground-truth velocity |
 | `lvi.module`, `lvi.training` | the PyTorch network, losses and the two-regime training loop |

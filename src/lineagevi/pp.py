@@ -1,4 +1,12 @@
-"""Preprocessing: gene-program masks, neighbour indices and a full pipeline."""
+"""Preprocessing: gene programs, neighbour graph and a full pipeline.
+
+Which gene programs to use is a modelling decision. The helpers here are meant
+to make it an informed one: :func:`list_enrichr_libraries` shows what is
+available, :func:`program_summary` and :func:`program_overlap` describe a
+collection once it is matched to a dataset, :func:`remove_redundant_programs`
+thins out near-duplicates, and :func:`shuffle_gene_programs` builds the control
+against which any collection should be compared.
+"""
 
 from __future__ import annotations
 
@@ -6,12 +14,13 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import scipy.sparse as sp
 from anndata import AnnData
 
 from ._utils import to_dense
 
-ENRICHR_URL = "https://maayanlab.cloud/Enrichr/geneSetLibrary"
+ENRICHR_URL = "https://maayanlab.cloud/Enrichr"
 
 
 def read_gmt(path: str | Path) -> dict[str, list[str]]:
@@ -26,15 +35,34 @@ def read_gmt(path: str | Path) -> dict[str, list[str]]:
     return gene_sets
 
 
+def list_enrichr_libraries() -> pd.DataFrame:
+    """Gene-set libraries available from Enrichr, one row per library.
+
+    The ``libraryName`` column holds the names accepted by
+    :func:`download_enrichr_library`; ``numTerms``, ``geneCoverage`` and
+    ``genesPerTerm`` give a first idea of how large and how fine-grained a
+    library is. Most libraries use human gene symbols.
+    """
+    import json
+    from urllib.request import urlopen
+
+    with urlopen(f"{ENRICHR_URL}/datasetStatistics", timeout=60) as response:
+        libraries = json.load(response)["statistics"]
+    return pd.DataFrame(libraries).sort_values("libraryName", ignore_index=True)
+
+
 def download_enrichr_library(name: str, path: str | Path) -> Path:
-    """Download an Enrichr gene-set library (e.g. ``GO_Biological_Process_2025``) as GMT."""
+    """Download an Enrichr gene-set library (e.g. ``MSigDB_Hallmark_2020``) as GMT.
+
+    See :func:`list_enrichr_libraries` for the available names.
+    """
     from urllib.parse import urlencode
     from urllib.request import urlopen
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     query = urlencode({"mode": "text", "libraryName": name})
-    with urlopen(f"{ENRICHR_URL}?{query}", timeout=60) as response:
+    with urlopen(f"{ENRICHR_URL}/geneSetLibrary?{query}", timeout=60) as response:
         path.write_bytes(response.read())
     return path
 
@@ -102,6 +130,105 @@ def filter_genes_in_programs(
     adata.uns[names_key] = [n for n, k in zip(adata.uns[names_key], keep, strict=True) if k]
     adata.varm[mask_key] = adata.varm[mask_key][:, keep]
     adata._inplace_subset_var(adata.varm[mask_key].sum(axis=1) > 0)
+
+
+def program_overlap(
+    adata: AnnData, *, mask_key: str = "mask", names_key: str = "terms"
+) -> pd.DataFrame:
+    """Jaccard index between every pair of gene programs, on the genes present in ``adata``.
+
+    Two programs that are distinct genome-wide can be nearly identical once
+    restricted to the genes of a dataset, which is why this is computed on the
+    mask rather than on the original gene sets.
+    """
+    mask = np.asarray(adata.varm[mask_key], dtype=np.float64)
+    shared = mask.T @ mask
+    size = np.diag(shared)
+    union = size[:, None] + size[None, :] - shared
+    names = pd.Index(adata.uns[names_key], name="program")
+    return pd.DataFrame(shared / np.maximum(union, 1), index=names, columns=names)
+
+
+def program_summary(
+    adata: AnnData, *, mask_key: str = "mask", names_key: str = "terms"
+) -> pd.Series:
+    """Size, coverage and redundancy of the gene programs attached to ``adata``.
+
+    Worth a look before training: many large, overlapping programs constrain
+    the decoder very little, while few small ones leave most genes uncovered.
+
+    Returns
+    -------
+    ``n_programs`` and ``n_genes``; ``genes_without_program`` (these cannot be
+    modelled and are removed by :func:`preprocess`); the median and maximum
+    number of genes per program and of programs per gene; ``mask_density``
+    (fraction of gene-program pairs that are allowed); and, per program, the
+    median of its highest Jaccard overlap with any other program together with
+    the number of programs whose highest overlap exceeds 0.5.
+    """
+    mask = np.asarray(adata.varm[mask_key])
+    overlap = program_overlap(adata, mask_key=mask_key, names_key=names_key).to_numpy().copy()
+    np.fill_diagonal(overlap, 0)
+    nearest = overlap.max(axis=1) if mask.shape[1] > 1 else np.zeros(mask.shape[1])
+    per_program, per_gene = mask.sum(axis=0), mask.sum(axis=1)
+    return pd.Series(
+        {
+            "n_programs": mask.shape[1],
+            "n_genes": mask.shape[0],
+            "genes_without_program": int((per_gene == 0).sum()),
+            "median_genes_per_program": float(np.median(per_program)),
+            "max_genes_per_program": int(per_program.max()),
+            "median_programs_per_gene": float(np.median(per_gene)),
+            "max_programs_per_gene": int(per_gene.max()),
+            "mask_density": float(mask.mean()),
+            "median_highest_overlap": float(np.median(nearest)),
+            "programs_with_overlap_above_0.5": int((nearest > 0.5).sum()),
+        },
+        name="gene_programs",
+    )
+
+
+def remove_redundant_programs(
+    adata: AnnData, max_overlap: float = 0.5, *, mask_key: str = "mask", names_key: str = "terms"
+) -> list[str]:
+    """Drop gene programs that nearly duplicate a larger one (in place).
+
+    Programs are visited from largest to smallest, and a program is kept only
+    if its Jaccard overlap with every program kept so far is at most
+    ``max_overlap``. Genes are not removed.
+
+    Returns
+    -------
+    Names of the programs that were removed.
+    """
+    overlap = program_overlap(adata, mask_key=mask_key, names_key=names_key).to_numpy()
+    size = np.asarray(adata.varm[mask_key]).sum(axis=0)
+    kept: list[int] = []
+    for p in np.argsort(-size, kind="stable"):
+        if all(overlap[p, q] <= max_overlap for q in kept):
+            kept.append(int(p))
+    keep = np.zeros(len(size), dtype=bool)
+    keep[kept] = True
+    names = list(adata.uns[names_key])
+    adata.uns[names_key] = [n for n, k in zip(names, keep, strict=True) if k]
+    adata.varm[mask_key] = np.asarray(adata.varm[mask_key])[:, keep]
+    return [n for n, k in zip(names, keep, strict=True) if not k]
+
+
+def shuffle_gene_programs(
+    adata: AnnData, *, seed: int = 0, mask_key: str = "mask", key_added: str = "mask_shuffled"
+) -> None:
+    """Control mask in which the gene programs keep their structure but lose their meaning.
+
+    The rows (genes) of the mask are permuted. Every program keeps its size,
+    every pair of programs keeps its overlap and the number of programs per
+    gene keeps its distribution; only *which* genes belong together is random.
+    Train a second model with ``LineageVI(adata, mask_key=key_added)``: whatever
+    the annotated programs achieve beyond this control is what the annotation
+    itself contributes.
+    """
+    permutation = np.random.default_rng(seed).permutation(adata.n_vars)
+    adata.varm[key_added] = np.asarray(adata.varm[mask_key])[permutation]
 
 
 def knn_indices(
@@ -172,6 +299,8 @@ def preprocess(
     n_top_genes: int = 2000,
     min_shared_counts: int = 20,
     min_genes_per_program: int = 12,
+    max_genes_per_program: int | None = None,
+    max_program_overlap: float | None = None,
     n_pcs: int = 100,
     n_neighbors: int = 200,
     k: int = 20,
@@ -188,13 +317,33 @@ def preprocess(
        unspliced and spliced counts;
     4. log-transform total expression and keep the ``n_top_genes`` most
        variable genes;
-    5. drop programs left with fewer than ``min_genes_per_program`` genes;
+    5. drop programs left with fewer than ``min_genes_per_program`` genes and,
+       if ``max_program_overlap`` is given, programs that nearly duplicate a
+       larger one (:func:`remove_redundant_programs`);
     6. build a neighbour graph on ``n_pcs`` principal components and smooth
        unspliced and spliced abundances over ``n_neighbors`` neighbours
        (:func:`moments`);
     7. store the ``k`` nearest neighbours of every cell (:func:`knn_indices`).
 
     The steps follow the usual scVelo recipe; only scanpy is required.
+
+    Parameters
+    ----------
+    gene_sets
+        Mapping from program name to genes, or the path of a GMT file.
+    n_top_genes
+        Number of highly variable genes to keep.
+    min_shared_counts
+        Minimum counts of a gene in cells with both unspliced and spliced reads.
+    min_genes_per_program, max_genes_per_program
+        Size limits of a program, counted on the genes present in the data.
+        Very large programs say little about any particular process.
+    max_program_overlap
+        Highest Jaccard overlap allowed between two programs; ``None`` keeps all.
+    n_pcs, n_neighbors
+        Principal components and neighbours used for the graph and the smoothing.
+    k
+        Nearest neighbours stored for training.
 
     Returns
     -------
@@ -213,7 +362,9 @@ def preprocess(
         for key in ("X", "unspliced", "spliced")
     }
 
-    add_gene_programs(adata, gene_sets, min_genes=min_genes_per_program)
+    add_gene_programs(
+        adata, gene_sets, min_genes=min_genes_per_program, max_genes=max_genes_per_program
+    )
     adata._inplace_subset_var(adata.varm["mask"].sum(axis=1) > 0)
     adata._inplace_subset_var(_shared_counts(adata) >= min_shared_counts)
 
@@ -228,6 +379,9 @@ def preprocess(
     sc.pp.highly_variable_genes(adata, n_top_genes=min(n_top_genes, adata.n_vars))
     adata._inplace_subset_var(adata.var["highly_variable"].to_numpy())
     filter_genes_in_programs(adata, min_genes=min_genes_per_program)
+    if max_program_overlap is not None:
+        remove_redundant_programs(adata, max_program_overlap)
+        filter_genes_in_programs(adata, min_genes=min_genes_per_program)
 
     n_pcs = min(n_pcs, adata.n_vars - 1, adata.n_obs - 1)
     sc.pp.pca(adata, n_comps=n_pcs)

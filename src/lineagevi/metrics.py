@@ -16,8 +16,15 @@ from ._utils import binned_means, feature_names, get_matrix
 
 
 def _cosine(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    norm = np.linalg.norm(a, axis=-1) * np.linalg.norm(b, axis=-1)
-    return np.einsum("...d,...d->...", a, b) / np.maximum(norm, 1e-12)
+    """Cosine similarity along the last axis; zero where either vector is exactly zero."""
+    tiny = np.finfo(float).tiny
+    dot = np.einsum("...d,...d->...", a, b)
+    # Dividing by the two norms in turn keeps very small vectors from underflowing.
+    return (
+        dot
+        / np.maximum(np.linalg.norm(a, axis=-1), tiny)
+        / np.maximum(np.linalg.norm(b, axis=-1), tiny)
+    )
 
 
 def cross_boundary_correctness(
@@ -85,10 +92,13 @@ def in_cluster_coherence(
     neighbors = np.asarray(adata.obsm[neighbors_key])
     labels = adata.obs[cluster_key].astype(str).to_numpy()
 
-    same = labels[neighbors] == labels[:, None]
-    cosine = _cosine(v[neighbors], v[:, None, :])
-    with np.errstate(invalid="ignore"):
-        per_cell = np.where(same, cosine, 0).sum(1) / same.sum(1)
+    per_cell = np.empty(adata.n_obs)
+    for start in range(0, adata.n_obs, 512):  # in chunks: v[neighbors] is cells x k x genes
+        rows = slice(start, start + 512)
+        same = labels[neighbors[rows]] == labels[rows, None]
+        cosine = _cosine(v[neighbors[rows]], v[rows, None, :])
+        with np.errstate(invalid="ignore"):
+            per_cell[rows] = np.where(same, cosine, 0).sum(1) / same.sum(1)
     return pd.Series(per_cell, index=labels).groupby(level=0).mean().rename("coherence")
 
 
@@ -118,3 +128,31 @@ def trend_consistency(
     with np.errstate(invalid="ignore", divide="ignore"):
         score = (slope * rate).sum(0) / norm
     return pd.Series(score, index=feature_names(adata, activity), name="trend_consistency")
+
+
+def velocity_agreement(
+    adata: AnnData, other: AnnData, *, velocity: str = "velocity", other_velocity: str | None = None
+) -> pd.Series:
+    """Per-cell cosine similarity between two velocity fields.
+
+    Use it to compare models trained with different gene programs, seeds or
+    settings. The two objects are aligned on their shared cells and genes, so
+    they may contain different gene sets.
+
+    Returns
+    -------
+    One value per shared cell: +1 if the two velocities point the same way,
+    -1 if they point in opposite directions, and NaN where either velocity is
+    exactly zero and has no direction.
+    """
+    cells = adata.obs_names.intersection(other.obs_names)
+    genes = adata.var_names.intersection(other.var_names)
+    if len(cells) == 0 or len(genes) == 0:
+        raise ValueError("The two objects share no cells or no genes.")
+    a = get_matrix(adata, velocity)[0]
+    b = get_matrix(other, other_velocity or velocity)[0]
+    a = a[np.ix_(adata.obs_names.get_indexer(cells), adata.var_names.get_indexer(genes))]
+    b = b[np.ix_(other.obs_names.get_indexer(cells), other.var_names.get_indexer(genes))]
+    defined = (np.linalg.norm(a, axis=1) > 0) & (np.linalg.norm(b, axis=1) > 0)
+    agreement = np.where(defined, _cosine(a, b), np.nan)
+    return pd.Series(agreement, index=cells, name="velocity_agreement")

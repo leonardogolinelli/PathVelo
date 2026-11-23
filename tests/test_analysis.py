@@ -196,3 +196,82 @@ def test_moments_average_over_graph_neighbours(adata):
     lvi.pp.moments(small)
     assert small.layers["Mu"][:, 0].tolist() == [4.5, 4.5, 9.0]  # cells 0, 1 pooled; cell 2 alone
     assert small.layers["Ms"][:, 0].tolist() == [9.0, 9.0, 18.0]
+
+
+def _toy_programs(adata):
+    """Four programs on 60 genes: A and B nearly identical, C disjoint, D a small subset of C."""
+    mask = np.zeros((adata.n_vars, 4), dtype=np.int8)
+    mask[0:20, 0] = 1  # A: genes 0-19
+    mask[0:19, 1] = 1  # B: genes 0-18, Jaccard with A = 19/20
+    mask[30:50, 2] = 1  # C: genes 30-49
+    mask[30:35, 3] = 1  # D: genes 30-34, Jaccard with C = 5/20
+    adata.varm["mask"] = mask
+    adata.uns["terms"] = ["A", "B", "C", "D"]
+    return adata
+
+
+def test_program_overlap_and_summary(adata):
+    _toy_programs(adata)
+    overlap = lvi.pp.program_overlap(adata)
+    assert overlap.loc["A", "B"] == pytest.approx(19 / 20)
+    assert overlap.loc["C", "D"] == pytest.approx(5 / 20)
+    assert overlap.loc["A", "C"] == 0 and (np.diag(overlap) == 1).all()
+
+    summary = lvi.pp.program_summary(adata)
+    assert summary["n_programs"] == 4 and summary["n_genes"] == 60
+    assert summary["genes_without_program"] == 20  # genes 20-29 and 50-59
+    assert summary["max_genes_per_program"] == 20
+    assert summary["programs_with_overlap_above_0.5"] == 2  # A and B
+    assert summary["mask_density"] == pytest.approx(64 / 240)
+
+
+def test_remove_redundant_programs_keeps_the_larger_one(adata):
+    _toy_programs(adata)
+    removed = lvi.pp.remove_redundant_programs(adata, max_overlap=0.5)
+    assert removed == ["B"]
+    assert adata.uns["terms"] == ["A", "C", "D"]
+    assert adata.varm["mask"].shape == (60, 3)
+    assert lvi.pp.remove_redundant_programs(adata, max_overlap=0.2) == ["D"]
+
+
+def test_shuffled_programs_keep_structure_but_not_membership(adata):
+    lvi.pp.shuffle_gene_programs(adata, seed=1)
+    original, shuffled = adata.varm["mask"], adata.varm["mask_shuffled"]
+    assert not np.array_equal(original, shuffled)
+    np.testing.assert_array_equal(original.sum(0), shuffled.sum(0))  # program sizes
+    np.testing.assert_array_equal(np.sort(original.sum(1)), np.sort(shuffled.sum(1)))
+    np.testing.assert_array_equal(original.T @ original, shuffled.T @ shuffled)  # overlaps
+    model = lvi.LineageVI(adata, mask_key="mask_shuffled", n_hidden=16, device="cpu")
+    assert model.module.decoder.mask.sum().item() == original.sum()
+
+
+def test_velocity_agreement(adata):
+    other = adata[:, ::2].copy()  # half of the genes, to check the alignment
+    other.layers["true_velocity"] = -other.layers["true_velocity"]
+    same = lvi.metrics.velocity_agreement(adata, adata, velocity="true_velocity")
+    flipped = lvi.metrics.velocity_agreement(adata, other, velocity="true_velocity")
+    assert len(same) == adata.n_obs
+    moving = np.linalg.norm(adata.layers["true_velocity"], axis=1) > 0
+    assert 0 < moving.sum() and same[~moving].isna().all()  # cells at rest have no direction
+    np.testing.assert_allclose(same[moving], 1.0, atol=1e-6)
+    np.testing.assert_allclose(flipped.dropna(), -1.0, atol=1e-6)
+
+
+def test_enrichr_helpers_parse_the_service_responses(monkeypatch, tmp_path):
+    import io
+    import json
+    import urllib.request
+
+    def fake_urlopen(url, timeout=None):
+        if "datasetStatistics" in url:
+            body = {
+                "statistics": [{"libraryName": "B_lib", "numTerms": 2}, {"libraryName": "A_lib"}]
+            }
+            return io.BytesIO(json.dumps(body).encode())
+        assert "libraryName=A_lib" in url
+        return io.BytesIO(b"set_1\t\tGENE_0\tGENE_1\n")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    assert list(lvi.pp.list_enrichr_libraries()["libraryName"]) == ["A_lib", "B_lib"]
+    path = lvi.pp.download_enrichr_library("A_lib", tmp_path / "sets" / "a.gmt")
+    assert lvi.pp.read_gmt(path) == {"set_1": ["GENE_0", "GENE_1"]}
