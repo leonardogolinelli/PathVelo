@@ -145,7 +145,7 @@ control = lvi.LineageVI(adata, mask_key="mask_shuffled")
 | `lvi.LineageVI` | build, `fit`, `get_outputs`, `annotate`, `to_program_adata`, `program_weights`, `perturb_genes`, `perturb_programs`, `velocity_uncertainty`, `save` / `load` |
 | `lvi.pp` | `preprocess`, `add_gene_programs`, `moments`, `knn_indices`, `read_gmt`; gene programs: `list_enrichr_libraries`, `download_enrichr_library`, `program_summary`, `program_overlap`, `remove_redundant_programs`, `shuffle_gene_programs` |
 | `lvi.tl` | `differential`: one-vs-rest test on any layer or program matrix |
-| `lvi.metrics` | `cross_boundary_correctness`, `in_cluster_coherence`, `trend_consistency`, `velocity_agreement` |
+| `lvi.metrics` | `cross_boundary_correctness`, `steady_state_agreement`, `in_cluster_coherence`, `trend_consistency`, `velocity_agreement` |
 | `lvi.pl` | `phase_plane`, `program_trends`, `loss_curves` |
 | `lvi.datasets` | `simulate`: toy trajectory with ground-truth velocity |
 | `lvi.module`, `lvi.training` | the PyTorch network, losses and the two-regime training loop |
@@ -161,8 +161,10 @@ control = lvi.LineageVI(adata, mask_key="mask_shuffled")
   gives the right direction in every simulated setting (about 0.90, against
   0.92 for the true velocity). This has not yet been confirmed on real data,
   and it inherits the steady-state assumption that the most extreme cells of
-  each gene are close to equilibrium. Use
-  `lvi.metrics.cross_boundary_correctness` with transitions you trust;
+  each gene are close to equilibrium. The training loss cannot tell a
+  velocity field from its reversal, so check it: use
+  `lvi.metrics.cross_boundary_correctness` with transitions you trust and
+  `lvi.metrics.steady_state_agreement`, which needs no labels;
   [`examples/direction_of_time.py`](examples/direction_of_time.py) reproduces
   the simulated comparison.
 - **Not benchmarked.** There is no systematic comparison with scVelo, veloVI,

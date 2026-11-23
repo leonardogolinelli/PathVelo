@@ -275,3 +275,11 @@ def test_enrichr_helpers_parse_the_service_responses(monkeypatch, tmp_path):
     assert list(lvi.pp.list_enrichr_libraries()["libraryName"]) == ["A_lib", "B_lib"]
     path = lvi.pp.download_enrichr_library("A_lib", tmp_path / "sets" / "a.gmt")
     assert lvi.pp.read_gmt(path) == {"set_1": ["GENE_0", "GENE_1"]}
+
+
+def test_steady_state_agreement_separates_forward_from_reversed(adata):
+    adata.layers["backwards"] = -adata.layers["true_velocity"]
+    forward = lvi.metrics.steady_state_agreement(adata, velocity="true_velocity")
+    backward = lvi.metrics.steady_state_agreement(adata, velocity="backwards")
+    assert list(forward.index) == list(adata.obs_names)
+    assert forward.median() > 0.7 and backward.median() < -0.7

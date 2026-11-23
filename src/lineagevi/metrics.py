@@ -13,6 +13,7 @@ import pandas as pd
 from anndata import AnnData
 
 from ._utils import binned_means, feature_names, get_matrix
+from .model import steady_state_rates
 
 
 def _cosine(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -156,3 +157,32 @@ def velocity_agreement(
     defined = (np.linalg.norm(a, axis=1) > 0) & (np.linalg.norm(b, axis=1) > 0)
     agreement = np.where(defined, _cosine(a, b), np.nan)
     return pd.Series(agreement, index=cells, name="velocity_agreement")
+
+
+def steady_state_agreement(
+    adata: AnnData,
+    *,
+    velocity: str = "velocity",
+    unspliced_layer: str = "Mu",
+    spliced_layer: str = "Ms",
+) -> pd.Series:
+    """Does a velocity field agree in direction with the classical steady-state estimate?
+
+    A check that needs no labels. For every cell it returns the cosine
+    similarity between the given spliced velocity and the steady-state velocity
+    ``u - gamma * s`` (La Manno et al., 2018), with ``gamma`` fitted on the
+    extreme cells of each gene. The training loss cannot tell a velocity field
+    from its time reversal, but this can: on simulated data correctly oriented
+    models score around +0.9 and reversed ones around -0.9.
+
+    It is a diagnostic, not a ground truth. It inherits the assumptions of the
+    steady-state model and will mislead where those fail, so use it together
+    with :func:`cross_boundary_correctness` on transitions you trust. Values
+    near -1 for most cells are a strong sign that a model has learned the
+    reversed solution.
+    """
+    u = get_matrix(adata, unspliced_layer)[0]
+    s = get_matrix(adata, spliced_layer)[0]
+    _, _, gamma = steady_state_rates(u, s)
+    agreement = _cosine(get_matrix(adata, velocity)[0], u - gamma * s)
+    return pd.Series(agreement, index=adata.obs_names, name="steady_state_agreement")
