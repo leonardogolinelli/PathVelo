@@ -15,3 +15,6 @@ figures/
 *.h5ad
 *.pt
 *.gmt
+
+# private working notes
+notes/

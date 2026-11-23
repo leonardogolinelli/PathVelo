@@ -70,9 +70,12 @@ class MaskedLinearDecoder(nn.Module):
         VEGA. A higher program activity then raises the expression of every
         member gene, so the sign of an activity needs no convention. Genes that
         move against the rest of their program end up with a weight near zero.
+        With ``False`` the weights are free and the sign of each latent
+        dimension is arbitrary until :meth:`LineageVIModule.orient_programs`
+        is applied.
     """
 
-    def __init__(self, mask: torch.Tensor, positive: bool = False):
+    def __init__(self, mask: torch.Tensor, positive: bool = True):
         super().__init__()
         n_genes, n_programs = mask.shape
         self.positive = positive
@@ -155,7 +158,7 @@ class LineageVIModule(nn.Module):
     cluster_embedding_dim
         Dimension of that embedding.
     positive_decoder
-        Constrain the decoder weights to be non-negative.
+        Constrain the decoder weights to be non-negative (default).
     """
 
     def __init__(
@@ -166,7 +169,7 @@ class LineageVIModule(nn.Module):
         dropout: float = 0.0,
         n_clusters: int = 0,
         cluster_embedding_dim: int = 32,
-        positive_decoder: bool = False,
+        positive_decoder: bool = True,
     ):
         super().__init__()
         n_genes, n_latent = mask.shape

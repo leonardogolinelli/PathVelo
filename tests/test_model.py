@@ -8,9 +8,10 @@ from lineagevi.module import MaskedLinearDecoder, neighbor_cosine_loss
 from .conftest import FAST
 
 
-def test_masked_decoder_ignores_weights_outside_mask():
+@pytest.mark.parametrize("positive", [True, False])
+def test_masked_decoder_ignores_weights_outside_mask(positive):
     mask = torch.tensor([[1, 0], [0, 1], [1, 1]])
-    decoder = MaskedLinearDecoder(mask)
+    decoder = MaskedLinearDecoder(mask, positive=positive)
     z = torch.randn(4, 2)
     before = decoder(z)
     with torch.no_grad():
@@ -147,7 +148,9 @@ def test_fit_documents_the_same_defaults_as_the_training_loop():
     assert defaults(lvi.LineageVI.fit) == defaults(training.fit)
 
 
-def test_programs_are_oriented_towards_higher_expression(trained):
+def test_free_decoder_is_oriented_towards_higher_expression(adata):
+    trained = lvi.LineageVI(adata, n_hidden=32, positive_decoder=False, device="cpu")
+    trained.fit(**FAST)
     weights = trained.program_weights()
     assert (weights.sum(axis=0) >= 0).all()
     programs = trained.to_program_adata()
@@ -164,7 +167,7 @@ def test_programs_are_oriented_towards_higher_expression(trained):
 
 
 def test_orienting_programs_does_not_change_the_model(adata):
-    model = lvi.LineageVI(adata, n_hidden=32, device="cpu")
+    model = lvi.LineageVI(adata, n_hidden=32, positive_decoder=False, device="cpu")
     model.fit(**FAST)
     before = model.get_outputs()
     with torch.no_grad():  # undo the orientation of two programs by hand, then redo it
@@ -186,8 +189,8 @@ def test_orienting_programs_does_not_change_the_model(adata):
         np.testing.assert_allclose(after[key], before[key], atol=1e-4)
 
 
-def test_positive_decoder_has_no_negative_weights(adata, tmp_path):
-    model = lvi.LineageVI(adata, n_hidden=32, positive_decoder=True, device="cpu")
+def test_decoder_weights_are_non_negative_by_default(adata, tmp_path):
+    model = lvi.LineageVI(adata, n_hidden=32, device="cpu")
     model.fit(**FAST)
     weights = model.program_weights().to_numpy()
     assert (weights >= 0).all() and (weights[adata.varm["mask"] == 0] == 0).all()
@@ -197,3 +200,14 @@ def test_positive_decoder_has_no_negative_weights(adata, tmp_path):
     np.testing.assert_array_equal(
         loaded.get_outputs()["velocity_gp"], model.get_outputs()["velocity_gp"]
     )
+
+
+def test_activity_follows_member_gene_expression(trained):
+    """With non-negative weights a higher activity cannot lower any member gene."""
+    programs = trained.to_program_adata()
+    total = trained.adata.layers["Mu"] + trained.adata.layers["Ms"]
+    masks = trained.adata.varm["mask"] == 1
+    active = programs.X.std(0) > 0.05  # an inactive program has no direction to check
+    assert active.sum() >= programs.n_vars - 1
+    for p in np.flatnonzero(active):
+        assert np.corrcoef(programs.X[:, p], total[:, masks[:, p]].mean(1))[0, 1] > 0

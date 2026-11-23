@@ -112,10 +112,13 @@ class LineageVI:
         keeps PyTorch's default initialisation, as in the original
         implementation. See *Limitations* in the README.
     positive_decoder
-        Constrain the decoder weights to be non-negative. With the default
-        ``False`` the weights are free and each program is oriented after
-        training so that they sum to a positive value; with ``True`` a higher
-        activity raises every member gene by construction.
+        Constrain the decoder weights to be non-negative (default). A higher
+        program activity then raises every member gene by construction, and
+        program velocity is a non-negative weighted sum of member-gene
+        velocities, so neither needs a sign convention. With ``False`` the
+        weights are free, which reconstructs expression better but makes the
+        sign of each program arbitrary; programs are then oriented after
+        training so that their weights sum to a positive value.
     seed
         Seed for weight initialisation.
     device
@@ -145,7 +148,7 @@ class LineageVI:
         program_names_key: str = "terms",
         neighbors_key: str = "knn_indices",
         rate_init: str = "steady_state",
-        positive_decoder: bool = False,
+        positive_decoder: bool = True,
         seed: int = 0,
         device: str | torch.device | None = None,
     ):
@@ -339,9 +342,8 @@ class LineageVI:
 
         ``latent``, ``latent_logvar``
             Posterior over gene-program activities. Activities are relative,
-            not absolute: programs are oriented so that a higher value means
-            the member genes are on balance more highly expressed, but zero has
-            no special meaning.
+            not absolute: a higher value means higher expression of the member
+            genes, but zero has no special meaning and values can be negative.
         ``reconstruction``
             Decoded total expression.
         ``velocity``, ``velocity_u``
@@ -398,10 +400,10 @@ class LineageVI:
         and ``seed`` have the same meaning as in :meth:`get_outputs`.
 
         ``var['sign_coherence']`` is the share of a program's decoder weight
-        that is positive. Near 1, the program behaves like one unit and its
-        activity reads as "more or less expressed". Lower values mean that some
-        member genes move against the rest, so the activity is a contrast
-        between two groups of genes; :meth:`program_weights` shows which.
+        that is positive. It is 1 with the default non-negative decoder. With
+        ``positive_decoder=False``, values below 1 mean that some member genes
+        move against the rest, so the activity is a contrast between two
+        groups of genes; :meth:`program_weights` shows which.
         """
         adata = self.adata if adata is None else adata
         out = self.get_outputs(adata, n_samples=n_samples, seed=seed)
