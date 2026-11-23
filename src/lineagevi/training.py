@@ -1,0 +1,288 @@
+"""Two-regime training loop.
+
+Regime 1 fits the gene-program VAE (encoder + masked decoder) on total
+expression. Regime 2 freezes it and fits the rate decoder so that predicted
+velocities point towards neighbouring cells. Keeping the regimes separate means
+the velocity objective cannot distort the interpretable latent space.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+
+import pandas as pd
+import torch
+import torch.nn.functional as F
+
+from .module import LineageVIModule, kl_divergence, neighbor_cosine_loss
+
+
+@dataclass
+class TrainingData:
+    """Tensors needed for training, all on the same device."""
+
+    unspliced: torch.Tensor  #: (n_cells, n_genes)
+    spliced: torch.Tensor  #: (n_cells, n_genes)
+    neighbors: torch.Tensor  #: (n_cells, k) indices of nearest neighbours, self excluded
+    cluster: torch.Tensor | None = None  #: (n_cells,) cluster index per cell
+
+    @property
+    def n_cells(self) -> int:
+        return self.unspliced.shape[0]
+
+    def cluster_of(self, idx: torch.Tensor) -> torch.Tensor | None:
+        return None if self.cluster is None else self.cluster[idx]
+
+
+def _batches(
+    indices: torch.Tensor, batch_size: int, generator: torch.Generator | None
+) -> Iterator[torch.Tensor]:
+    """Yield mini-batches of ``indices``; shuffled when a generator is given."""
+    if generator is not None:
+        indices = indices[torch.randperm(len(indices), generator=generator)]
+    yield from indices.split(batch_size)
+
+
+def _set_trainable(module: torch.nn.Module | None, trainable: bool) -> None:
+    if module is None:
+        return
+    module.train(trainable)
+    for p in module.parameters():
+        p.requires_grad_(trainable)
+
+
+def _kl_weight(epoch: int, n_epochs: int, max_weight: float, warmup_frac: float) -> float:
+    """Linear warm-up from 0 to ``max_weight`` over the first ``warmup_frac`` of epochs."""
+    warmup_epochs = max(1, int(n_epochs * warmup_frac))
+    if warmup_epochs == 1:
+        return max_weight
+    return max_weight * min(1.0, epoch / (warmup_epochs - 1))
+
+
+def _weighted_mean(rows: list[tuple[int, dict[str, float]]]) -> dict[str, float]:
+    total = sum(n for n, _ in rows)
+    return {key: sum(n * m[key] for n, m in rows) / total for key in rows[0][1]}
+
+
+def train_vae(
+    module: LineageVIModule,
+    data: TrainingData,
+    train_idx: torch.Tensor,
+    val_idx: torch.Tensor,
+    *,
+    epochs: int,
+    batch_size: int,
+    lr: float,
+    kl_weight: float,
+    kl_warmup_frac: float,
+    generator: torch.Generator,
+    noise_generator: torch.Generator,
+    verbose: bool = False,
+) -> list[dict]:
+    """Regime 1: fit encoder and masked decoder to reconstruct ``u + s``."""
+    _set_trainable(module.encoder, True)
+    _set_trainable(module.decoder, True)
+    _set_trainable(module.rate_decoder, False)
+    _set_trainable(module.cluster_embedding, False)
+    params = [*module.encoder.parameters(), *module.decoder.parameters()]
+    optimizer = torch.optim.Adam(params, lr=lr)
+
+    def step(idx: torch.Tensor, weight: float) -> tuple[torch.Tensor, dict[str, float]]:
+        u, s = data.unspliced[idx], data.spliced[idx]
+        mean, logvar = module.encode(u, s)
+        z = module.sample(mean, logvar, noise_generator)
+        reconstruction = F.mse_loss(module.decode(z), u + s)
+        kl = kl_divergence(mean, logvar)
+        loss = reconstruction + weight * kl
+        return loss, {
+            "loss": loss.item(),
+            "reconstruction": reconstruction.item(),
+            "kl": kl.item(),
+        }
+
+    history = []
+    for epoch in range(epochs):
+        weight = _kl_weight(epoch, epochs, kl_weight, kl_warmup_frac)
+        module.encoder.train()
+        rows = []
+        for idx in _batches(train_idx, batch_size, generator):
+            loss, metrics = step(idx, weight)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            rows.append((len(idx), metrics))
+        record = {"regime": "vae", "epoch": epoch, "kl_weight": weight, **_weighted_mean(rows)}
+
+        if len(val_idx):
+            module.encoder.eval()
+            with torch.no_grad():
+                rows = [(len(i), step(i, weight)[1]) for i in _batches(val_idx, batch_size, None)]
+            record |= {f"val_{k}": v for k, v in _weighted_mean(rows).items()}
+
+        history.append(record)
+        if verbose:
+            _log(record, epochs)
+    return history
+
+
+def train_velocity(
+    module: LineageVIModule,
+    data: TrainingData,
+    train_idx: torch.Tensor,
+    val_idx: torch.Tensor,
+    *,
+    epochs: int,
+    batch_size: int,
+    lr: float,
+    n_neighbors: int,
+    program_loss_weight: float,
+    generator: torch.Generator,
+    noise_generator: torch.Generator,
+    verbose: bool = False,
+) -> list[dict]:
+    """Regime 2: fit the rate decoder with the VAE frozen.
+
+    The loss compares the concatenated ``[unspliced, spliced]`` velocity with
+    displacements to the ``n_neighbors`` nearest cells. If
+    ``program_loss_weight > 0`` the same loss is added in gene-program space,
+    using the projected velocity and displacements between latent means.
+    """
+    if n_neighbors > data.neighbors.shape[1]:
+        raise ValueError(
+            f"n_neighbors={n_neighbors} but only {data.neighbors.shape[1]} neighbours are stored."
+        )
+    _set_trainable(module.encoder, False)
+    _set_trainable(module.decoder, False)
+    _set_trainable(module.rate_decoder, True)
+    _set_trainable(module.cluster_embedding, True)
+    params = list(module.rate_decoder.parameters())
+    if module.cluster_embedding is not None:
+        params += list(module.cluster_embedding.parameters())
+    optimizer = torch.optim.Adam(params, lr=lr)
+
+    neighbors = data.neighbors[:, :n_neighbors]
+    state = torch.cat([data.unspliced, data.spliced], dim=1)
+    with torch.no_grad():
+        latent_mean = torch.cat(
+            [
+                module.encode(data.unspliced[i], data.spliced[i])[0]
+                for i in torch.arange(data.n_cells, device=state.device).split(batch_size)
+            ]
+        )
+
+    def step(idx: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
+        u, s = data.unspliced[idx], data.spliced[idx]
+        with torch.no_grad():
+            z = module.sample(*module.encode(u, s), noise_generator)
+        v = module.velocity(u, s, z, data.cluster_of(idx))
+        gene_loss = neighbor_cosine_loss(
+            torch.cat([v.unspliced, v.spliced], dim=1), state[idx], state[neighbors[idx]]
+        )
+        program_loss = neighbor_cosine_loss(
+            module.project_to_programs(v.spliced), latent_mean[idx], latent_mean[neighbors[idx]]
+        )
+        loss = gene_loss + program_loss_weight * program_loss
+        return loss, {
+            "loss": loss.item(),
+            "gene_loss": gene_loss.item(),
+            "program_loss": program_loss.item(),
+        }
+
+    history = []
+    for epoch in range(epochs):
+        module.rate_decoder.train()
+        rows = []
+        for idx in _batches(train_idx, batch_size, generator):
+            loss, metrics = step(idx)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            rows.append((len(idx), metrics))
+        record = {"regime": "velocity", "epoch": epoch, **_weighted_mean(rows)}
+
+        if len(val_idx):
+            module.rate_decoder.eval()
+            with torch.no_grad():
+                rows = [(len(i), step(i)[1]) for i in _batches(val_idx, batch_size, None)]
+            record |= {f"val_{k}": v for k, v in _weighted_mean(rows).items()}
+
+        history.append(record)
+        if verbose:
+            _log(record, epochs)
+    return history
+
+
+def fit(
+    module: LineageVIModule,
+    data: TrainingData,
+    *,
+    epochs_vae: int = 400,
+    epochs_velocity: int = 150,
+    batch_size: int = 256,
+    lr_vae: float = 1e-2,
+    lr_velocity: float = 5e-3,
+    kl_weight: float = 0.5,
+    kl_warmup_frac: float = 0.2,
+    n_neighbors: int = 10,
+    program_loss_weight: float = 0.0,
+    train_size: float = 0.9,
+    seed: int = 0,
+    verbose: bool = False,
+) -> pd.DataFrame:
+    """Run both training regimes and return the per-epoch loss history.
+
+    Either regime can be skipped by setting its number of epochs to zero, for
+    example to retrain only the velocity head on top of an existing VAE.
+    """
+    if not 0 < train_size <= 1:
+        raise ValueError("train_size must be in (0, 1].")
+    device = data.unspliced.device
+    generator = torch.Generator().manual_seed(seed)
+    noise_generator = torch.Generator(device=device).manual_seed(seed)
+
+    permutation = torch.randperm(data.n_cells, generator=generator).to(device)
+    n_train = data.n_cells if train_size == 1 else max(1, int(data.n_cells * train_size))
+    train_idx, val_idx = permutation[:n_train], permutation[n_train:]
+
+    history: list[dict] = []
+    if epochs_vae > 0:
+        history += train_vae(
+            module,
+            data,
+            train_idx,
+            val_idx,
+            epochs=epochs_vae,
+            batch_size=batch_size,
+            lr=lr_vae,
+            kl_weight=kl_weight,
+            kl_warmup_frac=kl_warmup_frac,
+            generator=generator,
+            noise_generator=noise_generator,
+            verbose=verbose,
+        )
+    if epochs_velocity > 0:
+        history += train_velocity(
+            module,
+            data,
+            train_idx,
+            val_idx,
+            epochs=epochs_velocity,
+            batch_size=batch_size,
+            lr=lr_velocity,
+            n_neighbors=n_neighbors,
+            program_loss_weight=program_loss_weight,
+            generator=generator,
+            noise_generator=noise_generator,
+            verbose=verbose,
+        )
+    module.eval()
+    return pd.DataFrame(history)
+
+
+def _log(record: dict, n_epochs: int) -> None:
+    epoch = record["epoch"] + 1
+    if epoch == 1 or epoch % 25 == 0 or epoch == n_epochs:
+        shown = {k: v for k, v in record.items() if k not in ("regime", "epoch", "kl_weight")}
+        metrics = "  ".join(f"{k}={v:.4f}" for k, v in shown.items())
+        print(f"[{record['regime']}] epoch {epoch:>4}/{n_epochs}  {metrics}")

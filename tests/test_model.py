@@ -1,0 +1,108 @@
+import numpy as np
+import pytest
+import torch
+
+import lineagevi as lvi
+from lineagevi.module import MaskedLinearDecoder, neighbor_cosine_loss
+
+from .conftest import FAST
+
+
+def test_masked_decoder_ignores_weights_outside_mask():
+    mask = torch.tensor([[1, 0], [0, 1], [1, 1]])
+    decoder = MaskedLinearDecoder(mask)
+    z = torch.randn(4, 2)
+    before = decoder(z)
+    with torch.no_grad():
+        decoder.linear.weight[0, 1] = 100.0  # gene 0 is not in program 1
+    assert torch.equal(decoder(z), before)
+
+
+def test_neighbor_cosine_loss_is_zero_when_pointing_at_a_neighbor():
+    x = torch.zeros(1, 3)
+    neighbors = torch.tensor([[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]])
+    assert neighbor_cosine_loss(torch.tensor([[0.0, 2.0, 0.0]]), x, neighbors).item() == 0
+    assert neighbor_cosine_loss(torch.tensor([[0.0, -2.0, 0.0]]), x, neighbors).item() == 1
+
+
+def test_velocity_obeys_the_kinetic_equations(trained):
+    adata, out = trained.adata, trained.get_outputs()
+    u, s = adata.layers["Mu"], adata.layers["Ms"]
+    assert (out["alpha"] > 0).all() and (out["beta"] > 0).all() and (out["gamma"] > 0).all()
+    np.testing.assert_allclose(out["velocity_u"], out["alpha"] - out["beta"] * u, atol=1e-5)
+    np.testing.assert_allclose(out["velocity"], out["beta"] * u - out["gamma"] * s, atol=1e-5)
+
+
+def test_program_velocity_is_projection_onto_decoder_weights(trained):
+    out = trained.get_outputs()
+    weights = trained.program_weights().to_numpy()
+    np.testing.assert_allclose(out["velocity_gp"], out["velocity"] @ weights, rtol=1e-4, atol=1e-5)
+    assert (weights[trained.adata.varm["mask"] == 0] == 0).all()
+
+
+def test_training_reduces_both_losses(trained):
+    history = trained.history
+    for regime in ("vae", "velocity"):
+        loss = history.loc[history["regime"] == regime, "loss"].to_numpy()
+        assert loss[-1] < loss[0]
+    assert {"val_loss", "reconstruction", "kl", "gene_loss"} <= set(trained.history.columns)
+
+
+def test_velocity_regime_leaves_the_vae_untouched(adata):
+    model = lvi.LineageVI(adata, n_hidden=32, device="cpu")
+    model.fit(**FAST | {"epochs_velocity": 0})
+    latent = model.get_outputs()["latent"]
+    model.fit(**FAST | {"epochs_vae": 0})
+    np.testing.assert_array_equal(model.get_outputs()["latent"], latent)
+    assert list(model.history["regime"].unique()) == ["vae", "velocity"]
+
+
+def test_training_is_reproducible(adata):
+    def run():
+        model = lvi.LineageVI(adata, n_hidden=32, seed=1, device="cpu")
+        model.fit(**FAST, seed=1)
+        return model.get_outputs()["velocity"]
+
+    np.testing.assert_array_equal(run(), run())
+
+
+def test_outputs_are_deterministic_unless_sampled(trained):
+    a, b = trained.get_outputs(), trained.get_outputs()
+    np.testing.assert_array_equal(a["velocity"], b["velocity"])
+    sampled = trained.get_outputs(n_samples=3, seed=0)
+    assert sampled["velocity"].shape == a["velocity"].shape
+    assert not np.allclose(sampled["velocity"], a["velocity"])
+    np.testing.assert_array_equal(sampled["latent"], a["latent"])
+
+
+def test_annotate_and_program_adata(trained):
+    adata = trained.adata
+    assert adata.layers["velocity"].shape == adata.shape
+    assert adata.obsm["X_lineagevi"].shape == (adata.n_obs, 6)
+    programs = trained.to_program_adata()
+    assert programs.shape == (adata.n_obs, 6)
+    assert list(programs.var_names) == adata.uns["terms"]
+    np.testing.assert_array_equal(programs.layers["velocity"], adata.obsm["velocity_gp"])
+
+
+def test_save_and_load_roundtrip(trained, tmp_path):
+    trained.save(tmp_path / "model.pt")
+    loaded = lvi.LineageVI.load(tmp_path / "model.pt", trained.adata, device="cpu")
+    np.testing.assert_array_equal(
+        loaded.get_outputs()["velocity"], trained.get_outputs()["velocity"]
+    )
+    assert len(loaded.history) == len(trained.history)
+    with pytest.raises(ValueError, match="var_names"):
+        lvi.LineageVI.load(tmp_path / "model.pt", trained.adata[:, ::-1].copy())
+
+
+def test_missing_inputs_give_clear_errors(adata):
+    del adata.obsm["knn_indices"]
+    with pytest.raises(KeyError, match="knn_indices"):
+        lvi.LineageVI(adata)
+
+
+def test_too_many_neighbors_requested(adata):
+    model = lvi.LineageVI(adata, n_hidden=32, device="cpu")
+    with pytest.raises(ValueError, match="n_neighbors"):
+        model.fit(**FAST, n_neighbors=50)
