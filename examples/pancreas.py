@@ -95,9 +95,19 @@ def main() -> None:
     )
 
     # ----------------------------------------------------- program analysis
-    lvi.tl.differential(
+    differential = lvi.tl.differential(
         adata, "clusters", key="velocity_gp", feature_names=model.program_names
-    ).to_csv(args.out / "differential_program_velocity.csv", index=False)
+    )
+    differential.to_csv(args.out / "differential_program_velocity.csv", index=False)
+
+    # Programs with the most distinctive velocity in beta cells, along velocity pseudotime.
+    scv.tl.velocity_pseudotime(adata)
+    top = differential.query("group == 'Beta'")["feature"].head(4).tolist()
+    lvi.pl.program_trends(adata, top, time_key="velocity_pseudotime")
+    plt.savefig(args.out / "program_trends_beta.png", dpi=150)
+    lvi.metrics.trend_consistency(adata, "velocity_pseudotime").to_csv(
+        args.out / "trend_consistency.csv"
+    )
 
     knockout = lvi.tl.perturb_genes(model, "Gcg", groupby="clusters", group="Alpha")
     knockout.programs.to_csv(args.out / "gcg_knockout_alpha_programs.csv")

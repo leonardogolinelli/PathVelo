@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
 import pandas as pd
 from anndata import AnnData
 from matplotlib import pyplot as plt
 from matplotlib.axes import Axes
 
-from ._utils import get_matrix
+from ._utils import binned_means, feature_names, get_matrix
 
 
 def loss_curves(history: pd.DataFrame) -> np.ndarray:
@@ -85,3 +87,63 @@ def phase_plane(
     )
     ax.set(title=gene, xlabel="spliced", ylabel="unspliced")
     return ax
+
+
+def program_trends(
+    adata: AnnData,
+    programs: Sequence[str] | str,
+    time_key: str,
+    *,
+    n_bins: int = 20,
+    activity: str = "X_lineagevi",
+    velocity: str = "velocity_gp",
+) -> np.ndarray:
+    """Activity and velocity of gene programs along (pseudo)time.
+
+    One column per program: the top panel shows program activity, the bottom
+    panel program velocity, both as single cells (grey) and as the mean within
+    ``n_bins`` equal-sized time bins (line). Where activity rises the velocity
+    should be positive, and negative where it falls.
+
+    Parameters
+    ----------
+    programs
+        Names of the programs to show.
+    time_key
+        Column of ``adata.obs`` with a (pseudo)time, e.g. ``'velocity_pseudotime'``
+        from scVelo or any other ordering of the cells.
+    activity, velocity
+        Keys of the two matrices to plot. The defaults are the program-level
+        outputs of :meth:`lineagevi.LineageVI.annotate`; pass ``'Ms'`` and
+        ``'velocity'`` (with gene names as ``programs``) for gene-level trends.
+
+    Returns
+    -------
+    Array of axes with shape ``(2, n_programs)``.
+    """
+    programs = [programs] if isinstance(programs, str) else list(programs)
+    names = feature_names(adata, activity)
+    if missing := [p for p in programs if p not in names]:
+        raise KeyError(f"Unknown programs: {missing}")
+    columns = [names.index(p) for p in programs]
+
+    time = adata.obs[time_key].to_numpy(dtype=float)
+    cells = [get_matrix(adata, key)[0] for key in (activity, velocity)]
+    centres, means = binned_means(adata, time_key, (activity, velocity), n_bins)
+
+    fig, axes = plt.subplots(
+        2, len(programs), figsize=(3.2 * len(programs), 4.6), sharex=True, squeeze=False
+    )
+    for col, (name, j) in enumerate(zip(programs, columns, strict=True)):
+        for row, label in enumerate(("activity", "velocity")):
+            ax = axes[row, col]
+            ax.scatter(time, cells[row][:, j], s=3, color="0.8", linewidths=0, rasterized=True)
+            ax.plot(centres, means[row][:, j], color="#1f4e9c", linewidth=2)
+            ax.spines[["top", "right"]].set_visible(False)
+            if col == 0:
+                ax.set_ylabel(label)
+        axes[1, col].axhline(0, color="0.4", linewidth=0.8, linestyle=":")
+        axes[0, col].set_title(name if len(name) <= 36 else name[:33] + "...", fontsize=9)
+        axes[1, col].set_xlabel(time_key)
+    fig.tight_layout()
+    return axes

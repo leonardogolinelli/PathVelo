@@ -36,7 +36,8 @@ def test_velocity_obeys_the_kinetic_equations(trained):
 def test_program_velocity_is_projection_onto_decoder_weights(trained):
     out = trained.get_outputs()
     weights = trained.program_weights().to_numpy()
-    np.testing.assert_allclose(out["velocity_gp"], out["velocity"] @ weights, rtol=1e-4, atol=1e-5)
+    total = out["velocity_u"] + out["velocity"]
+    np.testing.assert_allclose(out["velocity_gp"], total @ weights, rtol=1e-4, atol=1e-4)
     assert (weights[trained.adata.varm["mask"] == 0] == 0).all()
 
 
@@ -106,3 +107,27 @@ def test_too_many_neighbors_requested(adata):
     model = lvi.LineageVI(adata, n_hidden=32, device="cpu")
     with pytest.raises(ValueError, match="n_neighbors"):
         model.fit(**FAST, n_neighbors=50)
+
+
+def test_rate_decoder_starts_at_the_steady_state_model(adata):
+    model = lvi.LineageVI(adata, n_hidden=32, device="cpu")
+    out = model.get_outputs()
+    _, _, gamma = lvi.model.steady_state_rates(adata.layers["Mu"], adata.layers["Ms"])
+    np.testing.assert_allclose(out["beta"], 1.0, atol=0.2)
+    np.testing.assert_allclose(np.median(out["gamma"], axis=0), gamma, atol=0.1)
+
+    constant = lvi.LineageVI(adata, n_hidden=32, rate_init="constant", device="cpu")
+    assert abs(np.median(constant.get_outputs()["beta"]) - np.log(2)) < 0.1
+    with pytest.raises(ValueError, match="rate_init"):
+        lvi.LineageVI(adata, rate_init="random")
+
+
+def test_direction_is_right_when_every_gene_is_induced():
+    """Regression test: with a constant initialisation this trajectory is learned backwards."""
+    adata = lvi.datasets.simulate(n_cells=400, induced_fraction=1.0)
+    model = lvi.LineageVI(adata, n_hidden=32, device="cpu")
+    model.fit(epochs_vae=60, epochs_velocity=60)
+    model.annotate()
+    transitions = [("early", "mid"), ("mid", "late"), ("late", "end")]
+    scores = lvi.metrics.cross_boundary_correctness(adata, "stage", transitions)
+    assert (scores["score"] > 0.5).all()

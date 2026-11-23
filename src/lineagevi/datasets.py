@@ -13,6 +13,7 @@ def simulate(
     n_genes: int = 120,
     n_programs: int = 8,
     *,
+    induced_fraction: float = 0.5,
     k: int = 20,
     noise: float = 0.02,
     seed: int = 0,
@@ -20,8 +21,9 @@ def simulate(
     """Simulate cells along one trajectory with splicing kinetics.
 
     Genes are grouped into programs that switch on one after another along
-    latent time; half of the programs are induced and half repressed. Unspliced
-    and spliced abundances follow the analytic solution of
+    latent time; a fraction ``induced_fraction`` of the programs is switched on
+    and the rest switched off. Unspliced and spliced abundances follow the
+    analytic solution of
 
     .. math::
         \\dot u = \\alpha - \\beta u, \\qquad \\dot s = \\beta u - \\gamma s
@@ -41,7 +43,9 @@ def simulate(
 
     program_of_gene = np.arange(n_genes) % n_programs
     onset = np.linspace(0.5, 7.5, n_programs)[program_of_gene] + rng.normal(0, 0.2, n_genes)
-    induced = (program_of_gene % 2 == 0)[None, :]
+    # Spread the induced programs evenly along the trajectory; the rest are repressed.
+    steps = np.floor(np.arange(n_programs + 1) * induced_fraction)
+    induced = (np.diff(steps) > 0)[program_of_gene][None, :]
     alpha = rng.uniform(1.0, 3.0, n_genes)
     beta = rng.uniform(0.8, 1.5, n_genes)
     gamma = rng.uniform(0.3, 0.7, n_genes)

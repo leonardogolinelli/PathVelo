@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from anndata import AnnData
 
-from ._utils import get_matrix
+from ._utils import binned_means, feature_names, get_matrix
 
 
 def _cosine(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -90,3 +90,31 @@ def in_cluster_coherence(
     with np.errstate(invalid="ignore"):
         per_cell = np.where(same, cosine, 0).sum(1) / same.sum(1)
     return pd.Series(per_cell, index=labels).groupby(level=0).mean().rename("coherence")
+
+
+def trend_consistency(
+    adata: AnnData,
+    time_key: str,
+    *,
+    activity: str = "X_lineagevi",
+    velocity: str = "velocity_gp",
+    n_bins: int = 20,
+) -> pd.Series:
+    """Does each program's velocity agree with how its activity changes over time?
+
+    Cells are grouped into ``n_bins`` equal-sized bins along
+    ``adata.obs[time_key]``. For every feature, the score is the Pearson
+    correlation, across bins, between the mean velocity and the slope of the
+    mean activity. A velocity that is the time derivative of the activity
+    scores +1; one that points against the trend scores -1.
+
+    If the (pseudo)time was itself derived from these velocities this is a test
+    of self-consistency, not an independent validation.
+    """
+    time, (state, rate) = binned_means(adata, time_key, (activity, velocity), n_bins)
+    slope = np.gradient(state, time, axis=0)
+    slope, rate = slope - slope.mean(0), rate - rate.mean(0)
+    norm = np.linalg.norm(slope, axis=0) * np.linalg.norm(rate, axis=0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        score = (slope * rate).sum(0) / norm
+    return pd.Series(score, index=feature_names(adata, activity), name="trend_consistency")

@@ -27,6 +27,23 @@ _SAMPLED_OUTPUTS = (
 )
 
 
+def steady_state_rates(
+    u: np.ndarray, s: np.ndarray, quantile: float = 0.05
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per-gene ``(alpha, beta, gamma)`` of the steady-state velocity model.
+
+    With the splicing rate fixed to one, the degradation rate of a gene is the
+    slope of unspliced on spliced abundance among the cells in the extreme
+    quantiles of spliced abundance, which are assumed to be close to steady
+    state (La Manno et al., 2018). The transcription rate is set to the median
+    unspliced abundance, which gives the unspliced velocity no preferred sign.
+    """
+    low, high = np.quantile(s, [quantile, 1 - quantile], axis=0)
+    extreme = (s <= low) | (s >= high)
+    gamma = (u * s * extreme).sum(0) / np.maximum((s * s * extreme).sum(0), 1e-8)
+    return np.median(u, axis=0), np.ones(u.shape[1]), gamma
+
+
 class LineageVI:
     """RNA velocity resolved at the level of gene programs.
 
@@ -53,6 +70,12 @@ class LineageVI:
     neighbors_key
         Key in ``adata.obsm`` holding an ``(n_cells, k)`` integer array of
         neighbour indices, self excluded, nearest first.
+    rate_init
+        How the rate decoder starts out. ``'steady_state'`` initialises it at
+        the classic steady-state solution (see :func:`steady_state_rates`),
+        which anchors the direction of time before training; ``'constant'``
+        keeps PyTorch's default initialisation, as in the original
+        implementation. See *Limitations* in the README.
     seed
         Seed for weight initialisation.
     device
@@ -81,9 +104,12 @@ class LineageVI:
         mask_key: str = "mask",
         program_names_key: str = "terms",
         neighbors_key: str = "knn_indices",
+        rate_init: str = "steady_state",
         seed: int = 0,
         device: str | torch.device | None = None,
     ):
+        if rate_init not in ("steady_state", "constant"):
+            raise ValueError("rate_init must be 'steady_state' or 'constant'.")
         for layer in (unspliced_layer, spliced_layer):
             if layer not in adata.layers:
                 raise KeyError(f"adata.layers[{layer!r}] not found.")
@@ -130,6 +156,7 @@ class LineageVI:
             mask_key=mask_key,
             program_names_key=program_names_key,
             neighbors_key=neighbors_key,
+            rate_init=rate_init,
             seed=seed,
         )
         torch.manual_seed(seed)
@@ -142,6 +169,10 @@ class LineageVI:
             cluster_embedding_dim=cluster_embedding_dim,
         ).to(self.device)
         self.module.eval()
+        if rate_init == "steady_state":
+            u, s, _ = self._arrays(adata)
+            rates = [torch.from_numpy(r.astype(np.float32)) for r in steady_state_rates(u, s)]
+            self.module.rate_decoder.set_initial_rates(*rates)
         self.history = pd.DataFrame()
 
     def __repr__(self) -> str:
@@ -214,7 +245,8 @@ class LineageVI:
         ``velocity``, ``velocity_u``
             Spliced and unspliced velocity per gene.
         ``velocity_gp``
-            Velocity per gene program.
+            Velocity per gene program (total gene velocity projected onto the
+            decoder weights).
         ``alpha``, ``beta``, ``gamma``
             Transcription, splicing and degradation rates per gene.
         """
@@ -315,7 +347,7 @@ class LineageVI:
             "reconstruction": self.module.decode(z),
             "velocity": v.spliced,
             "velocity_u": v.unspliced,
-            "velocity_gp": self.module.project_to_programs(v.spliced),
+            "velocity_gp": self.module.project_to_programs(v.unspliced + v.spliced),
             "alpha": v.alpha,
             "beta": v.beta,
             "gamma": v.gamma,

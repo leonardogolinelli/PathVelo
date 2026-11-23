@@ -101,6 +101,24 @@ class RateDecoder(nn.Module):
         alpha, beta, gamma = F.softplus(self.head(self.body(h))).chunk(3, dim=-1)
         return alpha, beta, gamma
 
+    @torch.no_grad()
+    def set_initial_rates(
+        self,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        gamma: torch.Tensor,
+        weight_scale: float = 0.1,
+    ) -> None:
+        """Make the untrained decoder predict the given per-gene rates for every cell.
+
+        The output biases are set to the inverse softplus of the rates and the
+        output weights are shrunk, so that the initial prediction stays close
+        to these values whatever the latent state.
+        """
+        rates = torch.cat([alpha, beta, gamma]).to(self.head.bias).clamp_min(1e-3)
+        self.head.bias.copy_(rates + torch.log(-torch.expm1(-rates)))
+        self.head.weight.mul_(weight_scale)
+
 
 class Velocity(NamedTuple):
     """Velocities and the kinetic rates they were computed from."""
@@ -194,13 +212,15 @@ class LineageVIModule(nn.Module):
         alpha, beta, gamma = self.rate_decoder(h)
         return Velocity(alpha - beta * u, beta * u - gamma * s, alpha, beta, gamma)
 
-    def project_to_programs(self, spliced_velocity: torch.Tensor) -> torch.Tensor:
-        """Gene-program velocity: spliced velocity projected onto decoder weights.
+    def project_to_programs(self, velocity: torch.Tensor) -> torch.Tensor:
+        """Gene-program velocity: gene velocity projected onto decoder weights.
 
-        The decoder models expression as ``x ~ W z``, so a displacement ``dx`` in
-        gene space is read out in program space as ``W^T dx``.
+        The decoder models total expression as ``u + s ~ W z``, so a
+        displacement ``dx`` in gene space is read out in program space as
+        ``W^T dx``. To be consistent with that, ``velocity`` should be the
+        velocity of total expression, i.e. unspliced plus spliced velocity.
         """
-        return spliced_velocity @ self.decoder.weight
+        return velocity @ self.decoder.weight
 
 
 # ---------------------------------------------------------------------- losses

@@ -35,7 +35,8 @@ Training happens in two regimes:
    state. Velocity follows from the usual splicing kinetics, and the network is
    trained so that each cell's velocity points towards one of its neighbours.
 
-Gene-program velocity is the gene velocity projected onto the decoder weights.
+Gene-program velocity is the total (unspliced + spliced) gene velocity projected
+onto the decoder weights.
 Freezing the VAE in the second regime keeps the velocity objective from
 distorting the interpretable latent space.
 
@@ -69,12 +70,16 @@ lvi.metrics.cross_boundary_correctness(
 # In-silico knock-out of one gene in one group of cells
 knockout = lvi.tl.perturb_genes(model, "gene_0", groupby="stage", group="mid")
 knockout.programs.head()
+
+# Program activity and program velocity along (pseudo)time
+lvi.pl.program_trends(adata, ["program_1", "program_2"], time_key="time")
 ```
 
 For real data, [`examples/pancreas.py`](examples/pancreas.py) runs the whole
 analysis on the scVelo pancreas dataset: preprocessing with GO gene sets,
-training, direction metrics, stream plots in gene and program space,
-differential program velocity, a perturbation and uncertainty.
+training, direction metrics, stream plots in gene and program space, program
+trends along velocity pseudotime, differential program velocity, a perturbation
+and uncertainty.
 
 ```bash
 python examples/pancreas.py --out outputs/pancreas
@@ -102,19 +107,26 @@ spliced/unspliced counts. Gene sets can be any GMT file;
 | `lvi.LineageVI` | build, `fit`, `get_outputs`, `annotate`, `to_program_adata`, `program_weights`, `save` / `load` |
 | `lvi.pp` | `read_gmt`, `add_gene_programs`, `knn_indices`, `preprocess`, `download_enrichr_library` |
 | `lvi.tl` | `differential` (one-vs-rest test on any layer), `perturb_genes`, `perturb_programs`, `velocity_uncertainty` |
-| `lvi.metrics` | `cross_boundary_correctness`, `in_cluster_coherence` |
-| `lvi.pl` | `phase_plane`, `loss_curves` |
+| `lvi.metrics` | `cross_boundary_correctness`, `in_cluster_coherence`, `trend_consistency` |
+| `lvi.pl` | `phase_plane`, `program_trends`, `loss_curves` |
 | `lvi.datasets` | `simulate`: toy trajectory with ground-truth velocity |
 | `lvi.module`, `lvi.training` | the PyTorch network, losses and the two-regime training loop |
 
 ## Limitations
 
-- **Check the direction on your data.** The velocity loss rewards pointing at
-  *any* neighbour, ahead or behind, so the arrow of time is constrained only by
-  the kinetic equations. On the simulated data the learned direction is correct
-  (cross-boundary score ≈ 0.90 over five seeds, against 0.92 for the true
-  velocity), but this is not guaranteed on real data. Use
-  `lvi.metrics.cross_boundary_correctness` with transitions you trust.
+- **Check the direction of time on your data.** The velocity loss rewards
+  pointing at *any* neighbour, ahead or behind, so it has two equally good
+  solutions and the initialisation decides between them. With a constant
+  initialisation, simulated trajectories in which every gene is switched on are
+  learned backwards (cross-boundary score -0.79). LineageVI therefore starts the
+  rate decoder at the steady-state solution (`rate_init="steady_state"`), which
+  gives the right direction in every simulated setting (about 0.90, against
+  0.92 for the true velocity). This has not yet been confirmed on real data,
+  and it inherits the steady-state assumption that the most extreme cells of
+  each gene are close to equilibrium. Use
+  `lvi.metrics.cross_boundary_correctness` with transitions you trust;
+  [`examples/direction_of_time.py`](examples/direction_of_time.py) reproduces
+  the simulated comparison.
 - **Not benchmarked.** There is no systematic comparison with scVelo, veloVI,
   cellDancer or DeepVelo yet.
 - **Program velocities are projections.** Their scale depends on the size and

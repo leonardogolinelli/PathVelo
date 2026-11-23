@@ -180,7 +180,9 @@ def train_velocity(
             torch.cat([v.unspliced, v.spliced], dim=1), state[idx], state[neighbors[idx]]
         )
         program_loss = neighbor_cosine_loss(
-            module.project_to_programs(v.spliced), latent_mean[idx], latent_mean[neighbors[idx]]
+            module.project_to_programs(v.unspliced + v.spliced),
+            latent_mean[idx],
+            latent_mean[neighbors[idx]],
         )
         loss = gene_loss + program_loss_weight * program_loss
         return loss, {

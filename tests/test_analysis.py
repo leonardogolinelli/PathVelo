@@ -122,3 +122,23 @@ def test_plots_run(trained):
     assert len(lvi.pl.loss_curves(trained.history)) == 2
     ax = lvi.pl.phase_plane(trained.adata, "gene_0", color="stage")
     assert ax.get_xlabel() == "spliced"
+
+
+def test_trend_consistency_on_ground_truth(adata):
+    """The true velocity is the time derivative of spliced abundance, so it must agree."""
+    scores = lvi.metrics.trend_consistency(adata, "time", activity="Ms", velocity="true_velocity")
+    assert list(scores.index) == list(adata.var_names)
+    assert scores.median() > 0.9
+    adata.layers["backwards"] = -adata.layers["true_velocity"]
+    flipped = lvi.metrics.trend_consistency(adata, "time", activity="Ms", velocity="backwards")
+    assert flipped.median() < -0.9
+
+
+def test_program_trends_plot(trained):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    axes = lvi.pl.program_trends(trained.adata, ["program_0", "program_3"], "time")
+    assert axes.shape == (2, 2)
+    with pytest.raises(KeyError, match="Unknown programs"):
+        lvi.pl.program_trends(trained.adata, "nope", "time")
