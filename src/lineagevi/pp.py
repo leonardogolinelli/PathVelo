@@ -256,6 +256,44 @@ def knn_indices(
     adata.obsm[key_added] = indices
 
 
+def neighbor_graph(
+    adata: AnnData, n_neighbors: int = 200, *, use_rep: str = "X_pca", n_pcs: int | None = None
+) -> None:
+    """Exact nearest-neighbour graph in a low-dimensional representation.
+
+    Writes ``adata.obsp['distances']`` (each cell's ``n_neighbors - 1`` nearest
+    cells, as scanpy does), ``adata.obsp['connectivities']`` (1 where either
+    cell is among the other's neighbours) and ``adata.uns['neighbors']``, so
+    that scanpy tools which need a graph (UMAP, Leiden, diffusion maps) can use
+    it. The search is exact, which keeps preprocessing deterministic and
+    independent of approximate-neighbour backends.
+    """
+    from sklearn.neighbors import NearestNeighbors
+
+    x = np.asarray(adata.obsm[use_rep])[:, :n_pcs]
+    k = min(n_neighbors, adata.n_obs) - 1
+    distance, index = NearestNeighbors(n_neighbors=k + 1).fit(x).kneighbors(x)
+    rows = np.repeat(np.arange(adata.n_obs), k + 1)
+    keep = index.ravel() != rows  # drop each cell itself, wherever it was returned
+    shape = (adata.n_obs, adata.n_obs)
+    distances = sp.csr_matrix((distance.ravel()[keep], (rows[keep], index.ravel()[keep])), shape)
+    linked = sp.csr_matrix(
+        (np.ones(keep.sum(), np.float32), (rows[keep], index.ravel()[keep])), shape
+    )
+    adata.obsp["distances"] = distances
+    adata.obsp["connectivities"] = ((linked + linked.T) > 0).astype(np.float32).tocsr()
+    adata.uns["neighbors"] = {
+        "connectivities_key": "connectivities",
+        "distances_key": "distances",
+        "params": {
+            "n_neighbors": n_neighbors,
+            "method": "exact",
+            "metric": "euclidean",
+            "use_rep": use_rep,
+        },
+    }
+
+
 def moments(
     adata: AnnData,
     *,
@@ -320,7 +358,8 @@ def preprocess(
     5. drop programs left with fewer than ``min_genes_per_program`` genes and,
        if ``max_program_overlap`` is given, programs that nearly duplicate a
        larger one (:func:`remove_redundant_programs`);
-    6. build a neighbour graph on ``n_pcs`` principal components and smooth
+    6. build an exact neighbour graph (:func:`neighbor_graph`) on ``n_pcs``
+       principal components and smooth
        unspliced and spliced abundances over ``n_neighbors`` neighbours
        (:func:`moments`);
     7. store the ``k`` nearest neighbours of every cell (:func:`knn_indices`).
@@ -385,7 +424,7 @@ def preprocess(
 
     n_pcs = min(n_pcs, adata.n_vars - 1, adata.n_obs - 1)
     sc.pp.pca(adata, n_comps=n_pcs)
-    sc.pp.neighbors(adata, n_neighbors=n_neighbors, n_pcs=n_pcs)
+    neighbor_graph(adata, n_neighbors=n_neighbors, n_pcs=n_pcs)
     moments(adata)
     knn_indices(adata, k=k)
     return adata

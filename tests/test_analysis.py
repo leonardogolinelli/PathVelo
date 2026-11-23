@@ -283,3 +283,16 @@ def test_steady_state_agreement_separates_forward_from_reversed(adata):
     backward = lvi.metrics.steady_state_agreement(adata, velocity="backwards")
     assert list(forward.index) == list(adata.obs_names)
     assert forward.median() > 0.7 and backward.median() < -0.7
+
+
+def test_neighbor_graph_is_exact_and_usable_by_knn_indices(adata):
+    rng = np.random.default_rng(0)
+    adata.obsm["X_pca"] = rng.normal(size=(adata.n_obs, 5)).astype(np.float32)
+    lvi.pp.neighbor_graph(adata, n_neighbors=16)
+    distances, linked = adata.obsp["distances"], adata.obsp["connectivities"]
+    assert (np.diff(distances.indptr) == 15).all()  # 15 neighbours each, the cell itself excluded
+    assert (linked != linked.T).nnz == 0 and linked.diagonal().sum() == 0
+    lvi.pp.knn_indices(adata, k=10)
+    x = adata.obsm["X_pca"]
+    brute = np.argsort(((x[:, None, :] - x[None, :, :]) ** 2).sum(-1), axis=1)[:, 1:11]
+    np.testing.assert_array_equal(adata.obsm["knn_indices"], brute)
