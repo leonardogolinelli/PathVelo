@@ -190,6 +190,29 @@ class LineageVIModule(nn.Module):
         """Reconstruct total expression (``u + s``) from program activities."""
         return self.decoder(z)
 
+    @torch.no_grad()
+    def orient_programs(self) -> torch.Tensor:
+        """Fix the sign of every latent dimension so that positive means "more expressed".
+
+        The model is unchanged if a latent dimension and its decoder weights
+        are both negated, so the sign a program ends up with after training is
+        arbitrary. This picks the orientation in which each program's decoder
+        weights sum to a non-negative value: higher activity then means that
+        the member genes are, on balance, more highly expressed. Encoder,
+        decoder and the input layer of the rate decoder are flipped together,
+        which leaves reconstruction and gene velocity exactly as they were.
+
+        Returns
+        -------
+        The sign (+1 or -1) each latent dimension was multiplied by.
+        """
+        sign = torch.where(self.decoder.weight.sum(dim=0) < 0, -1.0, 1.0)
+        self.decoder.linear.weight.mul_(sign)
+        self.encoder.mean.weight.mul_(sign[:, None])
+        self.encoder.mean.bias.mul_(sign)
+        self.rate_decoder.body[0].weight[:, : self.n_latent].mul_(sign)
+        return sign
+
     # ------------------------------------------------------------- velocity
 
     def velocity(

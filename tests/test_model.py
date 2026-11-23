@@ -145,3 +145,42 @@ def test_fit_documents_the_same_defaults_as_the_training_loop():
         }
 
     assert defaults(lvi.LineageVI.fit) == defaults(training.fit)
+
+
+def test_programs_are_oriented_towards_higher_expression(trained):
+    weights = trained.program_weights()
+    assert (weights.sum(axis=0) >= 0).all()
+    programs = trained.to_program_adata()
+    assert programs.var["sign_coherence"].between(0.5, 1.0).all()
+    # with this orientation, activity follows the expression of the member genes
+    # (allow one exception: a nearly inactive program has no meaningful direction)
+    total = trained.adata.layers["Mu"] + trained.adata.layers["Ms"]
+    masks = trained.adata.varm["mask"] == 1
+    follows = [
+        np.corrcoef(programs.X[:, p], total[:, masks[:, p]].mean(1))[0, 1] > 0
+        for p in range(programs.n_vars)
+    ]
+    assert sum(follows) >= programs.n_vars - 1
+
+
+def test_orienting_programs_does_not_change_the_model(adata):
+    model = lvi.LineageVI(adata, n_hidden=32, device="cpu")
+    model.fit(**FAST)
+    before = model.get_outputs()
+    with torch.no_grad():  # undo the orientation of two programs by hand, then redo it
+        flip = torch.ones(model.module.n_latent)
+        flip[[1, 4]] = -1
+        model.module.decoder.linear.weight.mul_(flip)
+        model.module.encoder.mean.weight.mul_(flip[:, None])
+        model.module.encoder.mean.bias.mul_(flip)
+        model.module.rate_decoder.body[0].weight[:, : model.module.n_latent].mul_(flip)
+    flipped = model.get_outputs()
+    np.testing.assert_allclose(flipped["latent"], before["latent"] * flip.numpy(), atol=1e-5)
+    np.testing.assert_allclose(flipped["velocity"], before["velocity"], atol=1e-4)
+    np.testing.assert_allclose(flipped["reconstruction"], before["reconstruction"], atol=1e-4)
+
+    signs = model.module.orient_programs()
+    assert signs.tolist() == flip.tolist()
+    after = model.get_outputs()
+    for key in ("latent", "velocity", "velocity_gp", "reconstruction"):
+        np.testing.assert_allclose(after[key], before[key], atol=1e-4)

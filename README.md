@@ -169,6 +169,13 @@ control = lvi.LineageVI(adata, mask_key="mask_shuffled")
   the simulated comparison.
 - **Not benchmarked.** There is no systematic comparison with scVelo, veloVI,
   cellDancer or DeepVelo yet.
+- **Program activities are relative.** After training, every program is
+  oriented so that higher activity means its member genes are on balance more
+  highly expressed, and positive program velocity means they are on balance
+  being upregulated. Zero has no special meaning, and a program whose genes
+  move in opposite directions is a contrast, not an on/off switch: check
+  `sign_coherence` in `model.to_program_adata().var` and the weights in
+  `model.program_weights()`.
 - **Program velocities are projections.** Their scale depends on the size and
   weights of each program, so compare one program across cells rather than
   different programs with each other.

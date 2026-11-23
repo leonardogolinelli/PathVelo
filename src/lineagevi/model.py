@@ -330,7 +330,10 @@ class LineageVI:
         Dictionary of ``(n_cells, ...)`` arrays:
 
         ``latent``, ``latent_logvar``
-            Posterior over gene-program activities.
+            Posterior over gene-program activities. Activities are relative,
+            not absolute: programs are oriented so that a higher value means
+            the member genes are on balance more highly expressed, but zero has
+            no special meaning.
         ``reconstruction``
             Decoded total expression.
         ``velocity``, ``velocity_u``
@@ -385,6 +388,12 @@ class LineageVI:
         ``layers['velocity']`` the program velocities, so the object can be
         passed directly to scVelo's graph and plotting functions. ``n_samples``
         and ``seed`` have the same meaning as in :meth:`get_outputs`.
+
+        ``var['sign_coherence']`` is the share of a program's decoder weight
+        that is positive. Near 1, the program behaves like one unit and its
+        activity reads as "more or less expressed". Lower values mean that some
+        member genes move against the rest, so the activity is a contrast
+        between two groups of genes; :meth:`program_weights` shows which.
         """
         adata = self.adata if adata is None else adata
         out = self.get_outputs(adata, n_samples=n_samples, seed=seed)
@@ -395,7 +404,10 @@ class LineageVI:
             layers={"Ms": out["latent"].copy(), "velocity": out["velocity_gp"]},
         )
         programs.var_names_make_unique()
+        weights = self.module.decoder.weight.detach().abs().cpu().numpy()
+        positive = self.module.decoder.weight.detach().clamp(min=0).cpu().numpy()
         programs.var["n_genes"] = self.module.decoder.mask.sum(0).cpu().numpy().astype(int)
+        programs.var["sign_coherence"] = positive.sum(0) / np.maximum(weights.sum(0), 1e-12)
         return programs
 
     def program_weights(self) -> pd.DataFrame:
