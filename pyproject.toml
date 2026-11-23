@@ -17,10 +17,11 @@ dependencies = [
   "scipy>=1.11",
   "pandas>=2.0",
   "matplotlib>=3.7",
+  "scanpy>=1.10",
 ]
 
 [project.optional-dependencies]
-scvelo = ["scvelo>=0.3.3", "scanpy>=1.10", "igraph", "leidenalg"]
+examples = ["scvelo>=0.3.3", "igraph", "leidenalg"]
 dev = ["pytest>=7", "ruff"]
 
 [project.urls]

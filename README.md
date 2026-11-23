@@ -46,7 +46,7 @@ distorting the interpretable latent space.
 git clone https://github.com/leonardogolinelli/LineageVI.git
 cd LineageVI
 pip install -e .              # core package
-pip install -e ".[scvelo]"    # + scVelo/scanpy for real-data preprocessing and stream plots
+pip install -e ".[examples]"  # + scVelo for the stream plots in the examples
 ```
 
 ## Quick start
@@ -68,7 +68,7 @@ lvi.metrics.cross_boundary_correctness(
 )
 
 # In-silico knock-out of one gene in one group of cells
-knockout = lvi.tl.perturb_genes(model, "gene_0", groupby="stage", group="mid")
+knockout = model.perturb_genes("gene_0", groupby="stage", group="mid")
 knockout.programs.head()
 
 # Program activity and program velocity along (pseudo)time
@@ -97,16 +97,16 @@ python examples/pancreas.py --out outputs/pancreas
 | `obsm["knn_indices"]` | indices of each cell's nearest neighbours |
 
 `lvi.pp.preprocess(adata, "gene_sets.gmt")` produces all of these from raw
-spliced/unspliced counts. Gene sets can be any GMT file;
+spliced/unspliced counts, using scanpy only. Gene sets can be any GMT file;
 `lvi.pp.download_enrichr_library` fetches one from Enrichr.
 
 ## What is in the package
 
 | module | contents |
 | --- | --- |
-| `lvi.LineageVI` | build, `fit`, `get_outputs`, `annotate`, `to_program_adata`, `program_weights`, `save` / `load` |
-| `lvi.pp` | `read_gmt`, `add_gene_programs`, `knn_indices`, `preprocess`, `download_enrichr_library` |
-| `lvi.tl` | `differential` (one-vs-rest test on any layer), `perturb_genes`, `perturb_programs`, `velocity_uncertainty` |
+| `lvi.LineageVI` | build, `fit`, `get_outputs`, `annotate`, `to_program_adata`, `program_weights`, `perturb_genes`, `perturb_programs`, `velocity_uncertainty`, `save` / `load` |
+| `lvi.pp` | `preprocess`, `add_gene_programs`, `moments`, `knn_indices`, `read_gmt`, `download_enrichr_library` |
+| `lvi.tl` | `differential`: one-vs-rest test on any layer or program matrix |
 | `lvi.metrics` | `cross_boundary_correctness`, `in_cluster_coherence`, `trend_consistency` |
 | `lvi.pl` | `phase_plane`, `program_trends`, `loss_curves` |
 | `lvi.datasets` | `simulate`: toy trajectory with ground-truth velocity |

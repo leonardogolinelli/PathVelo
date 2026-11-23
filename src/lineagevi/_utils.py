@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
 import scipy.sparse as sp
 from anndata import AnnData
+from scipy import stats
 
 
 def to_dense(x, dtype=np.float32) -> np.ndarray:
@@ -44,3 +47,31 @@ def binned_means(
     matrices = [get_matrix(adata, key)[0] for key in keys]
     means = [np.stack([matrix[b].mean(0) for b in bins]) for matrix in matrices]
     return centres, means
+
+
+def positions(names: Sequence[str], requested: Sequence[str] | str, kind: str) -> list[int]:
+    """Column indices of ``requested`` within ``names``; raises on unknown entries."""
+    requested = [requested] if isinstance(requested, str) else list(requested)
+    names = np.asarray(names, dtype=object)
+    hits = {r: np.flatnonzero(names == r).tolist() for r in requested}
+    if missing := [r for r, found in hits.items() if not found]:
+        raise KeyError(f"Unknown {kind}: {missing}")
+    return [i for found in hits.values() for i in found]
+
+
+def bh_adjust(pvalues: np.ndarray) -> np.ndarray:
+    """Benjamini-Hochberg adjustment that leaves NaNs in place."""
+    adjusted = np.full_like(pvalues, np.nan, dtype=float)
+    valid = ~np.isnan(pvalues)
+    if valid.any():
+        adjusted[valid] = stats.false_discovery_control(pvalues[valid])
+    return adjusted
+
+
+def signed_rank_pvalues(delta: np.ndarray) -> np.ndarray:
+    """Two-sided Wilcoxon signed-rank p-value per column; 1 where a column is all zero."""
+    pvalues = np.ones(delta.shape[1])
+    informative = np.any(delta != 0, axis=0)
+    if delta.shape[0] > 1 and informative.any():
+        pvalues[informative] = stats.wilcoxon(delta[:, informative], axis=0).pvalue
+    return np.nan_to_num(pvalues, nan=1.0)

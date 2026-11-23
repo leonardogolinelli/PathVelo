@@ -131,3 +131,17 @@ def test_direction_is_right_when_every_gene_is_induced():
     transitions = [("early", "mid"), ("mid", "late"), ("late", "end")]
     scores = lvi.metrics.cross_boundary_correctness(adata, "stage", transitions)
     assert (scores["score"] > 0.5).all()
+
+
+def test_fit_documents_the_same_defaults_as_the_training_loop():
+    import inspect
+
+    from lineagevi import training
+
+    def defaults(function):
+        signature = inspect.signature(function)
+        return {
+            name: p.default for name, p in signature.parameters.items() if p.default is not p.empty
+        }
+
+    assert defaults(lvi.LineageVI.fit) == defaults(training.fit)

@@ -9,6 +9,8 @@ import numpy as np
 import scipy.sparse as sp
 from anndata import AnnData
 
+from ._utils import to_dense
+
 ENRICHR_URL = "https://maayanlab.cloud/Enrichr/geneSetLibrary"
 
 
@@ -108,7 +110,7 @@ def knn_indices(
     """Extract each cell's ``k`` nearest neighbours from a precomputed distance graph.
 
     Reads the sparse matrix ``adata.obsp[distances_key]`` (as written by
-    ``scanpy.pp.neighbors`` or ``scvelo.pp.moments``) and stores an
+    ``scanpy.pp.neighbors``) and stores an
     ``(n_cells, k)`` integer array, nearest first and excluding the cell itself,
     in ``adata.obsm[key_added]``.
     """
@@ -127,6 +129,42 @@ def knn_indices(
     adata.obsm[key_added] = indices
 
 
+def moments(
+    adata: AnnData,
+    *,
+    unspliced_layer: str = "unspliced",
+    spliced_layer: str = "spliced",
+    connectivities_key: str = "connectivities",
+) -> None:
+    """Smooth unspliced and spliced abundances over the neighbour graph.
+
+    Every cell's abundance is replaced by the mean over itself and the cells it
+    is connected to in ``adata.obsp[connectivities_key]`` (first-order moments,
+    as in scVelo). The results are stored in ``adata.layers['Mu']`` and
+    ``adata.layers['Ms']``.
+    """
+    graph = sp.csr_matrix(adata.obsp[connectivities_key] > 0, dtype=np.float32)
+    graph = ((graph + sp.identity(adata.n_obs, dtype=np.float32, format="csr")) > 0).astype(
+        np.float32
+    )
+    graph = sp.diags(1.0 / np.asarray(graph.sum(axis=1)).ravel()) @ graph
+    adata.layers["Mu"] = to_dense(graph @ adata.layers[unspliced_layer])
+    adata.layers["Ms"] = to_dense(graph @ adata.layers[spliced_layer])
+
+
+def _shared_counts(adata: AnnData) -> np.ndarray:
+    """Per gene, total counts in cells where the gene has both unspliced and spliced reads."""
+    u, s = sp.csr_matrix(adata.layers["unspliced"]), sp.csr_matrix(adata.layers["spliced"])
+    both = (u > 0).multiply(s > 0)
+    return np.asarray((both.multiply(u) + both.multiply(s)).sum(axis=0)).ravel()
+
+
+def _scale_rows(matrix, factors: np.ndarray):
+    if sp.issparse(matrix):
+        return (sp.diags(factors) @ matrix).tocsr().astype(np.float32)
+    return (np.asarray(matrix) * factors[:, None]).astype(np.float32)
+
+
 def preprocess(
     adata: AnnData,
     gene_sets: Mapping[str, Iterable[str]] | str | Path,
@@ -140,32 +178,60 @@ def preprocess(
 ) -> AnnData:
     """Standard pipeline from raw spliced/unspliced counts to model-ready data.
 
-    1. annotate genes with programs and keep genes that belong to at least one,
-    2. filter genes by shared counts, normalise, log-transform ``X`` and keep the
-       ``n_top_genes`` most variable genes,
-    3. drop programs that no longer have ``min_genes_per_program`` genes,
-    4. compute first-order moments ``Mu``/``Ms`` over ``n_neighbors`` neighbours,
-    5. store the ``k`` nearest neighbours of every cell.
+    Expects raw counts in ``adata.layers['unspliced']`` and
+    ``adata.layers['spliced']`` and performs the following steps in place:
 
-    Requires scVelo (``pip install lineagevi[scvelo]``). Operates in place and
-    returns ``adata`` for convenience.
+    1. annotate genes with programs and keep genes that belong to at least one;
+    2. keep genes with at least ``min_shared_counts`` counts in cells where
+       both unspliced and spliced reads were detected;
+    3. normalise each cell to the median library size, separately for total,
+       unspliced and spliced counts;
+    4. log-transform total expression and keep the ``n_top_genes`` most
+       variable genes;
+    5. drop programs left with fewer than ``min_genes_per_program`` genes;
+    6. build a neighbour graph on ``n_pcs`` principal components and smooth
+       unspliced and spliced abundances over ``n_neighbors`` neighbours
+       (:func:`moments`);
+    7. store the ``k`` nearest neighbours of every cell (:func:`knn_indices`).
+
+    The steps follow the usual scVelo recipe; only scanpy is required.
+
+    Returns
+    -------
+    The same ``adata``, for convenience.
     """
-    try:
-        import scanpy as sc
-        import scvelo as scv
-    except ImportError as err:  # pragma: no cover
-        raise ImportError("preprocess() needs scVelo: pip install lineagevi[scvelo]") from err
+    import scanpy as sc
+
+    for layer in ("unspliced", "spliced"):
+        if layer not in adata.layers:
+            raise KeyError(f"adata.layers[{layer!r}] with raw counts is required.")
 
     # The encoder sees total expression, so gene selection is done on u + s as well.
     adata.X = adata.layers["unspliced"] + adata.layers["spliced"]
+    library_size = {
+        key: np.asarray((adata.X if key == "X" else adata.layers[key]).sum(axis=1)).ravel()
+        for key in ("X", "unspliced", "spliced")
+    }
+
     add_gene_programs(adata, gene_sets, min_genes=min_genes_per_program)
     adata._inplace_subset_var(adata.varm["mask"].sum(axis=1) > 0)
-    scv.pp.filter_genes(adata, min_shared_counts=min_shared_counts)
-    scv.pp.normalize_per_cell(adata)
+    adata._inplace_subset_var(_shared_counts(adata) >= min_shared_counts)
+
+    for key, size in library_size.items():
+        factors = np.median(size) / np.where(size > 0, size, 1.0)
+        if key == "X":
+            adata.X = _scale_rows(adata.X, factors)
+        else:
+            adata.layers[key] = _scale_rows(adata.layers[key], factors)
+
     sc.pp.log1p(adata)
-    sc.pp.highly_variable_genes(adata, n_top_genes=n_top_genes)
+    sc.pp.highly_variable_genes(adata, n_top_genes=min(n_top_genes, adata.n_vars))
     adata._inplace_subset_var(adata.var["highly_variable"].to_numpy())
     filter_genes_in_programs(adata, min_genes=min_genes_per_program)
-    scv.pp.moments(adata, n_pcs=n_pcs, n_neighbors=n_neighbors)
+
+    n_pcs = min(n_pcs, adata.n_vars - 1, adata.n_obs - 1)
+    sc.pp.pca(adata, n_comps=n_pcs)
+    sc.pp.neighbors(adata, n_neighbors=n_neighbors, n_pcs=n_pcs)
+    moments(adata)
     knn_indices(adata, k=k)
     return adata

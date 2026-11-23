@@ -46,7 +46,7 @@ def test_differential_finds_a_planted_shift(adata):
 
 
 def test_gene_perturbation(trained):
-    result = lvi.tl.perturb_genes(trained, ["gene_0", "gene_6"], groupby="stage", group="late")
+    result = trained.perturb_genes(["gene_0", "gene_6"], groupby="stage", group="late")
     n_late = (trained.adata.obs["stage"] == "late").sum()
     assert len(result.cells) == n_late
     assert result.after["velocity"].shape == (n_late, trained.adata.n_vars)
@@ -61,7 +61,7 @@ def test_gene_perturbation(trained):
     assert np.abs(result.genes["difference"]).max() > 0
     assert result.programs.index.isin(trained.program_names).all()
     with pytest.raises(KeyError, match="Unknown genes"):
-        lvi.tl.perturb_genes(trained, "not_a_gene")
+        trained.perturb_genes("not_a_gene")
 
 
 def test_perturbing_to_the_observed_value_changes_nothing(trained):
@@ -71,13 +71,13 @@ def test_perturbing_to_the_observed_value_changes_nothing(trained):
     adata.layers["Ms"][:, 0] = 0.0
     model = lvi.LineageVI(adata, n_hidden=32, cluster_key="stage", device="cpu")
     model.module.load_state_dict(trained.module.state_dict())
-    result = lvi.tl.perturb_genes(model, "gene_0", value=0.0)
+    result = model.perturb_genes("gene_0", value=0.0)
     assert (result.genes["difference"] == 0).all()
     assert (result.genes["pval"] == 1).all()
 
 
 def test_program_perturbation_only_edits_latent_state(trained):
-    result = lvi.tl.perturb_programs(trained, "program_2", value=3.0)
+    result = trained.perturb_programs("program_2", value=3.0)
     assert (result.after["latent"][:, 2] == 3.0).all()
     np.testing.assert_array_equal(
         np.delete(result.after["latent"], 2, axis=1), np.delete(result.before["latent"], 2, axis=1)
@@ -86,12 +86,12 @@ def test_program_perturbation_only_edits_latent_state(trained):
 
 
 def test_velocity_uncertainty(trained):
-    table = lvi.tl.velocity_uncertainty(trained, n_samples=8, space="program")
+    table = trained.velocity_uncertainty(n_samples=8, space="program")
     assert len(table) == trained.adata.n_obs
     assert table["cosine_mean"].between(-1, 1).all()
     assert (table["cosine_variance"] >= 0).all()
     assert "velocity_uncertainty" in trained.adata.obs
-    again = lvi.tl.velocity_uncertainty(trained, n_samples=8, space="program", key_added=None)
+    again = trained.velocity_uncertainty(n_samples=8, space="program", key_added=None)
     pd.testing.assert_frame_equal(table, again)
 
 
@@ -151,3 +151,48 @@ def test_simulated_velocities_are_the_time_derivatives_of_the_abundances():
         slope = np.gradient(adata.layers[abundance].astype(float), time, axis=0)
         truth = adata.layers[velocity]
         assert np.corrcoef(slope.ravel(), truth.ravel())[0, 1] > 0.99
+
+
+def test_preprocess_from_raw_counts():
+    """The full pipeline runs on raw counts with scanpy only and yields a trainable AnnData."""
+    import anndata as ad
+
+    source = lvi.datasets.simulate(n_cells=300, n_genes=80, n_programs=4)
+    rng = np.random.default_rng(0)
+    raw = ad.AnnData(
+        X=np.zeros(source.shape, dtype=np.float32),
+        obs=source.obs.copy(),
+        var=source.var.copy(),
+        layers={
+            "unspliced": sp.csr_matrix(rng.poisson(10 * source.layers["Mu"]).astype(np.float32)),
+            "spliced": sp.csr_matrix(rng.poisson(10 * source.layers["Ms"]).astype(np.float32)),
+        },
+    )
+    gene_sets = {
+        f"set_{p}": list(source.var_names[source.varm["mask"][:, p] == 1]) for p in range(4)
+    }
+    gene_sets["tiny"] = ["gene_0", "gene_1"]
+
+    out = lvi.pp.preprocess(raw, gene_sets, n_top_genes=60, n_pcs=10, n_neighbors=15, k=10)
+    assert out is raw
+    assert raw.n_vars <= 60 and "tiny" not in raw.uns["terms"]
+    assert raw.varm["mask"].shape == (raw.n_vars, len(raw.uns["terms"]))
+    assert (raw.varm["mask"].sum(1) > 0).all()
+    assert raw.obsm["knn_indices"].shape == (300, 10)
+    assert raw.layers["Ms"].shape == raw.shape and (raw.layers["Mu"] >= 0).all()
+    # smoothing averages over neighbours, so it must reduce cell-to-cell variance
+    assert raw.layers["Ms"].var(0).mean() < raw.layers["spliced"].toarray().var(0).mean()
+
+    model = lvi.LineageVI(raw, n_hidden=16, device="cpu")
+    model.fit(epochs_vae=2, epochs_velocity=2)
+    assert np.isfinite(model.get_outputs()["velocity"]).all()
+
+
+def test_moments_average_over_graph_neighbours(adata):
+    small = adata[:3].copy()
+    small.layers["unspliced"] = np.array([[3.0], [6.0], [9.0]]) * np.ones((3, small.n_vars))
+    small.layers["spliced"] = small.layers["unspliced"] * 2
+    small.obsp["connectivities"] = sp.csr_matrix(np.array([[0, 1, 0], [1, 0, 0], [0, 0, 0.0]]))
+    lvi.pp.moments(small)
+    assert small.layers["Mu"][:, 0].tolist() == [4.5, 4.5, 9.0]  # cells 0, 1 pooled; cell 2 alone
+    assert small.layers["Ms"][:, 0].tolist() == [9.0, 9.0, 18.0]

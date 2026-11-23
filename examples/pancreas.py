@@ -3,7 +3,7 @@
 Downloads the scVelo pancreas dataset and a GO gene-set library, trains the
 model and writes the trained model, a few tables and figures to ``--out``.
 
-    pip install "lineagevi[scvelo]"
+    pip install -e ".[examples]"
     python examples/pancreas.py --out outputs/pancreas
 """
 
@@ -95,9 +95,7 @@ def main() -> None:
     )
 
     # ----------------------------------------------------- program analysis
-    differential = lvi.tl.differential(
-        adata, "clusters", key="velocity_gp", feature_names=model.program_names
-    )
+    differential = lvi.tl.differential(adata, "clusters", key="velocity_gp")
     differential.to_csv(args.out / "differential_program_velocity.csv", index=False)
 
     # Programs with the most distinctive velocity in beta cells, along velocity pseudotime.
@@ -109,12 +107,12 @@ def main() -> None:
         args.out / "trend_consistency.csv"
     )
 
-    knockout = lvi.tl.perturb_genes(model, "Gcg", groupby="clusters", group="Alpha")
+    knockout = model.perturb_genes("Gcg", groupby="clusters", group="Alpha")
     knockout.programs.to_csv(args.out / "gcg_knockout_alpha_programs.csv")
     print("\nPrograms most affected by Gcg knock-out in alpha cells")
     print(knockout.programs.head(10).to_string())
 
-    uncertainty = lvi.tl.velocity_uncertainty(model, space="program")
+    uncertainty = model.velocity_uncertainty(space="program")
     uncertainty.to_csv(args.out / "velocity_uncertainty.csv")
     print(f"\nResults written to {args.out}/")
 

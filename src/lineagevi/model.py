@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -12,7 +13,7 @@ import torch
 from anndata import AnnData
 
 from . import training
-from ._utils import to_dense
+from ._utils import bh_adjust, positions, signed_rank_pvalues, to_dense
 from .module import LineageVIModule
 
 #: Model outputs that are averaged over posterior samples when ``n_samples > 0``.
@@ -42,6 +43,40 @@ def steady_state_rates(
     extreme = (s <= low) | (s >= high)
     gamma = (u * s * extreme).sum(0) / np.maximum((s * s * extreme).sum(0), 1e-8)
     return np.median(u, axis=0), np.ones(u.shape[1]), gamma
+
+
+@dataclass
+class PerturbationResult:
+    """Effect of an in-silico perturbation on the cells it was applied to.
+
+    ``genes`` and ``programs`` hold, per feature, the mean velocity before and
+    after, their difference and a paired signed-rank test across cells.
+    ``before`` and ``after`` are the full model outputs for the perturbed cells,
+    whose positions in the AnnData are given by ``cells``.
+    """
+
+    genes: pd.DataFrame
+    programs: pd.DataFrame
+    cells: np.ndarray
+    before: dict[str, np.ndarray]
+    after: dict[str, np.ndarray]
+
+
+def _effect_table(before: np.ndarray, after: np.ndarray, names: Sequence[str]) -> pd.DataFrame:
+    """Mean velocity before and after a perturbation with a paired test, strongest first."""
+    delta = (after - before).astype(np.float64)
+    pval = signed_rank_pvalues(delta)
+    table = pd.DataFrame(
+        {
+            "velocity_before": before.mean(0),
+            "velocity_after": after.mean(0),
+            "difference": delta.mean(0),
+            "pval": pval,
+            "padj": bh_adjust(pval),
+        },
+        index=pd.Index(names, name="feature"),
+    )
+    return table.iloc[np.lexsort((-np.abs(table["difference"]), table["padj"]))]
 
 
 class LineageVI:
@@ -184,13 +219,54 @@ class LineageVI:
 
     # ------------------------------------------------------------- training
 
-    def fit(self, **kwargs) -> pd.DataFrame:
+    def fit(
+        self,
+        *,
+        epochs_vae: int = 400,
+        epochs_velocity: int = 150,
+        batch_size: int = 256,
+        lr_vae: float = 1e-2,
+        lr_velocity: float = 5e-3,
+        kl_weight: float = 0.5,
+        kl_warmup_frac: float = 0.2,
+        n_neighbors: int = 10,
+        program_loss_weight: float = 0.0,
+        train_size: float = 0.9,
+        seed: int = 0,
+        verbose: bool = False,
+    ) -> pd.DataFrame:
         """Train the model on the AnnData it was created with.
 
-        Keyword arguments are forwarded to :func:`lineagevi.training.fit`; the
-        most useful ones are ``epochs_vae``, ``epochs_velocity``, ``lr_vae``,
-        ``lr_velocity``, ``kl_weight``, ``n_neighbors``, ``train_size`` and
-        ``seed``. Set ``epochs_vae=0`` to retrain only the velocity head.
+        Training has two regimes: the gene-program autoencoder is fitted first,
+        then frozen while the rate decoder learns velocities. Calling ``fit``
+        again continues from the current weights.
+
+        Parameters
+        ----------
+        epochs_vae
+            Epochs of the autoencoder regime. ``0`` skips it, for example to
+            retrain only the velocity part.
+        epochs_velocity
+            Epochs of the velocity regime. ``0`` skips it.
+        batch_size
+            Cells per mini-batch.
+        lr_vae, lr_velocity
+            Adam learning rates of the two regimes.
+        kl_weight
+            Final weight of the KL term of the autoencoder loss.
+        kl_warmup_frac
+            Fraction of ``epochs_vae`` over which the KL weight rises linearly
+            from zero to ``kl_weight``.
+        n_neighbors
+            Number of nearest neighbours a cell's velocity may point at.
+        program_loss_weight
+            Weight of the same neighbour loss computed in gene-program space.
+        train_size
+            Fraction of cells used for training; the rest give validation losses.
+        seed
+            Seed for the train/validation split, shuffling and latent sampling.
+        verbose
+            Print the losses every 25 epochs.
 
         Returns
         -------
@@ -207,7 +283,22 @@ class LineageVI:
             neighbors=torch.from_numpy(neighbors.astype(np.int64)).to(self.device),
             cluster=None if cluster is None else torch.from_numpy(cluster).to(self.device),
         )
-        history = training.fit(self.module, data, **kwargs)
+        history = training.fit(
+            self.module,
+            data,
+            epochs_vae=epochs_vae,
+            epochs_velocity=epochs_velocity,
+            batch_size=batch_size,
+            lr_vae=lr_vae,
+            lr_velocity=lr_velocity,
+            kl_weight=kl_weight,
+            kl_warmup_frac=kl_warmup_frac,
+            n_neighbors=n_neighbors,
+            program_loss_weight=program_loss_weight,
+            train_size=train_size,
+            seed=seed,
+            verbose=verbose,
+        )
         self.history = pd.concat([self.history, history], ignore_index=True)
         return history
 
@@ -267,31 +358,36 @@ class LineageVI:
                 chunks.setdefault(key, []).append(value.cpu())
         return {key: torch.cat(values).numpy() for key, values in chunks.items()}
 
-    def annotate(self, adata: AnnData | None = None, **kwargs) -> AnnData:
+    def annotate(
+        self, adata: AnnData | None = None, *, n_samples: int = 0, seed: int = 0
+    ) -> AnnData:
         """Write model outputs into ``adata`` and return it.
 
         Adds ``layers['velocity']``, ``layers['velocity_u']``, the rate layers
         ``alpha``/``beta``/``gamma``, ``obsm['X_lineagevi']`` (program
-        activities) and ``obsm['velocity_gp']`` (program velocities). Keyword
-        arguments are forwarded to :meth:`get_outputs`.
+        activities) and ``obsm['velocity_gp']`` (program velocities).
+        ``n_samples`` and ``seed`` have the same meaning as in :meth:`get_outputs`.
         """
         adata = self.adata if adata is None else adata
-        out = self.get_outputs(adata, **kwargs)
+        out = self.get_outputs(adata, n_samples=n_samples, seed=seed)
         for key in ("velocity", "velocity_u", "alpha", "beta", "gamma"):
             adata.layers[key] = out[key]
         adata.obsm["X_lineagevi"] = out["latent"]
         adata.obsm["velocity_gp"] = out["velocity_gp"]
         return adata
 
-    def to_program_adata(self, adata: AnnData | None = None, **kwargs) -> AnnData:
+    def to_program_adata(
+        self, adata: AnnData | None = None, *, n_samples: int = 0, seed: int = 0
+    ) -> AnnData:
         """AnnData whose variables are gene programs instead of genes.
 
         ``X`` and ``layers['Ms']`` hold program activities and
         ``layers['velocity']`` the program velocities, so the object can be
-        passed directly to scVelo's graph and plotting functions.
+        passed directly to scVelo's graph and plotting functions. ``n_samples``
+        and ``seed`` have the same meaning as in :meth:`get_outputs`.
         """
         adata = self.adata if adata is None else adata
-        out = self.get_outputs(adata, **kwargs)
+        out = self.get_outputs(adata, n_samples=n_samples, seed=seed)
         programs = AnnData(
             X=out["latent"],
             obs=adata.obs.copy(),
@@ -306,6 +402,144 @@ class LineageVI:
         """Decoder weights as a gene x program table (zero outside each program)."""
         weights = self.module.decoder.weight.detach().cpu().numpy()
         return pd.DataFrame(weights, index=self.var_names, columns=self.program_names)
+
+    # ------------------------------------------------------------- analyses
+
+    def perturb_genes(
+        self,
+        genes: Sequence[str] | str,
+        value: float = 0.0,
+        *,
+        groupby: str | None = None,
+        group: str | None = None,
+        unspliced: bool = True,
+        spliced: bool = True,
+    ) -> PerturbationResult:
+        """Set the abundance of some genes to ``value`` and recompute velocities.
+
+        With the default ``value=0`` this is an in-silico knock-out. The
+        perturbed abundances pass through the whole model, so the effect
+        reaches other genes via the latent gene-program state.
+
+        Parameters
+        ----------
+        genes
+            Gene(s) to perturb.
+        value
+            Abundance the genes are set to.
+        groupby, group
+            Restrict the perturbation to cells with ``adata.obs[groupby] == group``.
+            By default all cells are perturbed.
+        unspliced, spliced
+            Which abundances to overwrite.
+        """
+        cells = self._select_cells(groupby, group)
+        columns = positions(self.var_names, genes, "genes")
+
+        def edit(u: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            if unspliced:
+                u[:, columns] = value
+            if spliced:
+                s[:, columns] = value
+            return u, s
+
+        return self._compare(cells, self._run(cells), self._run(cells, edit_inputs=edit))
+
+    def perturb_programs(
+        self,
+        programs: Sequence[str] | str,
+        value: float = 0.0,
+        *,
+        groupby: str | None = None,
+        group: str | None = None,
+    ) -> PerturbationResult:
+        """Clamp the activity of some gene programs to ``value`` and recompute velocities.
+
+        The edit is made directly in latent space; the observed abundances
+        entering the kinetic equations are left untouched.
+
+        Parameters
+        ----------
+        programs
+            Name(s) of the programs to clamp.
+        value
+            Latent activity the programs are set to.
+        groupby, group
+            Restrict the perturbation to cells with ``adata.obs[groupby] == group``.
+        """
+        cells = self._select_cells(groupby, group)
+        columns = positions(self.program_names, programs, "programs")
+
+        def edit(latent: torch.Tensor) -> torch.Tensor:
+            latent[:, columns] = value
+            return latent
+
+        return self._compare(cells, self._run(cells), self._run(cells, edit_latent=edit))
+
+    @torch.no_grad()
+    def velocity_uncertainty(
+        self,
+        *,
+        n_samples: int = 50,
+        space: str = "gene",
+        seed: int = 0,
+        batch_size: int = 256,
+        key_added: str | None = "velocity_uncertainty",
+    ) -> pd.DataFrame:
+        """Intrinsic uncertainty of the velocity direction of every cell.
+
+        Draws ``n_samples`` latent states from each cell's posterior, computes
+        the velocity for each and measures how well the samples agree in
+        direction with their mean, following the intrinsic uncertainty of
+        veloVI (Gayoso et al., 2024).
+
+        Parameters
+        ----------
+        n_samples
+            Posterior samples per cell.
+        space
+            ``'gene'`` for spliced gene velocity or ``'program'`` for
+            gene-program velocity.
+        key_added
+            If not ``None``, the directional variance is also written to
+            ``adata.obs[key_added]``.
+
+        Returns
+        -------
+        Per-cell table with ``cosine_mean`` and ``cosine_variance`` (cosine
+        similarity between each sample and the mean velocity, after centring)
+        and ``angle_variance`` (variance of the corresponding angles, in radians).
+        """
+        if space not in ("gene", "program"):
+            raise ValueError("space must be 'gene' or 'program'.")
+        output = "velocity" if space == "gene" else "velocity_gp"
+        generator = torch.Generator(device=self.device).manual_seed(seed)
+
+        cosines = []
+        for u, s, cluster in self._batches(batch_size=batch_size):
+            mean, logvar = self.module.encode(u, s)
+            samples = torch.stack(
+                [
+                    self._decode(u, s, self.module.sample(mean, logvar, generator), cluster)[output]
+                    for _ in range(n_samples)
+                ]
+            )  # (n_samples, batch, features)
+            samples = samples - samples.mean(-1, keepdim=True)
+            reference = samples.mean(0, keepdim=True)
+            cosines.append(torch.cosine_similarity(samples, reference, dim=-1).T.cpu())
+        cosine = torch.cat(cosines).clamp(-1, 1).numpy()  # (n_cells, n_samples)
+
+        table = pd.DataFrame(
+            {
+                "cosine_mean": cosine.mean(1),
+                "cosine_variance": cosine.var(1),
+                "angle_variance": np.arccos(cosine).var(1),
+            },
+            index=self.adata.obs_names,
+        )
+        if key_added is not None:
+            self.adata.obs[key_added] = table["cosine_variance"].to_numpy()
+        return table
 
     # ---------------------------------------------------------- persistence
 
@@ -337,6 +571,45 @@ class LineageVI:
         return model
 
     # ------------------------------------------------------------ internals
+
+    def _select_cells(self, groupby: str | None, group: str | None) -> np.ndarray:
+        if (groupby is None) != (group is None):
+            raise ValueError("Pass both `groupby` and `group`, or neither to use all cells.")
+        if groupby is None:
+            return np.arange(self.adata.n_obs)
+        cells = np.flatnonzero(self.adata.obs[groupby].astype(str).to_numpy() == str(group))
+        if len(cells) == 0:
+            raise ValueError(f"No cells with {groupby} == {group!r}.")
+        return cells
+
+    @torch.no_grad()
+    def _run(
+        self,
+        cells: np.ndarray,
+        edit_inputs: Callable | None = None,
+        edit_latent: Callable | None = None,
+    ) -> dict[str, np.ndarray]:
+        """Outputs at the posterior mean, with optional edits to the inputs or the latent state."""
+        chunks: dict[str, list[torch.Tensor]] = {}
+        for u, s, cluster in self._batches(cells=cells):
+            if edit_inputs is not None:
+                u, s = edit_inputs(u.clone(), s.clone())
+            latent, _ = self.module.encode(u, s)
+            if edit_latent is not None:
+                latent = edit_latent(latent.clone())
+            out = self._decode(u, s, latent, cluster) | {"latent": latent}
+            for key, value in out.items():
+                chunks.setdefault(key, []).append(value.cpu())
+        return {key: torch.cat(values).numpy() for key, values in chunks.items()}
+
+    def _compare(self, cells: np.ndarray, before: dict, after: dict) -> PerturbationResult:
+        return PerturbationResult(
+            genes=_effect_table(before["velocity"], after["velocity"], self.var_names),
+            programs=_effect_table(before["velocity_gp"], after["velocity_gp"], self.program_names),
+            cells=cells,
+            before=before,
+            after=after,
+        )
 
     def _decode(
         self, u: torch.Tensor, s: torch.Tensor, z: torch.Tensor, cluster: torch.Tensor | None
