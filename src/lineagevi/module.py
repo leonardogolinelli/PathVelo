@@ -81,8 +81,10 @@ class MaskedLinearDecoder(nn.Module):
         self.positive = positive
         self.register_buffer("mask", mask.to(torch.float32))
         self.linear = nn.Linear(n_programs, n_genes)
-        if positive:  # start from small positive weights instead of softplus(0) = 0.69
-            nn.init.constant_(self.linear.weight, -2.0)
+        if positive:
+            # Start every weight at softplus(0). Starting lower leaves the softplus in its flat
+            # region, where gradients are small and the autoencoder trains several times slower.
+            nn.init.zeros_(self.linear.weight)
 
     @property
     def weight(self) -> torch.Tensor:

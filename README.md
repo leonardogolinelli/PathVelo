@@ -131,9 +131,9 @@ control = lvi.LineageVI(adata, mask_key="mask_shuffled")
 - **Always run the shuffled control.** It keeps the size and overlap of every
   program and randomises which genes belong together. On the simulated data,
   gene-level velocity is almost unaffected by shuffling (agreement 0.98), while
-  the annotated programs reconstruct expression better (validation error 5.0
-  against 6.1) and give program velocities that follow program activity (trend
-  consistency 0.79 against 0.13). Whatever your collection achieves beyond its
+  the annotated programs reconstruct expression better (validation error 2.5
+  against 5.0) and give program velocities that follow program activity (trend
+  consistency 0.87 against 0.13). Whatever your collection achieves beyond its
   control is what the annotation contributes.
 - **Report robustness.**
   [`examples/gene_program_sensitivity.py`](examples/gene_program_sensitivity.py)
@@ -158,9 +158,9 @@ control = lvi.LineageVI(adata, mask_key="mask_shuffled")
   pointing at *any* neighbour, ahead or behind, so it has two equally good
   solutions and the initialisation decides between them. With a constant
   initialisation, simulated trajectories in which every gene is switched on are
-  learned backwards (cross-boundary score -0.76). LineageVI therefore starts the
+  learned backwards (cross-boundary score -0.80). LineageVI therefore starts the
   rate decoder at the steady-state solution (`rate_init="steady_state"`), which
-  gives the right direction in every simulated setting (about 0.89, against
+  gives the right direction in every simulated setting (about 0.91, against
   0.92 for the true velocity). This has not yet been confirmed on real data,
   and it inherits the steady-state assumption that the most extreme cells of
   each gene are close to equilibrium. The training loss cannot tell a
@@ -176,10 +176,11 @@ control = lvi.LineageVI(adata, mask_key="mask_shuffled")
   positive program velocity means they are, on weighted balance, being
   upregulated. Zero has no special meaning and activities can be negative. A
   member gene that moves against the rest of its program gets a weight near
-  zero, which `model.program_weights()` shows. The constraint costs some
-  reconstruction accuracy; `LineageVI(adata, positive_decoder=False)` lifts
-  it, at the price of programs whose sign is set by a convention and can
-  differ between runs.
+  zero, which `model.program_weights()` shows. On the simulated data the
+  constraint costs nothing in reconstruction or direction.
+  `LineageVI(adata, positive_decoder=False)` lifts it and lets a program act
+  as a contrast between two groups of genes, at the price of a sign that is
+  set by a convention and can differ between runs.
 - **Program velocities are projections.** Their scale depends on the size and
   weights of each program, so compare one program across cells rather than
   different programs with each other.
