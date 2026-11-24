@@ -97,7 +97,13 @@ class MaskedLinearDecoder(nn.Module):
 
 
 class RateDecoder(nn.Module):
-    """Predict positive transcription, splicing and degradation rates per gene."""
+    """Predict positive transcription, splicing and degradation rates per gene.
+
+    Transcription and splicing rates are predicted for every cell. With
+    ``degradation="gene"`` the degradation rate is one learned value per gene,
+    shared by all cells; with ``"cell"`` it is predicted per cell like the
+    other two.
+    """
 
     def __init__(
         self,
@@ -106,14 +112,24 @@ class RateDecoder(nn.Module):
         n_hidden: int = 128,
         n_layers: int = 1,
         dropout: float = 0.0,
+        degradation: str = "gene",
     ):
         super().__init__()
+        if degradation not in ("gene", "cell"):
+            raise ValueError("degradation must be 'gene' or 'cell'.")
+        self.degradation = degradation
         self.body = mlp(n_input, n_hidden, n_layers, dropout)
-        self.head = nn.Linear(n_hidden, 3 * n_genes)
+        self.head = nn.Linear(n_hidden, (3 if degradation == "cell" else 2) * n_genes)
+        # One degradation rate per gene, kept as a logarithm so that it stays positive.
+        self.log_gamma = nn.Parameter(torch.zeros(n_genes)) if degradation == "gene" else None
 
     def forward(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        alpha, beta, gamma = F.softplus(self.head(self.body(h))).chunk(3, dim=-1)
-        return alpha, beta, gamma
+        rates = F.softplus(self.head(self.body(h)))
+        if self.log_gamma is None:
+            alpha, beta, gamma = rates.chunk(3, dim=-1)
+            return alpha, beta, gamma
+        alpha, beta = rates.chunk(2, dim=-1)
+        return alpha, beta, self.log_gamma.exp().expand_as(beta)
 
     @torch.no_grad()
     def set_initial_rates(
@@ -126,11 +142,15 @@ class RateDecoder(nn.Module):
         """Make the untrained decoder predict the given per-gene rates for every cell.
 
         The output biases are set to the inverse softplus of the rates and the
-        output weights are shrunk, so that the initial prediction stays close
-        to these values whatever the latent state.
+        output weights are multiplied by ``weight_scale``; a small value keeps
+        the initial prediction close to these rates whatever the latent state.
+        A degradation rate shared by all cells is set to ``gamma`` directly.
         """
-        rates = torch.cat([alpha, beta, gamma]).to(self.head.bias).clamp_min(1e-3)
+        per_cell = [alpha, beta] if self.log_gamma is not None else [alpha, beta, gamma]
+        rates = torch.cat(per_cell).to(self.head.bias).clamp_min(1e-3)
         self.head.bias.copy_(rates + torch.log(-torch.expm1(-rates)))
+        if self.log_gamma is not None:
+            self.log_gamma.copy_(gamma.to(self.log_gamma).clamp_min(1e-6).log())
         self.head.weight.mul_(weight_scale)
 
 
@@ -165,6 +185,9 @@ class LineageVIModule(nn.Module):
         Per-gene factor by which total expression is divided before it enters
         the encoder and before it is compared with the reconstruction. The
         velocity part of the model works on unscaled abundances.
+    degradation
+        ``'gene'``: one learned degradation rate per gene, shared by all
+        cells. ``'cell'``: predicted per cell like transcription and splicing.
     """
 
     def __init__(
@@ -177,6 +200,7 @@ class LineageVIModule(nn.Module):
         cluster_embedding_dim: int = 32,
         positive_decoder: bool = True,
         gene_scale: torch.Tensor | None = None,
+        degradation: str = "gene",
     ):
         super().__init__()
         n_genes, n_latent = mask.shape
@@ -194,7 +218,9 @@ class LineageVIModule(nn.Module):
             self.cluster_embedding = nn.Embedding(n_clusters, cluster_embedding_dim)
             nn.init.normal_(self.cluster_embedding.weight, std=0.01)
             n_rate_input += cluster_embedding_dim
-        self.rate_decoder = RateDecoder(n_rate_input, n_genes, n_hidden, n_layers, dropout)
+        self.rate_decoder = RateDecoder(
+            n_rate_input, n_genes, n_hidden, n_layers, dropout, degradation
+        )
 
     # ------------------------------------------------------------------ VAE
 
@@ -248,7 +274,7 @@ class LineageVIModule(nn.Module):
         z: torch.Tensor,
         cluster: torch.Tensor | None = None,
     ) -> Velocity:
-        """Velocity from the standard splicing kinetics with cell-specific rates.
+        """Velocity from the standard splicing kinetics with rates from the rate decoder.
 
         .. math::
             \\dot u = \\alpha - \\beta u, \\qquad \\dot s = \\beta u - \\gamma s

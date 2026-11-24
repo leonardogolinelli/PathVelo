@@ -53,7 +53,7 @@ def train_and_score(
 
     def direction(**keys) -> float:
         table = lvi.metrics.cross_boundary_correctness(data, "clusters", TRANSITIONS, **keys)
-        return float(table["score"].mean())
+        return float(table["net"].mean())
 
     last = history.groupby("regime").last()
     scores = {

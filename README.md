@@ -18,7 +18,7 @@ This is research code that grew out of my master's thesis.
 flowchart LR
     X["unspliced + spliced"] --> E["encoder"] --> Z["z<br/>gene-program activity"]
     Z --> D["masked linear decoder"] --> R["reconstruction"]
-    Z --> K["rate decoder"] --> P["α, β, γ<br/>per cell and gene"]
+    Z --> K["rate decoder"] --> P["α, β per cell and gene<br/>γ per gene"]
     P --> V["gene velocity<br/>ds/dt = βu − γs"]
     V --> G["program velocity<br/>v · W"]
     D -. "weights W" .-> G
@@ -32,15 +32,74 @@ Training happens in two regimes:
    to, and a higher program activity can only raise its member genes. This is
    what ties each latent dimension to one named program and gives its sign a
    meaning.
-2. **Velocity.** With the VAE frozen, a second network predicts transcription,
-   splicing and degradation rates for every cell and gene from the latent
-   state. Velocity follows from the usual splicing kinetics, and the network is
-   trained so that each cell's velocity points towards one of its neighbours.
+2. **Velocity.** With the VAE frozen, a second network predicts a
+   transcription and a splicing rate for every cell and gene from the latent
+   state; the degradation rate is one learned value per gene
+   ([why](#why-the-degradation-rate-is-shared-between-cells)). Velocity follows
+   from the usual splicing kinetics, and the network is trained so that each
+   cell's velocity points towards one of its neighbours.
 
 Gene-program velocity is the total (unspliced + spliced) gene velocity projected
 onto the decoder weights.
 Freezing the VAE in the second regime keeps the velocity objective from
 distorting the interpretable latent space.
+
+## Why the degradation rate is shared between cells
+
+Earlier versions predicted all three kinetic rates separately for every cell.
+That gives the model so much freedom that a velocity field and its reversal fit
+the training loss equally well. On human bone marrow, a model that is pointed
+forwards during the first fifth of training and then left alone stays forwards,
+and ends at the same loss as the backwards solution it reaches otherwise. Which
+of the two a run ends in is then settled early in training, by chance, one
+lineage at a time.
+
+Measured during development on four datasets (mouse pancreas, human bone
+marrow, mouse gastrulation at E7.5 and the mouse erythroid lineage from one
+sequencing batch), over 30 transitions between cell types whose direction is
+known, in 20 runs that differ only in their random seed:
+
+| degradation rate | forwards in every run | backwards in every run | direction depends on the run |
+| --- | --- | --- | --- |
+| per cell and gene (`degradation="cell"`) | 8 | 6 | 16 |
+| per gene (`degradation="gene"`, default) | 19 | 7 | 4 |
+
+With one degradation rate per gene, no transition differs by more than 0.17
+(on a scale from -1 to 1) between any two of the 20 runs, and the four
+undecided ones are those where the score is about zero. A result that changes
+with the seed cannot be reported, so this is the default.
+
+What it costs, and what it does not:
+
+- **Kinetics are still cell-specific.** Transcription and splicing rates are
+  predicted per cell, and 78 to 97% of genes rise in some of the cells that
+  express them and fall in others (95 to 98% with cell-specific degradation).
+  The share of genes that fall in nearly every cell expressing them goes from
+  2-3% to 3-21%, depending on the dataset.
+- **They still add something over fixed rates.** Counting every gene equally,
+  the model gives the right sign for 70 to 90% of the changes genes undergo
+  across the known transitions on three of the datasets, against 39 to 58% for
+  one splicing and one degradation rate per gene (the steady-state model). On
+  human bone marrow both are at 44%.
+- **Reproducible is not the same as right.** Seven transitions are backwards in
+  every run. Six are in human bone marrow (the steps out of the earliest stem
+  cells and into and along the red-cell lineage). There the splicing signal
+  itself points backwards, a known limit of splicing-based velocity in
+  erythroid maturation (Barile et al., 2021), and scVelo's dynamical model is
+  backwards on the same six. The seventh is the step into pancreatic epsilon
+  cells, which at the gene level is decided by one gene (Ghrl); at the
+  gene-program level that step is forwards.
+- **Not every dataset prefers it.** On the gastrulation data the two steps
+  into blood progenitors are clearer with cell-specific degradation.
+- **Rates are not measurements.** With degradation fixed per gene, a gene that
+  falls in some cells does so through a low splicing rate there; read the
+  sign and size of velocities, not the individual rates.
+
+The shared degradation rate is meant to be used with the default starting
+point, `rate_init="common_time_scale"`; with the classic starting point
+(`"steady_state"`) the direction changes between runs on pancreas and bone
+marrow and is backwards on two erythroid steps. `LineageVI(adata, degradation="cell")` restores cell-specific
+degradation.
 
 ## Installation
 
@@ -130,11 +189,11 @@ control = lvi.LineageVI(adata, mask_key="mask_shuffled")
   and silently loses the others.
 - **Always run the shuffled control.** It keeps the size and overlap of every
   program and randomises which genes belong together. On the simulated data,
-  gene-level velocity is almost unaffected by shuffling (agreement 0.98), while
-  the annotated programs reconstruct expression better (validation error 2.5
-  against 5.0) and give program velocities that follow program activity (trend
-  consistency 0.87 against 0.13). Whatever your collection achieves beyond its
-  control is what the annotation contributes.
+  gene-level velocity is almost unaffected by shuffling (agreement 0.99), while
+  the annotated programs reconstruct expression better (validation error 0.10
+  against 0.68) and give program velocities that follow program activity more
+  closely (trend consistency 0.98 against 0.88). Whatever your collection
+  achieves beyond its control is what the annotation contributes.
 - **Report robustness.**
   [`examples/gene_program_sensitivity.py`](examples/gene_program_sensitivity.py)
   repeats the analysis for several collections and their controls and compares
@@ -155,18 +214,20 @@ control = lvi.LineageVI(adata, mask_key="mask_shuffled")
 ## Limitations
 
 - **Check the direction of time on your data.** The velocity loss rewards
-  pointing at *any* neighbour, ahead or behind, so it has two equally good
-  solutions and the initialisation decides between them. With a constant
-  initialisation, simulated trajectories in which every gene is switched on are
-  learned backwards (cross-boundary score -0.80). LineageVI therefore starts the
-  rate decoder at the steady-state solution (`rate_init="steady_state"`), which
-  gives the right direction in every simulated setting (about 0.91, against
-  0.92 for the true velocity). This has not yet been confirmed on real data,
-  and it inherits the steady-state assumption that the most extreme cells of
-  each gene are close to equilibrium. The training loss cannot tell a
-  velocity field from its reversal, so check it: use
-  `lvi.metrics.cross_boundary_correctness` with transitions you trust and
-  `lvi.metrics.steady_state_agreement`, which needs no labels;
+  pointing at *any* neighbour, ahead or behind, so it cannot tell a velocity
+  field from its reversal; the starting point of the rate decoder and the
+  shared degradation rate decide. With a constant initialisation, simulated
+  trajectories in which every gene is switched on are learned backwards (net
+  cross-boundary score -0.76). LineageVI therefore starts the rate decoder at
+  the steady-state solution, which gives the right direction in every
+  simulated setting (0.91 to 0.92, against 0.93 for the true velocity). This
+  inherits the steady-state assumption that the most extreme cells of each
+  gene are close to equilibrium, and on real data the direction is
+  reproducible but not always right (see
+  [above](#why-the-degradation-rate-is-shared-between-cells)). So check it:
+  use `lvi.metrics.cross_boundary_correctness` with transitions you trust and
+  read its `net` column, and `lvi.metrics.steady_state_agreement`, which
+  needs no labels;
   [`examples/direction_of_time.py`](examples/direction_of_time.py) reproduces
   the simulated comparison.
 - **Not benchmarked.** There is no systematic comparison with scVelo, veloVI,
@@ -204,8 +265,8 @@ The exact package versions of the environment used for development are pinned in
 
 LineageVI combines ideas from several methods: the masked linear decoder of
 VEGA (Seninge et al., 2021) and expiMap (Lotfollahi et al., 2023),
-cell-specific kinetic rates trained with a neighbour-direction loss as in
-cellDancer (Li et al., 2023), the posterior-sampling uncertainty of veloVI
+cell-specific transcription and splicing rates trained with a
+neighbour-direction loss as in cellDancer (Li et al., 2023), the posterior-sampling uncertainty of veloVI
 (Gayoso et al., 2024), and the preprocessing and visualisation tools of scVelo
 (Bergen et al., 2020).
 

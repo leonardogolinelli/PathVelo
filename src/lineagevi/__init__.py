@@ -4,7 +4,7 @@ from . import datasets, metrics, pl, pp, tl
 from .model import LineageVI, PerturbationResult
 from .module import LineageVIModule
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 __all__ = [
     "LineageVI",

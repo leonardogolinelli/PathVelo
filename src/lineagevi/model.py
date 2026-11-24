@@ -17,6 +17,7 @@ from ._utils import bh_adjust, positions, signed_rank_pvalues, to_dense
 from .module import LineageVIModule
 
 #: Model outputs that are averaged over posterior samples when ``n_samples > 0``.
+_RATE_INITS = ("steady_state", "common_time_scale", "constant")
 _SAMPLED_OUTPUTS = (
     "reconstruction",
     "velocity",
@@ -106,11 +107,30 @@ class LineageVI:
         Key in ``adata.obsm`` holding an ``(n_cells, k)`` integer array of
         neighbour indices, self excluded, nearest first.
     rate_init
-        How the rate decoder starts out. ``'steady_state'`` initialises it at
-        the classic steady-state solution (see :func:`steady_state_rates`),
-        which anchors the direction of time before training; ``'constant'``
-        keeps PyTorch's default initialisation, as in the original
-        implementation. See *Limitations* in the README.
+        How the rate decoder starts out. The training loss cannot tell a
+        velocity field from its reversal, so the start decides the direction
+        of time. ``'common_time_scale'`` (default) and ``'steady_state'`` both
+        start at the classic steady-state solution, in which the ratio of
+        degradation to splicing of a gene is the slope of unspliced on spliced
+        abundance among its most extreme cells (see
+        :func:`steady_state_rates`). They differ in the unit of time given to
+        each gene, which the data leave open: ``'common_time_scale'`` sets
+        every degradation rate to one, so that velocities start in units of
+        spliced abundance, the units of the displacements they are compared
+        with; ``'steady_state'`` sets every splicing rate to one (the classic
+        convention, default up to version 0.8). ``'constant'`` keeps PyTorch's
+        default initialisation, as in the original implementation.
+    degradation
+        ``'gene'`` (default): one learned degradation rate per gene, shared by
+        all cells; transcription and splicing rates stay specific to each
+        cell. ``'cell'``: all three rates are specific to each cell. With all
+        three free, a velocity field and its reversal fit the training loss
+        equally well and independent runs disagree about the direction of
+        whole lineages; sharing the degradation rate removes most of that
+        freedom and makes the direction reproducible. The price is that fewer
+        genes rise in some cells and fall in others. Use it with
+        ``rate_init='common_time_scale'``. See *Why the degradation rate is
+        shared between cells* in the README for the evidence.
     positive_decoder
         Constrain the decoder weights to be non-negative (default). A higher
         program activity then raises every member gene by construction, and
@@ -154,14 +174,17 @@ class LineageVI:
         mask_key: str = "mask",
         program_names_key: str = "terms",
         neighbors_key: str = "knn_indices",
-        rate_init: str = "steady_state",
+        rate_init: str = "common_time_scale",
+        degradation: str = "gene",
         positive_decoder: bool = True,
         scale_genes: bool = True,
         seed: int = 0,
         device: str | torch.device | None = None,
     ):
-        if rate_init not in ("steady_state", "constant"):
-            raise ValueError("rate_init must be 'steady_state' or 'constant'.")
+        if rate_init not in _RATE_INITS:
+            raise ValueError(f"rate_init must be one of {_RATE_INITS}.")
+        if degradation not in ("gene", "cell"):
+            raise ValueError("degradation must be 'gene' or 'cell'.")
         for layer in (unspliced_layer, spliced_layer):
             if layer not in adata.layers:
                 raise KeyError(f"adata.layers[{layer!r}] not found.")
@@ -212,6 +235,7 @@ class LineageVI:
             program_names_key=program_names_key,
             neighbors_key=neighbors_key,
             rate_init=rate_init,
+            degradation=degradation,
             positive_decoder=positive_decoder,
             scale_genes=scale_genes,
             seed=seed,
@@ -226,12 +250,21 @@ class LineageVI:
             cluster_embedding_dim=cluster_embedding_dim,
             positive_decoder=positive_decoder,
             gene_scale=torch.from_numpy(scale),
+            degradation=degradation,
         ).to(self.device)
         self.module.eval()
-        if rate_init == "steady_state":
+        if rate_init != "constant":
             u, s, _ = self._arrays(adata)
-            rates = [torch.from_numpy(r.astype(np.float32)) for r in steady_state_rates(u, s)]
-            self.module.rate_decoder.set_initial_rates(*rates)
+            alpha, beta, gamma = steady_state_rates(u, s)
+            weight_scale = 0.1
+            if rate_init == "common_time_scale":
+                # Same ratio of degradation to splicing per gene, in units in which every gene
+                # is degraded at rate one instead of spliced at rate one.
+                beta = 1.0 / np.maximum(gamma, 1e-4)
+                alpha, gamma = alpha * beta, gamma * beta
+                weight_scale = 1.0
+            rates = [torch.from_numpy(r.astype(np.float32)) for r in (alpha, beta, gamma)]
+            self.module.rate_decoder.set_initial_rates(*rates, weight_scale=weight_scale)
         self.history = pd.DataFrame()
 
     @property
@@ -741,7 +774,9 @@ class LineageVI:
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
         if list(adata.var_names) != checkpoint["var_names"]:
             raise ValueError("adata.var_names do not match the genes the model was trained on.")
-        model = cls(adata, device=device, **checkpoint["hparams"])
+        # Checkpoints written before the option existed have cell-specific degradation.
+        hparams = {"degradation": "cell", **checkpoint["hparams"]}
+        model = cls(adata, device=device, **hparams)
         model.module.load_state_dict(checkpoint["state_dict"])
         model.history = pd.DataFrame(checkpoint["history"])
         return model

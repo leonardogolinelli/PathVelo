@@ -111,16 +111,62 @@ def test_too_many_neighbors_requested(adata):
 
 
 def test_rate_decoder_starts_at_the_steady_state_model(adata):
-    model = lvi.LineageVI(adata, n_hidden=32, device="cpu")
-    out = model.get_outputs()
-    _, _, gamma = lvi.model.steady_state_rates(adata.layers["Mu"], adata.layers["Ms"])
+    _, _, slope = lvi.model.steady_state_rates(adata.layers["Mu"], adata.layers["Ms"])
+
+    # Default: every gene is degraded at rate one, splicing carries the steady-state ratio.
+    # The output weights are not shrunk here, so compare the typical cell.
+    out = lvi.LineageVI(adata, n_hidden=32, device="cpu").get_outputs()
+    np.testing.assert_allclose(out["gamma"], 1.0, rtol=1e-5)
+    ratio = np.median(out["beta"], axis=0) * slope
+    assert abs(np.median(ratio) - 1.0) < 0.1 and (np.abs(ratio - 1.0) < 1.0).all()
+
+    # Classic convention: every gene is spliced at rate one.
+    classic = lvi.LineageVI(adata, n_hidden=32, rate_init="steady_state", device="cpu")
+    out = classic.get_outputs()
     np.testing.assert_allclose(out["beta"], 1.0, atol=0.2)
-    np.testing.assert_allclose(np.median(out["gamma"], axis=0), gamma, atol=0.1)
+    np.testing.assert_allclose(out["gamma"][0], slope, rtol=1e-4)
 
     constant = lvi.LineageVI(adata, n_hidden=32, rate_init="constant", device="cpu")
     assert abs(np.median(constant.get_outputs()["beta"]) - np.log(2)) < 0.1
     with pytest.raises(ValueError, match="rate_init"):
         lvi.LineageVI(adata, rate_init="random")
+
+
+def test_degradation_is_shared_between_cells_by_default(adata):
+    model = lvi.LineageVI(adata, n_hidden=32, device="cpu")
+    before = model.get_outputs()["gamma"]
+    model.fit(**FAST)
+    out = model.get_outputs()
+    assert out["gamma"].shape == adata.shape
+    np.testing.assert_array_equal(out["gamma"], np.broadcast_to(out["gamma"][0], adata.shape))
+    assert not np.allclose(out["gamma"], before)  # the shared rate is trained
+    assert out["beta"].std(axis=0).max() > 0  # splicing stays specific to each cell
+    assert out["alpha"].std(axis=0).max() > 0
+
+
+def test_degradation_can_be_cell_specific(adata, tmp_path):
+    model = lvi.LineageVI(adata, n_hidden=32, degradation="cell", device="cpu")
+    model.fit(**FAST)
+    out = model.get_outputs()
+    assert out["gamma"].std(axis=0).max() > 0
+    model.save(tmp_path / "cell.pt")
+    loaded = lvi.LineageVI.load(tmp_path / "cell.pt", adata, device="cpu")
+    np.testing.assert_array_equal(loaded.get_outputs()["velocity"], out["velocity"])
+    with pytest.raises(ValueError, match="degradation"):
+        lvi.LineageVI(adata, degradation="program")
+
+
+def test_checkpoints_from_before_the_degradation_option_still_load(adata, tmp_path):
+    """Up to version 0.8 every model had cell-specific degradation and did not record it."""
+    model = lvi.LineageVI(
+        adata, n_hidden=32, degradation="cell", rate_init="steady_state", device="cpu"
+    )
+    model.save(tmp_path / "old.pt")
+    checkpoint = torch.load(tmp_path / "old.pt", weights_only=True)
+    del checkpoint["hparams"]["degradation"]
+    torch.save(checkpoint, tmp_path / "old.pt")
+    loaded = lvi.LineageVI.load(tmp_path / "old.pt", adata, device="cpu")
+    np.testing.assert_array_equal(loaded.get_outputs()["velocity"], model.get_outputs()["velocity"])
 
 
 def test_direction_is_right_when_every_gene_is_induced():
