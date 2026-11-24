@@ -77,10 +77,12 @@ What it costs, and what it does not:
   The share of genes that fall in nearly every cell expressing them goes from
   2-3% to 3-21%, depending on the dataset.
 - **They still add something over fixed rates.** Counting every gene equally,
-  the model gives the right sign for 70 to 90% of the changes genes undergo
-  across the known transitions on three of the datasets, against 39 to 58% for
-  one splicing and one degradation rate per gene (the steady-state model). On
-  human bone marrow both are at 44%.
+  and only genes that scVelo's dynamical model fits, LineageVI gives the right
+  sign for 72 to 90% of the changes genes undergo across the known transitions
+  on three of the datasets, against 49 to 59% for scVelo's dynamical model,
+  which has one set of rates per gene. On human bone marrow it is 42% against
+  46%: better on the monocyte and dendritic-cell steps, worse on the steps
+  where its lineage direction is backwards (next point).
 - **Reproducible is not the same as right.** Seven transitions are backwards in
   every run. Six are in human bone marrow (the steps out of the earliest stem
   cells and into and along the red-cell lineage). There the splicing signal
