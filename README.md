@@ -58,13 +58,23 @@ Preprocessing and training happen in three clean steps:
    Because a plain neighbour-cosine loss is time-reversal symmetric, the rate
    decoder is instead aligned to local directed displacement targets formed
    from the **antisymmetric midpoint splicing integral** on the kNN graph:
-   $$\psi_{ij} = \sum_{g=1}^G w_g \left(\frac{u_{ig}+u_{jg}}{2 k_g} - \frac{s_{ig}+s_{jg}}{2}\right)(s_{jg} - s_{ig}), \qquad k_g = \frac{\langle u_g s_g \rangle}{\langle s_g^2 \rangle},$$
+   $$\psi_{ij} = \sum_{g=1}^G w_g \left(\frac{u_{ig}+u_{jg}}{2 k_{ij,g}} - \frac{s_{ig}+s_{jg}}{2}\right)(s_{jg} - s_{ig}),$$
    with linear amplitude and signal-to-noise weights $w_g \propto q_{\min,g} / \sigma_{s,g}$.
-   Since $\psi_{ji} = -\psi_{ij}$, time-reversal symmetry is broken cleanly
-   across induction, repression and closed cell cycles without steady-state
-   quantile assumptions. When `batch_key` is provided for technical replicate
-   batches, cross-batch edges are masked and each batch uses conjugate
-   empirical-Bayes shrunk $k_{g,b}$ (prior strength 20 cells).
+   To support multi-organ atlases without losing calibration on single-organ
+   datasets, $k_{ij,g}$ is formed by diffusing sufficient statistics
+   $(u \odot s, s^2)$ for `k_diffusion_steps=50` random-walk steps on the
+   symmetrised (within-batch) kNN graph and averaging symmetrically across each
+   edge $(i, j)$ with shrinkage `k_diffusion_prior=0.05` toward the global (or
+   per-batch) ratio. Because $k_{ij,g} = k_{ji,g}$ identically, exact
+   antisymmetry $\psi_{ji} = -\psi_{ij}$ is preserved everywhere while letting
+   calibration adapt smoothly across germ layers and lineages (collapsing
+   automatically toward global $k_g$ on compact single-organ manifolds). A
+   rare-lineage-safe leave-one-gene-out consensus gate (`consensus_gate=0.1`)
+   then down-weights the small minority of genes whose individual splicing
+   arrows systematically oppose the multi-gene consensus on their active edges
+   without inflating null datasets. When `batch_key` is provided for technical
+   replicate batches, cross-batch edges are stripped before diffusion and
+   calibration stays strictly within each batch.
 
 Gene-program velocity is projected into the **primal latent tangent space** via
 the ridge pseudoinverse of the linear masked decoder,
@@ -76,49 +86,63 @@ pushforward (`program_projection="jvp"`) and legacy covariant transpose
 (`program_projection="dual"`) are also available. Freezing the VAE in Regime 2
 keeps the velocity objective from distorting the interpretable latent space.
 
-## Benchmark summary (14 datasets, zero per-dataset tuning)
+## Benchmark summary (14 datasets + 89k atlas, zero per-dataset tuning)
 
 Evaluated with **3 full independent seeds** per dataset (independent Regime-1
 VAE and independent randomly initialised Regime-2 rate decoder per seed), with
-identical `v0.11.0` defaults (`n_neighbors=30`, `decoder_signs="convex"`,
-`program_projection="pinv"`, zero starting rates, zero flips, zero labels):
+identical `v0.12.0` defaults (`n_neighbors=30`, `decoder_signs="convex"`,
+`program_projection="pinv"`, `k_diffusion_steps=50`, `consensus_gate=0.1`,
+zero starting rates, zero flips, zero labels):
 
 | Split / Dataset | Gene `net` fwd (bwd) | Gene mean (spread) | Program `pinv` fwd (bwd) | Program `pinv` mean (spread) | Program `jvp` mean | `AVG_BASE` mean | Cross-seed ag (g / pinv) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Dev:** Pancreas | **7/7 (0b)** | `+0.349` (`0.06`) | **7/7 (0b)** | **`+0.429`** (`0.03`) | `+0.463` | `+0.189` | `0.975` / `0.989` |
-| **Dev:** Erythroid (batch 2) | **4/4 (0b)** | `+0.261` (`0.02`) | **4/4 (0b)** | **`+0.350`** (`0.04`) | `+0.366` | `+0.325` | `0.984` / `0.991` |
-| **Dev:** Gastrulation E7.5 | 4/5 (0b) | `+0.131` (`0.02`) | **5/5 (0b)** | **`+0.256`** (`0.05`) | `+0.308` | `+0.204` | `0.961` / `0.963` |
-| **Dev:** Bone marrow (CD34+) | 11/14 (2b) | `+0.161` (`0.13`) | **12/14 (2b)** | `+0.144` (`0.02`) | `+0.191` | `+0.141` | `0.985` / `0.981` |
-| **4-Dev Total (30 trans)** | **26/30 (2b)** | `+0.225` | **28/30 (2b)** | **`+0.295`** | **`+0.332`** | `+0.215` | `0.961–0.985` |
-| **Held-out:** Forebrain | **3/3 (0b)** | `+0.390` (`0.06`) | **3/3 (0b)** | **`+0.425`** (`0.03`) | `+0.553` | `+0.295` | `0.973` / `0.963` |
-| **Held-out:** Retina | **4/4 (0b)** | `+0.317` (`0.01`) | **4/4 (0b)** | **`+0.341`** (`0.02`) | `+0.406` | `+0.278` | `0.983` / `0.978` |
-| **Held-out:** Hindbrain pons | 1/2 (0b) | `+0.260` (`0.03`) | **2/2 (0b)** | **`+0.231`** (`0.01`) | `+0.249` | `+0.170` | `0.987` / `0.982` |
-| **Held-out:** Small intestine (pooled) | **11/11 (0b)** | `+0.137` (`0.01`) | 8/11 (1b) | `+0.114` (`0.02`) | `+0.149` | `+0.063` | `0.975` / `0.961` |
-| **Held-out:** Hematopoiesis | 5/7 (2b) | `+0.186` (`0.04`) | **6/7 (1b)** | **`+0.218`** (`0.04`) | `+0.252` | `+0.146` | `0.982` / `0.985` |
-| **Held-out:** Dentate gyrus | 2/4 (2b) | `+0.097` (`0.03`) | 2/4 (1b) | **`+0.185`** (`0.03`) | `+0.263` | `+0.206` | `0.988` / `0.977` |
-| **Held-out:** scNT-seq neurons | **3/4 (0b)** | `+0.106` (`0.00`) | **3/4 (0b)** | **`+0.093`** (`0.01`) | `+0.129` | `+0.048` | `0.980` / `0.983` |
-| **Held-out:** FUCCI RPE1 (pooled) | **3/4 (0b)** | `+0.023` (`0.01`) | **3/4 (0b)** | `+0.051` (`0.01`) | `+0.056` | `+0.068` | `0.984` / `0.981` |
-| **Held-out:** RPE cell cycle | 2/3 (1b) | `+0.043` (`0.01`) | **2/3 (0b)** | **`+0.054`** (`0.01`) | `+0.064` | `+0.024` | `0.976` / `0.985` |
-| **9-Held-out Total (42 trans)** | **34/42 (5b)** | `+0.173` | **33/42 (3b)** | **`+0.190`** | **`+0.236`** | `+0.144` | `0.973–0.988` |
-| **All 13 Directional (72 trans)** | **60/72 (7b)** | `+0.189` | **61/72 (5b)** | **`+0.222`** | **`+0.265`** | `+0.166` | **13/13 positive** |
-| **Negative control:** PBMC 68k (34 pairs) | `mean\|net\|=0.023` | `max=0.090` | — | — | — | — | Clean null |
+| **Dev:** Pancreas | **7/7 (0b)** | `+0.356` (`0.03`) | **7/7 (0b)** | **`+0.443`** (`0.03`) | `+0.474` | `+0.205` | `0.974` / `0.987` |
+| **Dev:** Erythroid (batch 2) | **4/4 (0b)** | `+0.210` (`0.02`) | **4/4 (0b)** | **`+0.271`** (`0.04`) | `+0.270` | `+0.227` | `0.984` / `0.991` |
+| **Dev:** Gastrulation E7.5 | 4/5 (0b) | `+0.164` (`0.01`) | **5/5 (0b)** | **`+0.300`** (`0.01`) | `+0.354` | `+0.275` | `0.969` / `0.970` |
+| **Dev:** Bone marrow (CD34+) | **13/14 (1b)** | `+0.222` (`0.03`) | 11/14 (1b) | `+0.193` (`0.03`) | `+0.250` | `+0.184` | `0.987` / `0.982` |
+| **4-Dev Total (30 trans)** | **28/30 (1b)** | `+0.238` | **27/30 (1b)** | **`+0.302`** | **`+0.337`** | `+0.223` | `0.969–0.987` |
+| **Held-out:** Forebrain | **3/3 (0b)** | `+0.408` (`0.05`) | **3/3 (0b)** | **`+0.436`** (`0.03`) | `+0.559` | `+0.310` | `0.975` / `0.965` |
+| **Held-out:** Retina | **4/4 (0b)** | `+0.319` (`0.01`) | **4/4 (0b)** | **`+0.335`** (`0.02`) | `+0.400` | `+0.276` | `0.984` / `0.977` |
+| **Held-out:** Hindbrain pons | **2/2 (0b)** | `+0.282` (`0.01`) | **2/2 (0b)** | **`+0.255`** (`0.01`) | `+0.289` | `+0.172` | `0.987` / `0.981` |
+| **Held-out:** Small intestine (pooled) | 6/11 (1b) | `+0.103` (`0.03`) | 7/11 (3b) | `+0.074` (`0.02`) | `+0.103` | `+0.033` | `0.975` / `0.961` |
+| **Held-out:** Hematopoiesis | **6/7 (1b)** | `+0.185` (`0.08`) | **6/7 (1b)** | **`+0.228`** (`0.03`) | `+0.264` | `+0.166` | `0.982` / `0.983` |
+| **Held-out:** Dentate gyrus | 2/4 (2b) | `+0.088` (`0.04`) | 2/4 (1b) | **`+0.187`** (`0.06`) | `+0.248` | `+0.204` | `0.991` / `0.979` |
+| **Held-out:** scNT-seq neurons | **3/4 (0b)** | `+0.110` (`0.01`) | **3/4 (0b)** | **`+0.096`** (`0.01`) | `+0.131` | `+0.051` | `0.982` / `0.985` |
+| **Held-out:** FUCCI RPE1 (pooled) | **3/4 (0b)** | `+0.030` (`0.01`) | **3/4 (0b)** | `+0.055` (`0.01`) | `+0.061` | `+0.071` | `0.985` / `0.981` |
+| **Held-out:** RPE cell cycle | 2/3 (1b) | `+0.043` (`0.01`) | **2/3 (0b)** | **`+0.054`** (`0.01`) | `+0.063` | `+0.024` | `0.976` / `0.985` |
+| **9-Held-out Total (42 trans)** | **31/42 (5b)** | `+0.174` | **32/42 (5b)** | **`+0.191`** | **`+0.235`** | `+0.145` | `0.975–0.991` |
+| **All 13 Directional (72 trans)** | **59/72 (6b)** | `+0.194` | **59/72 (6b)** | **`+0.225`** | **`+0.267`** | `+0.169` | **13/13 positive** |
+| **Whole-embryo atlas:** Gastrulation (89,267 cells, `batch_key`) | **23/28 (3b)** | `+0.147` (`0.04`) | **25/28 (2b)** | **`+0.178`** (`0.04`) | **`+0.220`** | `+0.137` | `0.967` / `0.959` |
+| **Negative control:** PBMC 68k (34 pairs) | `mean\|net\|=0.033` | `max=0.114` | — | — | — | — | Clean null |
 
+- **Whole-embryo atlas scaling (`N = 89,267`, 34 cell types, E6.5–E8.5, 3 batches):**
+  Trained in `<3 min/seed` on an 8 GB GPU (`batch_size=1024`). Diffused
+  $k_{ij,g}$ + consensus gating lifts `batch_key="sequencing.batch"` from
+  `19/28 (5b)` gene / `18/28 (6b)` `pinv` (`v0.11.0`) to **`23/28 (3b)` gene
+  (`+0.147`) and `25/28 (2b)` `pinv` (`+0.178`) / `jvp` (`+0.220`)**, raising
+  continuous `E6.5→E8.5` embryonic stage alignment to **`66.4%` gene / `64.1%`
+  `pinv` / `65.7%` `jvp`** and resolving all 5 blood/erythroid transitions
+  (`Haematoendothelial → BP1 → BP2 → Ery1 → Ery2 → Ery3`) plus endoderm
+  (`APS → Def. endoderm → Gut`) and `Caudal epiblast → NMP` forward.
 - **Within-batch replicate calibration (`batch_key`):** On 13-condition scEU-seq
-  `fucci_rpe1`, passing `batch_key="Condition_Id"` raises `pinv` to **4/4 (0b)**
-  (`+0.077`, `jvp +0.099`) and continuous circular phase alignment from `50.3%`
-  to **`65.5%` gene / `66.9%` program**. On 10-batch `small_intestine`
-  (`batch_key="Bamfile"`), mean `net` increases from `+0.137 / +0.114` to
-  **`+0.190 / +0.176`**; on 2-batch `gastrulation_e75`
-  (`batch_key="sequencing.batch"`), gene flow reaches **5/5 (0b)** (`+0.147`,
-  `pinv +0.262`, `jvp +0.331`).
-- **Pancreas interior flow:** `Ngn3 high EP` `96.6%` forwards and
-  `Pre-endocrine` `90.0%` forwards across all seeds, with mature tips
-  (`Alpha`, `Beta`, `Delta`, `Epsilon`) at `58–66%` forwards.
+  `fucci_rpe1`, passing `batch_key="Condition_Id"` raises continuous circular
+  phase alignment from `52.5%` to **`66.2%` gene / `66.9%` program** (and
+  `batch_key="exp_type"` hits **4/4 (0b)** `pinv +0.081` / `jvp +0.098`). On
+  10-batch `small_intestine` (`batch_key="Bamfile"`), mean `net` increases from
+  `+0.103 / +0.074` to **`+0.163 / +0.156`**; on 2-batch `gastrulation_e75`
+  (`batch_key="sequencing.batch"`), all 5/5 transitions are forward across
+  gene (`+0.182`), `pinv` (`+0.317`), and `jvp` (`+0.389`); on the full
+  9,815-cell `erythroid_lineage` (all 3 batches), both pooled and `batch_key`
+  achieve **4/4 (0b)** (`+0.244 / +0.308` pooled, `+0.241 / +0.273` batched).
+- **Pancreas interior flow:** `Ngn3 high EP` **`96.9%`** forwards and
+  `Pre-endocrine` **`89.5%`** forwards across all seeds, with mature tips
+  (`Alpha`, `Beta`, `Delta`, `Epsilon`) at `55–67%` forwards.
 - **Biological program value:** Real gene programs beat size- and
   overlap-matched `mask_shuffled` controls on reconstruction $R^2$ in **13/13**
-  directional datasets (`0.352` vs `0.316`), and primal `pinv` / `jvp`
-  outperform both legacy covariant `dual` (`+0.163`) and unweighted gene-set
-  velocity averaging `AVG_BASE` (`+0.166`).
+  directional datasets (`0.352` vs `0.316`) plus the 89k atlas (`0.399` vs
+  `0.296`, `+0.103`), and primal `pinv` / `jvp` outperform both legacy
+  covariant `dual` (`+0.170`) and unweighted gene-set velocity averaging
+  `AVG_BASE` (`+0.169`).
 - **Regime-1 sign robustness (`Convex1S`):** `98.1–99.4%` sign stability under
   50% cell subsampling (`0.0–0.3%` program flips), `97.7–100%` strong-weight
   stability between `k=30` and `k=200` smoothing, and `0.996–1.000` cross-seed
@@ -239,10 +263,10 @@ control = lvi.LineageVI(adata, mask_key="mask_shuffled")
   splicing-directed loss removes the time-reversal degeneracy without starting
   rates, splicing-based velocity can still be fooled locally by sharp
   transcriptional boosts or cell-type-specific intron-length shifts (e.g.
-  `Ery_1→Ery_2` and `Mono_2→DCs` on human CD34+ bone marrow, and mature
-  granule neurons on dentate gyrus). Always inspect both `net` in
-  `lvi.metrics.cross_boundary_correctness` and interior cluster flow, not
-  one-way scores alone.
+  `Mono_2→DCs` on human CD34+ bone marrow, mature granule neurons on dentate
+  gyrus, and `Paraxial→Somitic mesoderm` on the whole-embryo gastrulation
+  atlas). Always inspect both `net` in `lvi.metrics.cross_boundary_correctness`
+  and interior cluster flow, not one-way scores alone.
 - **Technical batches vs biological timepoints.** `batch_key` removes cross-batch
   intron-capture artefacts across technical replicates without altering raw
   `(u, s)` counts; avoid splitting single-timepoint biological stages into

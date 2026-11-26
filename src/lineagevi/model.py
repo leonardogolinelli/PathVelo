@@ -403,6 +403,9 @@ class LineageVI:
         kl_warmup_frac: float = 0.2,
         n_neighbors: int | None = None,
         rate_reg: float = 1e-2,
+        k_diffusion_steps: int = 50,
+        k_diffusion_prior: float = 0.05,
+        consensus_gate: float = 0.1,
         train_size: float = 0.9,
         seed: int = 0,
         verbose: bool = False,
@@ -441,6 +444,20 @@ class LineageVI:
             Weight of the mild log-rate regularisation
             ``mean(log(beta)^2) + mean(log(gamma)^2)`` keeping dimensionless
             rates well-conditioned (default ``1e-2``).
+        k_diffusion_steps
+            Random-walk diffusion steps applied to ``(u * s, s * s)`` on
+            ``adata.obsp['connectivities']`` to form edge-symmetric
+            lineage-adaptive calibration ``k_{ij,g}`` (default ``50``).
+            Set to ``0`` for global (or per-batch) ``k_g``.
+        k_diffusion_prior
+            Shrinkage weight toward global (or per-batch) sufficient statistics
+            when ``k_diffusion_steps > 0`` (default ``0.05``).
+        consensus_gate
+            Leave-one-gene-out conditional consensus agreement threshold
+            (default ``0.1``). Suppresses the small minority of genes whose
+            individual splicing arrows systematically oppose the multi-gene
+            consensus on their active edges while preserving rare-lineage
+            genes; set to ``0.0`` to disable.
         train_size
             Fraction of cells used for training; the rest give validation losses.
         seed
@@ -475,6 +492,7 @@ class LineageVI:
             cluster=None if cluster is None else torch.from_numpy(cluster).to(self.device),
             gene_quality=torch.from_numpy(quality).to(self.device),
             batch=batch_t,
+            connectivities=self.adata.obsp.get("connectivities"),
         )
         history = training.fit(
             self.module,
@@ -488,6 +506,9 @@ class LineageVI:
             kl_warmup_frac=kl_warmup_frac,
             n_neighbors=n_neighbors,
             rate_reg=rate_reg,
+            k_diffusion_steps=k_diffusion_steps,
+            k_diffusion_prior=k_diffusion_prior,
+            consensus_gate=consensus_gate,
             train_size=train_size,
             seed=seed,
             verbose=verbose,

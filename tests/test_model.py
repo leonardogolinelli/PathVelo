@@ -153,6 +153,116 @@ def test_batch_key_absorbs_intron_capture_shift_between_replicates():
     assert acc_batched > acc_pooled + 0.15
 
 
+def test_diffused_k_adapts_across_lineages_and_respects_batches():
+    import scipy.sparse as sp
+
+    # Two lineages with identical forward harmonic cycle, but lineage 1 has 4x higher u/s ratio
+    # (mimicking different splicing/degradation rates across germ layers in a multi-organ atlas).
+    t = np.linspace(0.0, 2 * np.pi, 120, endpoint=False)
+    s0 = (2.0 + np.sin(t))[:, None].astype(np.float32)
+    u0 = (2.0 + np.sin(t) + np.cos(t))[:, None].astype(np.float32)
+    true_vs = np.concatenate([np.cos(t), np.cos(t)])
+    u = np.concatenate([u0, 4.0 * u0], axis=0)
+    s = np.concatenate([s0, s0], axis=0)
+    n = len(t)
+    idx = np.arange(n)
+    # 30-NN graph within each lineage (matching pp.neighbor_graph default) so 50 random-walk
+    # steps mix smoothly within each lineage while staying separated across the weak bridge.
+    offsets = np.concatenate([np.arange(-15, 0), np.arange(1, 16)])
+    nb0 = (idx[:, None] + offsets[None, :]) % n
+    neighbors = np.concatenate([nb0, nb0 + n], axis=0)
+    rows = np.repeat(np.arange(2 * n), len(offsets))
+    cols = neighbors.ravel()
+    # Add a weak 2-edge bridge between lineages (like a progenitor neck in an atlas).
+    bridge_r = np.array([0, n])
+    bridge_c = np.array([n, 0])
+    graph = sp.csr_matrix(
+        (
+            np.ones(len(rows) + 2, dtype=np.float32),
+            (np.concatenate([rows, bridge_r]), np.concatenate([cols, bridge_c])),
+        ),
+        shape=(2 * n, 2 * n),
+    )
+
+    _, ds_global = splicing_directed_targets(
+        torch.from_numpy(u),
+        torch.from_numpy(s),
+        torch.from_numpy(neighbors),
+        graph=graph,
+        k_diffusion_steps=0,
+    )
+    _, ds_diff = splicing_directed_targets(
+        torch.from_numpy(u),
+        torch.from_numpy(s),
+        torch.from_numpy(neighbors),
+        graph=graph,
+        k_diffusion_steps=50,
+    )
+    acc_global = (np.sign(ds_global.numpy().ravel()) == np.sign(true_vs)).mean()
+    acc_diff = (np.sign(ds_diff.numpy().ravel()) == np.sign(true_vs)).mean()
+    assert acc_diff > 0.95
+    assert acc_diff > acc_global + 0.10
+
+    # Even with cross-batch bridge edges in `graph`, passing `batch` isolates diffusion per batch.
+    batch = np.concatenate([np.zeros(n, dtype=np.int64), np.ones(n, dtype=np.int64)])
+    _, ds_batch_diff = splicing_directed_targets(
+        torch.from_numpy(u),
+        torch.from_numpy(s),
+        torch.from_numpy(neighbors),
+        batch=torch.from_numpy(batch),
+        graph=graph,
+        k_diffusion_steps=50,
+    )
+    assert (np.sign(ds_batch_diff.numpy().ravel()) == np.sign(true_vs)).mean() > 0.95
+
+
+def test_consensus_gate_suppresses_opposing_genes_and_validates_args():
+    t = np.linspace(0.0, 2 * np.pi, 200, endpoint=False)
+    s_fwd = (2.0 + np.sin(t))[:, None].astype(np.float32)
+    u_fwd = (2.0 + np.sin(t) + np.cos(t))[:, None].astype(np.float32)
+    # Opposing (reverse-phase) genes where u lags s instead of leading s.
+    u_rev = (2.0 + np.sin(t) - np.cos(t))[:, None].astype(np.float32)
+    # 8 forward genes + 5 strong reverse-kinetics genes + 2 rare-window forward genes.
+    rare_mask = ((t >= 0.5) & (t <= 1.5))[:, None].astype(np.float32)
+    u = np.concatenate(
+        [
+            np.repeat(u_fwd, 8, axis=1),
+            np.repeat(u_rev, 5, axis=1),
+            np.repeat(u_fwd * rare_mask, 2, axis=1),
+        ],
+        axis=1,
+    )
+    s = np.concatenate(
+        [
+            np.repeat(s_fwd, 8, axis=1),
+            np.repeat(s_fwd, 5, axis=1),
+            np.repeat(s_fwd * rare_mask, 2, axis=1),
+        ],
+        axis=1,
+    )
+    n = len(t)
+    idx = np.arange(n)
+    neighbors = np.stack([(idx - 1) % n, (idx + 1) % n], axis=1)
+    true_vs = np.cos(t)
+
+    _, ds_raw = splicing_directed_targets(
+        torch.from_numpy(u), torch.from_numpy(s), torch.from_numpy(neighbors), consensus_gate=0.0
+    )
+    _, ds_gated = splicing_directed_targets(
+        torch.from_numpy(u), torch.from_numpy(s), torch.from_numpy(neighbors), consensus_gate=0.1
+    )
+    # Forward-gene velocity should sharpen substantially once opposing genes are gated out.
+    cos_raw = float((ds_raw.numpy()[:, :8].mean(1) * true_vs).mean())
+    cos_gated = float((ds_gated.numpy()[:, :8].mean(1) * true_vs).mean())
+    assert cos_gated > cos_raw * 1.5
+
+    for bad in ({"k_diffusion_steps": -1}, {"k_diffusion_prior": -0.1}, {"consensus_gate": -0.1}):
+        with pytest.raises(ValueError):
+            splicing_directed_targets(
+                torch.from_numpy(u), torch.from_numpy(s), torch.from_numpy(neighbors), **bad
+            )
+
+
 def test_training_reduces_both_losses(trained):
     history = trained.history
     for regime in ("vae", "velocity"):

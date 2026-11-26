@@ -13,6 +13,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 import pandas as pd
+import scipy.sparse as sp
 import torch
 import torch.nn.functional as F
 
@@ -34,6 +35,7 @@ class TrainingData:
     cluster: torch.Tensor | None = None  #: (n_cells,) cluster index per cell
     gene_quality: torch.Tensor | None = None  #: (n_genes,) signal-to-noise weight in [0, 1]
     batch: torch.Tensor | None = None  #: (n_cells,) replicate batch index per cell
+    connectivities: sp.spmatrix | None = None  #: (n_cells, n_cells) graph for diffused k_{ij,g}
 
     @property
     def n_cells(self) -> int:
@@ -147,6 +149,9 @@ def train_velocity(
     lr: float,
     n_neighbors: int | None,
     rate_reg: float,
+    k_diffusion_steps: int,
+    k_diffusion_prior: float,
+    consensus_gate: float,
     generator: torch.Generator,
     noise_generator: torch.Generator,
     verbose: bool = False,
@@ -181,6 +186,10 @@ def train_velocity(
         neighbors,
         gene_quality=data.gene_quality,
         batch=data.batch,
+        graph=data.connectivities,
+        k_diffusion_steps=k_diffusion_steps,
+        k_diffusion_prior=k_diffusion_prior,
+        consensus_gate=consensus_gate,
     )
 
     def step(idx: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
@@ -242,6 +251,9 @@ def fit(
     kl_warmup_frac: float = 0.2,
     n_neighbors: int | None = None,
     rate_reg: float = 1e-2,
+    k_diffusion_steps: int = 50,
+    k_diffusion_prior: float = 0.05,
+    consensus_gate: float = 0.1,
     train_size: float = 0.9,
     seed: int = 0,
     verbose: bool = False,
@@ -289,6 +301,9 @@ def fit(
             lr=lr_velocity,
             n_neighbors=n_neighbors,
             rate_reg=rate_reg,
+            k_diffusion_steps=k_diffusion_steps,
+            k_diffusion_prior=k_diffusion_prior,
+            consensus_gate=consensus_gate,
             generator=generator,
             noise_generator=noise_generator,
             verbose=verbose,

@@ -13,8 +13,11 @@ The network has three parts:
 
 from __future__ import annotations
 
+import warnings
 from typing import NamedTuple
 
+import numpy as np
+import scipy.sparse as sp
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -379,6 +382,41 @@ def kl_divergence(mean: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
     return (-0.5 * (1 + logvar - mean.pow(2) - logvar.exp()).sum(dim=1)).mean()
 
 
+def _build_random_walk_csr(
+    graph: sp.spmatrix,
+    device: torch.device,
+    batch: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Row-stochastic random-walk matrix ``P = D^{-1}(A + I)`` as a torch CSR tensor.
+
+    Cross-batch edges are stripped before row-normalisation whenever ``batch``
+    is provided so diffusion of sufficient statistics never crosses technical
+    replicate boundaries.
+    """
+    g = sp.csr_matrix(graph > 0, dtype=np.float32)
+    if batch is not None:
+        coo = g.tocoo()
+        b_np = batch.detach().cpu().numpy()
+        same = b_np[coo.row] == b_np[coo.col]
+        g = sp.csr_matrix(
+            (coo.data[same], (coo.row[same], coo.col[same])),
+            shape=g.shape,
+            dtype=np.float32,
+        )
+    g = ((g + g.T + sp.identity(g.shape[0], dtype=np.float32, format="csr")) > 0).astype(np.float32)
+    deg = np.asarray(g.sum(axis=1)).ravel()
+    p_mat = (sp.diags(1.0 / np.maximum(deg, 1.0)) @ g).tocsr()
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="Sparse CSR tensor support is in beta")
+        return torch.sparse_csr_tensor(
+            torch.from_numpy(p_mat.indptr.astype(np.int64)),
+            torch.from_numpy(p_mat.indices.astype(np.int64)),
+            torch.from_numpy(p_mat.data.astype(np.float32)),
+            size=p_mat.shape,
+            device=device,
+        )
+
+
 @torch.no_grad()
 def splicing_directed_targets(
     u: torch.Tensor,
@@ -386,7 +424,11 @@ def splicing_directed_targets(
     neighbors: torch.Tensor,
     gene_quality: torch.Tensor | None = None,
     batch: torch.Tensor | None = None,
-    batch_size: int = 512,
+    graph: sp.spmatrix | None = None,
+    k_diffusion_steps: int = 50,
+    k_diffusion_prior: float = 0.05,
+    consensus_gate: float = 0.1,
+    batch_size: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Local directed velocity targets from the antisymmetric midpoint splicing integral.
 
@@ -394,30 +436,56 @@ def splicing_directed_targets(
 
     .. math::
         \\psi_{ij} = \\sum_{g=1}^G w_g
-            \\left(\\frac{u_{ig} + u_{jg}}{2 k_g} - \\frac{s_{ig} + s_{jg}}{2}\\right)
+            \\left(\\frac{u_{ig} + u_{jg}}{2 k_{ij,g}} - \\frac{s_{ig} + s_{jg}}{2}\\right)
             (s_{jg} - s_{ig})
 
-    where :math:`k_g = \\langle u_g s_g \\rangle / \\langle s_g^2 \\rangle` is
-    the global ordinary least-squares unspliced-to-spliced calibration (no
-    steady-state quantile assumption) and :math:`w_g \\propto q_g / \\sigma_{s,g}`
-    weights genes linearly by amplitude and data-only signal quality ``q_g``.
+    where :math:`w_g \\propto q_g / \\sigma_{s,g}` weights genes linearly by
+    amplitude and data-only signal quality ``q_g``.
 
-    When ``batch`` is provided (integer batch index per cell), cross-batch
-    edges are excluded and each batch ``b`` uses its own empirical calibration
-    :math:`k_{g,b}` with conjugate sufficient-statistic shrinkage toward the
-    global ratio (prior strength ``20`` cells), eliminating phantom velocity
-    across technical replicates with different intron-capture efficiencies
-    while staying well-conditioned for small batches or batch-specific gene
-    dropouts.
+    When ``graph`` (an ``(n_cells, n_cells)`` connectivity matrix) is given and
+    ``k_diffusion_steps > 0``, sufficient statistics ``(u * s, s * s)`` are
+    diffused for ``k_diffusion_steps`` random-walk steps on the symmetrised
+    (within-batch) graph and averaged symmetrically across each edge ``(i, j)``
+    with shrinkage ``k_diffusion_prior`` toward the global (or per-batch)
+    sufficient statistics:
+
+    .. math::
+        k_{ij,g} = \\frac{\\tfrac{1}{2}(\\tilde{a}_{ig} + \\tilde{a}_{jg}) + \\alpha \\bar{a}_g}
+                         {\\tfrac{1}{2}(\\tilde{b}_{ig} + \\tilde{b}_{jg}) + \\alpha \\bar{b}_g}.
+
+    Because :math:`k_{ij,g} = k_{ji,g}` identically, exact edge antisymmetry
+    :math:`\\psi_{ji} = -\\psi_{ij}` is preserved while allowing calibration to
+    adapt smoothly across lineages in multi-organ atlases and automatically
+    collapsing toward global :math:`k_g` on single-organ graphs. When ``graph``
+    is omitted or ``k_diffusion_steps == 0``, falls back to global (or
+    conjugate-shrunk per-batch, prior strength 20 cells) :math:`k_g`.
+
+    When ``consensus_gate > 0`` and ``n_genes >= 3``, applies one rare-lineage-
+    safe leave-one-gene-out consensus gate: each gene's conditional directional
+    agreement :math:`a_g` is evaluated only over edges where gene ``g`` is
+    active (normalised by :math:`\\sum |\\tau_{ij,g}|`) and multiplied into
+    :math:`w_g` via ``clip(a_g / consensus_gate, 0, 1)``, suppressing the small
+    minority of genes with systematically opposing kinetics without inflating
+    null datasets or silencing rare-lineage markers.
 
     Returns
     -------
     ``(du_target, ds_target)`` tensors of shape ``(n_cells, n_genes)``.
     """
+    if k_diffusion_steps < 0:
+        raise ValueError("k_diffusion_steps must be non-negative.")
+    if k_diffusion_prior < 0:
+        raise ValueError("k_diffusion_prior must be non-negative.")
+    if consensus_gate < 0:
+        raise ValueError("consensus_gate must be non-negative.")
+
+    device = u.device
+    n_cells, n_genes = u.shape
     s_std = s.std(dim=0).clamp_min(1e-6)
-    us_mean = (u * s).mean(dim=0)
-    ss_mean = (s * s).mean(dim=0).clamp_min(1e-8)
-    k_global = (us_mean / ss_mean).clamp_min(1e-4)
+    us_glob = (u * s).mean(dim=0)
+    ss_glob = (s * s).mean(dim=0).clamp_min(1e-8)
+    k_global = (us_glob / ss_glob).clamp_min(1e-4)
+
     if gene_quality is None:
         raw_w = 1.0 / s_std
     else:
@@ -426,49 +494,148 @@ def splicing_directed_targets(
             raw_w = 1.0 / s_std
     wg = raw_w / raw_w.sum().clamp_min(1e-12)
 
-    n_cells = u.shape[0]
-    if batch is None:
-        du_chunks: list[torch.Tensor] = []
-        ds_chunks: list[torch.Tensor] = []
-        for start in range(0, n_cells, batch_size):
-            stop = min(n_cells, start + batch_size)
+    # Chunked per-batch sufficient statistics avoid allocating full-batch u[idx]/s[idx] copies.
+    us_prior_b: torch.Tensor | None = None
+    ss_prior_b: torch.Tensor | None = None
+    k_batch: torch.Tensor | None = None
+    if batch is not None:
+        n_b = int(batch.max().item()) + 1
+        us_prior_b = torch.empty((n_b, n_genes), device=device, dtype=u.dtype)
+        ss_prior_b = torch.empty((n_b, n_genes), device=device, dtype=u.dtype)
+        k_batch = torch.empty((n_b, n_genes), device=device, dtype=u.dtype)
+        prior_cells = 20.0
+        for b_id in range(n_b):
+            idx = torch.nonzero(batch == b_id, as_tuple=False).squeeze(1)
+            if len(idx) < 2:
+                us_prior_b[b_id] = us_glob
+                ss_prior_b[b_id] = ss_glob
+                k_batch[b_id] = k_global
+                continue
+            us_sum = torch.zeros(n_genes, device=device, dtype=u.dtype)
+            ss_sum = torch.zeros(n_genes, device=device, dtype=u.dtype)
+            for start in range(0, len(idx), 4096):
+                sub = idx[start : start + 4096]
+                us_sum += (u[sub] * s[sub]).sum(dim=0)
+                ss_sum += (s[sub] * s[sub]).sum(dim=0)
+            us_prior_b[b_id] = us_sum / len(idx)
+            ss_prior_b[b_id] = (ss_sum / len(idx)).clamp_min(1e-8)
+            k_batch[b_id] = (
+                (us_sum + prior_cells * us_glob) / (ss_sum + prior_cells * ss_glob).clamp_min(1e-8)
+            ).clamp_min(1e-4)
+
+    # Optional graph-diffused sufficient statistics (sequential + CPU offload on very large panels).
+    use_diffusion = graph is not None and k_diffusion_steps > 0
+    offload_diff = False
+    us_diff: torch.Tensor | None = None
+    ss_diff: torch.Tensor | None = None
+    if use_diffusion:
+        p_csr = _build_random_walk_csr(graph, device, batch=batch)
+        offload_diff = device.type == "cuda" and u.numel() > 200_000_000
+        us_d = (u * s).contiguous()
+        for _ in range(k_diffusion_steps):
+            us_d = torch.sparse.mm(p_csr, us_d)
+        if offload_diff:
+            us_diff = us_d.cpu()
+            del us_d
+            torch.cuda.empty_cache()
+        else:
+            us_diff = us_d
+        ss_d = (s * s).contiguous()
+        for _ in range(k_diffusion_steps):
+            ss_d = torch.sparse.mm(p_csr, ss_d)
+        if offload_diff:
+            ss_diff = ss_d.cpu()
+            del ss_d
+        else:
+            ss_diff = ss_d
+        del p_csr
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    bs = batch_size if batch_size is not None else (256 if n_genes > 2500 else 512)
+
+    def _edge_k(start: int, stop: int, j: torch.Tensor) -> torch.Tensor:
+        if not use_diffusion:
+            return k_batch[batch[start:stop]].unsqueeze(1) if k_batch is not None else k_global
+        assert us_diff is not None and ss_diff is not None
+        if offload_diff:
+            j_cpu = j.cpu()
+            us_m = 0.5 * (us_diff[start:stop].unsqueeze(1) + us_diff[j_cpu]).to(
+                device, non_blocking=True
+            )
+            ss_m = 0.5 * (ss_diff[start:stop].unsqueeze(1) + ss_diff[j_cpu]).to(
+                device, non_blocking=True
+            )
+        else:
+            us_m = 0.5 * (us_diff[start:stop].unsqueeze(1) + us_diff[j])
+            ss_m = 0.5 * (ss_diff[start:stop].unsqueeze(1) + ss_diff[j])
+        if us_prior_b is not None and ss_prior_b is not None:
+            us_p = us_prior_b[batch[start:stop]].unsqueeze(1)
+            ss_p = ss_prior_b[batch[start:stop]].unsqueeze(1)
+        else:
+            us_p = us_glob
+            ss_p = ss_glob
+        return (
+            (us_m + k_diffusion_prior * us_p) / (ss_m + k_diffusion_prior * ss_p).clamp_min(1e-8)
+        ).clamp_min(1e-4)
+
+    def _pass(
+        weights: torch.Tensor, *, collect_agreement: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        du_out = torch.zeros_like(u)
+        ds_out = torch.zeros_like(s)
+        num_ag = (
+            torch.zeros(n_genes, device=device, dtype=torch.float64) if collect_agreement else None
+        )
+        den_ag = (
+            torch.zeros(n_genes, device=device, dtype=torch.float64) if collect_agreement else None
+        )
+        for start in range(0, n_cells, bs):
+            stop = min(n_cells, start + bs)
             j = neighbors[start:stop]
             ui = u[start:stop].unsqueeze(1)
             si = s[start:stop].unsqueeze(1)
-            um = 0.5 * (ui + u[j])
-            sm = 0.5 * (si + s[j])
-            du_nb = u[j] - ui
-            ds_nb = s[j] - si
-            psi = (((um / k_global - sm) * ds_nb) * wg).sum(dim=-1, keepdim=True)
-            du_chunks.append((psi * du_nb).sum(dim=1))
-            ds_chunks.append((psi * ds_nb).sum(dim=1))
-        return torch.cat(du_chunks), torch.cat(ds_chunks)
+            uj = u[j]
+            sj = s[j]
+            du_nb = uj - ui
+            ds_nb = sj - si
+            um = 0.5 * (ui + uj)
+            sm = 0.5 * (si + sj)
+            k_ij = _edge_k(start, stop, j)
+            tau = ((um / k_ij - sm) * ds_nb) * weights
+            psi = tau.sum(dim=-1, keepdim=True)
+            if batch is not None:
+                same = (batch[j] == batch[start:stop].unsqueeze(1)).to(u.dtype).unsqueeze(-1)
+                psi = psi * same
+                if collect_agreement:
+                    tau = tau * same
+            if collect_agreement and num_ag is not None and den_ag is not None:
+                # Leave-one-gene-out consensus sign prevents self-inclusion bias on null data.
+                sgn_loo = torch.sign(psi - tau)
+                num_ag += (sgn_loo * tau).sum(dim=(0, 1)).to(torch.float64)
+                den_ag += tau.abs().sum(dim=(0, 1)).to(torch.float64)
+            du_out[start:stop] = (psi * du_nb).sum(dim=1)
+            ds_out[start:stop] = (psi * ds_nb).sum(dim=1)
+        ag = (
+            (num_ag / den_ag.clamp_min(1e-12)).to(u.dtype)
+            if collect_agreement and num_ag is not None and den_ag is not None
+            else None
+        )
+        return du_out, ds_out, ag
 
-    du_out = torch.zeros_like(u)
-    ds_out = torch.zeros_like(s)
-    prior_cells = 20.0
-    for b_id in torch.unique(batch):
-        idx = torch.nonzero(batch == b_id, as_tuple=False).squeeze(1)
-        if len(idx) < 2:
-            continue
-        ub, sb = u[idx], s[idx]
-        k_use = (
-            ((ub * sb).sum(dim=0) + prior_cells * us_mean)
-            / ((sb * sb).sum(dim=0) + prior_cells * ss_mean).clamp_min(1e-8)
-        ).clamp_min(1e-4)
-        for start in range(0, len(idx), batch_size):
-            sub = idx[start : start + batch_size]
-            j = neighbors[sub]
-            same_batch = (batch[j] == b_id).to(u.dtype).unsqueeze(-1)
-            ui = u[sub].unsqueeze(1)
-            si = s[sub].unsqueeze(1)
-            um = 0.5 * (ui + u[j])
-            sm = 0.5 * (si + s[j])
-            du_nb = u[j] - ui
-            ds_nb = s[j] - si
-            psi = (((um / k_use - sm) * ds_nb) * wg).sum(dim=-1, keepdim=True) * same_batch
-            du_out[sub] = (psi * du_nb).sum(dim=1)
-            ds_out[sub] = (psi * ds_nb).sum(dim=1)
+    if consensus_gate > 0 and n_genes >= 3:
+        du_0, ds_0, ag = _pass(wg, collect_agreement=True)
+        assert ag is not None
+        gate = (ag / consensus_gate).clamp(0.0, 1.0)
+        wg_gated = wg * gate
+        if float(wg_gated.sum()) > 1e-12:
+            del du_0, ds_0
+            wg_gated = wg_gated / wg_gated.sum()
+            du_out, ds_out, _ = _pass(wg_gated, collect_agreement=False)
+            return du_out, ds_out
+        return du_0, ds_0
+
+    du_out, ds_out, _ = _pass(wg, collect_agreement=False)
     return du_out, ds_out
 
 
