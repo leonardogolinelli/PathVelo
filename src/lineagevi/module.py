@@ -1,14 +1,14 @@
-"""Neural network components of LineageVI.
+"""Neural network components and losses of LineageVI.
 
 The network has three parts:
 
-* an :class:`Encoder` that maps total expression (unspliced + spliced) to a
-  Gaussian posterior over gene-program activities,
+* an :class:`Encoder` that maps scaled total expression (unspliced + spliced)
+  to a Gaussian posterior over gene-program activities,
 * a :class:`MaskedLinearDecoder` whose weights are constrained by a binary
-  gene x program membership mask, which is what makes each latent dimension
-  readable as one gene program,
-* a :class:`RateDecoder` that predicts cell- and gene-specific kinetic rates
-  from the latent state, from which RNA velocity follows.
+  gene x program membership mask and, by default, fixed per-membership signs
+  computed deterministically from gene expression,
+* a :class:`RateDecoder` that predicts positive capture-calibrated kinetic
+  rates from the latent state, from which RNA velocity follows.
 """
 
 from __future__ import annotations
@@ -66,43 +66,55 @@ class MaskedLinearDecoder(nn.Module):
         Binary tensor of shape ``(n_genes, n_programs)``; ``mask[g, p] = 1`` if
         gene ``g`` belongs to program ``p``.
     positive
-        Constrain the weights to be non-negative (through a softplus), as in
-        VEGA. A higher program activity then raises the expression of every
-        member gene, so the sign of an activity needs no convention. Genes that
-        move against the rest of their program end up with a weight near zero.
-        With ``False`` the weights are free and the sign of each latent
-        dimension is arbitrary until :meth:`LineageVIModule.orient_programs`
-        is applied.
+        If ``True`` (default), each active membership's magnitude is
+        parameterised through a softplus and multiplied by ``signs[g, p]``
+        (``+1`` or ``-1``). This breaks the per-program sign symmetry while
+        allowing both positively and negatively associated member genes when
+        ``signs`` carries ``-1`` entries. With ``False``, weights are
+        unconstrained within ``mask`` and the sign of each latent dimension is
+        arbitrary until :meth:`LineageVIModule.orient_programs` is applied.
+    signs
+        Optional ``(n_genes, n_programs)`` tensor of ``+1`` / ``-1`` signs
+        applied when ``positive=True``. Defaults to all ``+1`` (non-negative
+        weights). Kept separate from the binary ``mask`` so membership queries
+        (gene counts, contribution breakdowns) never lose negative members.
     """
 
-    def __init__(self, mask: torch.Tensor, positive: bool = True):
+    def __init__(
+        self,
+        mask: torch.Tensor,
+        positive: bool = True,
+        signs: torch.Tensor | None = None,
+    ):
         super().__init__()
         n_genes, n_programs = mask.shape
         self.positive = positive
         self.register_buffer("mask", mask.to(torch.float32))
+        sign_buf = torch.ones_like(self.mask) if signs is None else signs.to(torch.float32)
+        self.register_buffer("signs", sign_buf)
         self.linear = nn.Linear(n_programs, n_genes)
         if positive:
-            # Start every weight at softplus(0). Starting lower leaves the softplus in its flat
-            # region, where gradients are small and the autoencoder trains several times slower.
+            # Start every magnitude at softplus(0). Starting lower leaves the softplus in its
+            # flat region, where gradients are small and the autoencoder trains much slower.
             nn.init.zeros_(self.linear.weight)
 
     @property
     def weight(self) -> torch.Tensor:
         """Effective ``(n_genes, n_programs)`` weights, zero outside the mask."""
-        raw = F.softplus(self.linear.weight) if self.positive else self.linear.weight
-        return raw * self.mask
+        if self.positive:
+            return F.softplus(self.linear.weight) * self.signs * self.mask
+        return self.linear.weight * self.mask
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
         return F.linear(z, self.weight, self.linear.bias)
 
 
 class RateDecoder(nn.Module):
-    """Predict positive transcription, splicing and degradation rates per gene.
+    """Predict positive dimensionless kinetic rates ``(a, beta, gamma)`` per gene.
 
-    Transcription and splicing rates are predicted for every cell. With
-    ``degradation="gene"`` the degradation rate is one learned value per gene,
-    shared by all cells; with ``"cell"`` it is predicted per cell like the
-    other two.
+    With ``degradation="cell"`` (default) all three rates are predicted per
+    cell. With ``degradation="gene"`` degradation is one learned value per
+    gene, shared across cells.
     """
 
     def __init__(
@@ -112,7 +124,7 @@ class RateDecoder(nn.Module):
         n_hidden: int = 128,
         n_layers: int = 1,
         dropout: float = 0.0,
-        degradation: str = "gene",
+        degradation: str = "cell",
     ):
         super().__init__()
         if degradation not in ("gene", "cell"):
@@ -120,7 +132,6 @@ class RateDecoder(nn.Module):
         self.degradation = degradation
         self.body = mlp(n_input, n_hidden, n_layers, dropout)
         self.head = nn.Linear(n_hidden, (3 if degradation == "cell" else 2) * n_genes)
-        # One degradation rate per gene, kept as a logarithm so that it stays positive.
         self.log_gamma = nn.Parameter(torch.zeros(n_genes)) if degradation == "gene" else None
 
     def forward(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -130,28 +141,6 @@ class RateDecoder(nn.Module):
             return alpha, beta, gamma
         alpha, beta = rates.chunk(2, dim=-1)
         return alpha, beta, self.log_gamma.exp().expand_as(beta)
-
-    @torch.no_grad()
-    def set_initial_rates(
-        self,
-        alpha: torch.Tensor,
-        beta: torch.Tensor,
-        gamma: torch.Tensor,
-        weight_scale: float = 0.1,
-    ) -> None:
-        """Make the untrained decoder predict the given per-gene rates for every cell.
-
-        The output biases are set to the inverse softplus of the rates and the
-        output weights are multiplied by ``weight_scale``; a small value keeps
-        the initial prediction close to these rates whatever the latent state.
-        A degradation rate shared by all cells is set to ``gamma`` directly.
-        """
-        per_cell = [alpha, beta] if self.log_gamma is not None else [alpha, beta, gamma]
-        rates = torch.cat(per_cell).to(self.head.bias).clamp_min(1e-3)
-        self.head.bias.copy_(rates + torch.log(-torch.expm1(-rates)))
-        if self.log_gamma is not None:
-            self.log_gamma.copy_(gamma.to(self.log_gamma).clamp_min(1e-6).log())
-        self.head.weight.mul_(weight_scale)
 
 
 class Velocity(NamedTuple):
@@ -165,7 +154,7 @@ class Velocity(NamedTuple):
 
 
 class LineageVIModule(nn.Module):
-    """Gene-program VAE with a kinetic velocity head.
+    """Gene-program VAE with a capture-calibrated kinetic velocity head.
 
     Parameters
     ----------
@@ -180,14 +169,23 @@ class LineageVIModule(nn.Module):
     cluster_embedding_dim
         Dimension of that embedding.
     positive_decoder
-        Constrain the decoder weights to be non-negative (default).
+        Constrain decoder weight magnitudes with softplus and fix their signs
+        using ``decoder_signs`` (default). Set ``False`` for free weights.
+    decoder_signs
+        Optional ``(n_genes, n_programs)`` tensor of ``+1`` / ``-1`` signs for
+        the masked decoder when ``positive_decoder=True``. Defaults to all
+        ``+1``.
     gene_scale
         Per-gene factor by which total expression is divided before it enters
-        the encoder and before it is compared with the reconstruction. The
-        velocity part of the model works on unscaled abundances.
+        the encoder and before it is compared with the reconstruction.
+    u_scale, s_scale
+        Per-gene standard deviations of unspliced and spliced abundances. Used
+        to parameterise the capture-calibrated kinetic ODE so network outputs
+        remain :math:`O(1)` across genes regardless of intron capture
+        efficiency. Defaults to ones (uncalibrated ODE).
     degradation
-        ``'gene'``: one learned degradation rate per gene, shared by all
-        cells. ``'cell'``: predicted per cell like transcription and splicing.
+        ``'cell'`` (default): all three kinetic rates predicted per cell.
+        ``'gene'``: one learned degradation rate per gene, shared across cells.
     """
 
     def __init__(
@@ -199,18 +197,25 @@ class LineageVIModule(nn.Module):
         n_clusters: int = 0,
         cluster_embedding_dim: int = 32,
         positive_decoder: bool = True,
+        decoder_signs: torch.Tensor | None = None,
         gene_scale: torch.Tensor | None = None,
-        degradation: str = "gene",
+        u_scale: torch.Tensor | None = None,
+        s_scale: torch.Tensor | None = None,
+        degradation: str = "cell",
     ):
         super().__init__()
         n_genes, n_latent = mask.shape
         self.n_genes = n_genes
         self.n_latent = n_latent
         scale = torch.ones(n_genes) if gene_scale is None else gene_scale.to(torch.float32)
+        u_sc = torch.ones(n_genes) if u_scale is None else u_scale.to(torch.float32)
+        s_sc = torch.ones(n_genes) if s_scale is None else s_scale.to(torch.float32)
         self.register_buffer("gene_scale", scale)
+        self.register_buffer("u_scale", u_sc.clamp_min(1e-6))
+        self.register_buffer("s_scale", s_sc.clamp_min(1e-6))
 
         self.encoder = Encoder(n_genes, n_latent, n_hidden, n_layers, dropout)
-        self.decoder = MaskedLinearDecoder(mask, positive=positive_decoder)
+        self.decoder = MaskedLinearDecoder(mask, positive=positive_decoder, signs=decoder_signs)
 
         self.cluster_embedding: nn.Embedding | None = None
         n_rate_input = n_latent
@@ -221,6 +226,11 @@ class LineageVIModule(nn.Module):
         self.rate_decoder = RateDecoder(
             n_rate_input, n_genes, n_hidden, n_layers, dropout, degradation
         )
+
+    @property
+    def capture_ratio(self) -> torch.Tensor:
+        """Per-gene unspliced-to-spliced scale ratio ``c_g = u_scale / s_scale``."""
+        return self.u_scale / self.s_scale
 
     # ------------------------------------------------------------------ VAE
 
@@ -244,19 +254,10 @@ class LineageVIModule(nn.Module):
     def orient_programs(self) -> torch.Tensor:
         """Fix the sign of every latent dimension so that positive means "more expressed".
 
-        The model is unchanged if a latent dimension and its decoder weights
-        are both negated, so the sign a program ends up with after training is
-        arbitrary. This picks the orientation in which each program's decoder
-        weights sum to a non-negative value: higher activity then means that
-        the member genes are, on balance, more highly expressed. Encoder,
-        decoder and the input layer of the rate decoder are flipped together,
-        which leaves reconstruction and gene velocity exactly as they were.
-
-        Returns
-        -------
-        The sign (+1 or -1) each latent dimension was multiplied by.
+        Only acts when ``decoder.positive`` is ``False`` (free weights).
+        Signed and all-positive decoders are already oriented by construction.
         """
-        if self.decoder.positive:  # already oriented by construction
+        if self.decoder.positive:
             return torch.ones(self.n_latent, device=self.decoder.mask.device)
         sign = torch.where(self.decoder.weight.sum(dim=0) < 0, -1.0, 1.0)
         self.decoder.linear.weight.mul_(sign)
@@ -274,28 +275,38 @@ class LineageVIModule(nn.Module):
         z: torch.Tensor,
         cluster: torch.Tensor | None = None,
     ) -> Velocity:
-        """Velocity from the standard splicing kinetics with rates from the rate decoder.
+        """Velocity from capture-calibrated splicing kinetics.
+
+        With observed unspliced counts ``u = c_g * u_phys`` and capture scale
+        ratio ``c_g = u_scale / s_scale``, the kinetic equations are:
 
         .. math::
-            \\dot u = \\alpha - \\beta u, \\qquad \\dot s = \\beta u - \\gamma s
+            \\dot u = c_g \\alpha - \\beta u, \\qquad
+            \\dot s = (\\beta / c_g) u - \\gamma s
+
+        where ``alpha = a_raw * s_scale`` is the transcription rate in spliced
+        units, and ``beta``, ``gamma`` are dimensionless :math:`O(1)` splicing
+        and degradation rates in inverse time. When ``u_scale == s_scale == 1``
+        (``c_g == 1``), this reduces identically to
+        ``du/dt = alpha - beta * u, ds/dt = beta * u - gamma * s``.
         """
         h = z
         if self.cluster_embedding is not None:
             if cluster is None:
                 raise ValueError("This model was built with cluster embeddings; pass `cluster`.")
             h = torch.cat([z, self.cluster_embedding(cluster)], dim=-1)
-        alpha, beta, gamma = self.rate_decoder(h)
-        return Velocity(alpha - beta * u, beta * u - gamma * s, alpha, beta, gamma)
+        a_r, beta, gamma = self.rate_decoder(h)
+        alpha = a_r * self.s_scale
+        vu = a_r * self.u_scale - beta * u
+        vs = (beta * (self.s_scale / self.u_scale)) * u - gamma * s
+        return Velocity(vu, vs, alpha, beta, gamma)
 
     def project_to_programs(self, velocity: torch.Tensor) -> torch.Tensor:
-        """Gene-program velocity: gene velocity projected onto decoder weights.
+        """Gene-program velocity: total gene velocity projected onto decoder weights.
 
-        The decoder models total expression as ``u + s ~ W z``, so a
-        displacement ``dx`` in gene space is read out in program space as
-        ``W^T dx``. To be consistent with that, ``velocity`` should be the
-        velocity of total expression, i.e. unspliced plus spliced velocity. It
-        is given in the units of the data and scaled here like the expression
-        the decoder was fitted to.
+        The decoder models total expression as ``(u + s) / gene_scale ~ W z``,
+        so a velocity ``v = du/dt + ds/dt`` in gene space projects to
+        ``(v / gene_scale) @ W`` in program space.
         """
         return (velocity / self.gene_scale) @ self.decoder.weight
 
@@ -308,23 +319,94 @@ def kl_divergence(mean: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
     return (-0.5 * (1 + logvar - mean.pow(2) - logvar.exp()).sum(dim=1)).mean()
 
 
-def neighbor_cosine_loss(
-    velocity: torch.Tensor, x: torch.Tensor, x_neighbors: torch.Tensor
-) -> torch.Tensor:
-    """One minus the best cosine similarity between velocity and a neighbour displacement.
+@torch.no_grad()
+def splicing_directed_targets(
+    u: torch.Tensor,
+    s: torch.Tensor,
+    neighbors: torch.Tensor,
+    gene_quality: torch.Tensor | None = None,
+    batch_size: int = 512,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Local directed velocity targets from the antisymmetric midpoint splicing integral.
 
-    A cell's velocity is rewarded for pointing at *some* cell in its
-    neighbourhood, the continuity assumption introduced by cellDancer.
+    For each directed neighbour edge ``(i, j)`` in the kNN graph, computes
 
-    Parameters
-    ----------
-    velocity
-        Predicted velocity, shape ``(batch, d)``.
-    x
-        Current state, shape ``(batch, d)``.
-    x_neighbors
-        States of each cell's neighbours, shape ``(batch, k, d)``.
+    .. math::
+        \\psi_{ij} = \\sum_{g=1}^G w_g
+            \\left(\\frac{u_{ig} + u_{jg}}{2 k_g} - \\frac{s_{ig} + s_{jg}}{2}\\right)
+            (s_{jg} - s_{ig})
+
+    where :math:`k_g = \\langle u_g s_g \\rangle / \\langle s_g^2 \\rangle` is
+    the global ordinary least-squares unspliced-to-spliced calibration (no
+    steady-state quantile assumption) and :math:`w_g \\propto q_g / \\sigma_{s,g}`
+    weights genes linearly by amplitude and data-only signal quality ``q_g``.
+
+    Because :math:`\\psi_{ji} = -\\psi_{ij}` is strictly antisymmetric, summing
+    ``psi_ij * (x_j - x_i)`` over neighbours breaks time-reversal symmetry,
+    cancels one-way neighbour noise bias, works across induction, repression
+    and closed cell cycles, and prevents terminal tips from reversing.
+
+    Returns
+    -------
+    ``(du_target, ds_target)`` tensors of shape ``(n_cells, n_genes)``.
     """
-    displacement = x_neighbors - x.unsqueeze(1)
-    cosine = F.cosine_similarity(displacement, velocity.unsqueeze(1), dim=-1)
-    return (1.0 - cosine.max(dim=1).values).mean()
+    s_std = s.std(dim=0).clamp_min(1e-6)
+    k_g = ((u * s).sum(dim=0) / (s * s).sum(dim=0).clamp_min(1e-8)).clamp_min(1e-4)
+    if gene_quality is None:
+        raw_w = 1.0 / s_std
+    else:
+        raw_w = gene_quality.to(u) / s_std
+        if float(raw_w.sum()) <= 1e-12:
+            raw_w = 1.0 / s_std
+    wg = raw_w / raw_w.sum().clamp_min(1e-12)
+
+    n_cells = u.shape[0]
+    du_chunks: list[torch.Tensor] = []
+    ds_chunks: list[torch.Tensor] = []
+    for start in range(0, n_cells, batch_size):
+        stop = min(n_cells, start + batch_size)
+        j = neighbors[start:stop]
+        ui = u[start:stop].unsqueeze(1)
+        si = s[start:stop].unsqueeze(1)
+        um = 0.5 * (ui + u[j])
+        sm = 0.5 * (si + s[j])
+        du_nb = u[j] - ui
+        ds_nb = s[j] - si
+        psi = (((um / k_g - sm) * ds_nb) * wg).sum(dim=-1, keepdim=True)
+        du_chunks.append((psi * du_nb).sum(dim=1))
+        ds_chunks.append((psi * ds_nb).sum(dim=1))
+    return torch.cat(du_chunks), torch.cat(ds_chunks)
+
+
+def splicing_directed_loss(
+    vu: torch.Tensor,
+    vs: torch.Tensor,
+    du_target: torch.Tensor,
+    ds_target: torch.Tensor,
+    u_scale: torch.Tensor,
+    s_scale: torch.Tensor,
+    beta: torch.Tensor,
+    gamma: torch.Tensor,
+    rate_reg: float = 1e-2,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Directed cosine loss aligning kinetic velocities with splicing-directed targets.
+
+    Combines gene-equal (scale-normalised) spliced and unspliced cosine
+    alignment with raw-scale spliced cosine alignment, plus mild log-rate
+    regularisation keeping dimensionless ``beta`` and ``gamma`` :math:`O(1)`.
+
+    Returns
+    -------
+    ``(total_loss, direction_loss, reg_loss)`` scalar tensors.
+    """
+    ds_own = (1.0 - F.cosine_similarity(vs / s_scale, ds_target / s_scale, dim=-1)).mean()
+    du_own = (1.0 - F.cosine_similarity(vu / u_scale, du_target / u_scale, dim=-1)).mean()
+    ds_raw = (1.0 - F.cosine_similarity(vs, ds_target, dim=-1)).mean()
+    direction = ds_own + 0.5 * du_own + ds_raw
+    if rate_reg > 0:
+        reg = beta.clamp_min(1e-4).log().pow(2).mean() + gamma.clamp_min(1e-4).log().pow(2).mean()
+        total = direction + rate_reg * reg
+    else:
+        reg = torch.zeros_like(direction)
+        total = direction
+    return total, direction, reg

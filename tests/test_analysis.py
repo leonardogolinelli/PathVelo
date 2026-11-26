@@ -211,6 +211,55 @@ def test_preprocess_from_raw_counts():
     assert np.isfinite(model.get_outputs()["velocity"]).all()
 
 
+def test_shared_normalization_preserves_cellular_unspliced_fraction():
+    """Shared (u+s) normalisation preserves drops in cellular u/(u+s); separate norm erases them."""
+    import anndata as ad
+
+    rng = np.random.default_rng(7)
+    n_cells, n_genes = 200, 40
+    # Half progenitors (high u fraction 0.5), half mature cells (low u fraction 0.2).
+    u_frac = np.concatenate([np.full(100, 0.5), np.full(100, 0.2)])
+    depth = rng.uniform(500, 1500, size=n_cells)
+    profiles = rng.dirichlet(np.ones(n_genes), size=n_cells)
+    total_counts = np.round(depth[:, None] * profiles)
+    u_counts = np.round(total_counts * u_frac[:, None]).astype(np.float32) + 1.0
+    s_counts = np.maximum(total_counts - u_counts, 0.0).astype(np.float32) + 1.0
+    gene_names = [f"g{i}" for i in range(n_genes)]
+    gene_sets = {"prog_a": gene_names[:20], "prog_b": gene_names[20:]}
+
+    def build():
+        return ad.AnnData(
+            X=np.zeros((n_cells, n_genes), dtype=np.float32),
+            var={"gene": gene_names},
+            layers={"unspliced": sp.csr_matrix(u_counts), "spliced": sp.csr_matrix(s_counts)},
+        )
+
+    shared = build()
+    shared.var_names = gene_names
+    lvi.pp.preprocess(
+        shared, gene_sets, n_top_genes=40, n_pcs=5, n_neighbors=15, k=10, shared_normalization=True
+    )
+    sep = build()
+    sep.var_names = gene_names
+    lvi.pp.preprocess(
+        sep, gene_sets, n_top_genes=40, n_pcs=5, n_neighbors=15, k=10, shared_normalization=False
+    )
+
+    u_sh = shared.layers["unspliced"].toarray().sum(1)
+    s_sh = shared.layers["spliced"].toarray().sum(1)
+    ratio_sh = u_sh / (u_sh + s_sh)
+    assert ratio_sh[:100].mean() > ratio_sh[100:].mean() + 0.2
+
+    u_sp = sep.layers["unspliced"].toarray().sum(1)
+    s_sp = sep.layers["spliced"].toarray().sum(1)
+    ratio_sp = u_sp / (u_sp + s_sp)
+    # Separate normalisation forces every cell to the same unspliced and spliced totals.
+    assert abs(ratio_sp[:100].mean() - ratio_sp[100:].mean()) < 0.05
+
+    q = lvi.pp.splicing_signal_quality(shared)
+    assert q.shape == (shared.n_vars,) and (q >= 0).all() and (q <= 1).all()
+
+
 def test_moments_average_over_graph_neighbours(adata):
     small = adata[:3].copy()
     small.layers["unspliced"] = np.array([[3.0], [6.0], [9.0]]) * np.ones((3, small.n_vars))

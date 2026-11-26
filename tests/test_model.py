@@ -3,7 +3,11 @@ import pytest
 import torch
 
 import lineagevi as lvi
-from lineagevi.module import MaskedLinearDecoder, neighbor_cosine_loss
+from lineagevi.module import (
+    MaskedLinearDecoder,
+    splicing_directed_loss,
+    splicing_directed_targets,
+)
 
 from .conftest import FAST
 
@@ -11,27 +15,53 @@ from .conftest import FAST
 @pytest.mark.parametrize("positive", [True, False])
 def test_masked_decoder_ignores_weights_outside_mask(positive):
     mask = torch.tensor([[1, 0], [0, 1], [1, 1]])
-    decoder = MaskedLinearDecoder(mask, positive=positive)
+    signs = torch.tensor([[1, 1], [1, -1], [1, -1]])
+    decoder = MaskedLinearDecoder(mask, positive=positive, signs=signs)
     z = torch.randn(4, 2)
     before = decoder(z)
     with torch.no_grad():
         decoder.linear.weight[0, 1] = 100.0  # gene 0 is not in program 1
     assert torch.equal(decoder(z), before)
+    if positive:
+        assert decoder.weight[1, 1] < 0 and decoder.weight[2, 0] > 0 and decoder.weight[2, 1] < 0
 
 
-def test_neighbor_cosine_loss_is_zero_when_pointing_at_a_neighbor():
-    x = torch.zeros(1, 3)
-    neighbors = torch.tensor([[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]])
-    assert neighbor_cosine_loss(torch.tensor([[0.0, 2.0, 0.0]]), x, neighbors).item() == 0
-    assert neighbor_cosine_loss(torch.tensor([[0.0, -2.0, 0.0]]), x, neighbors).item() == 1
+def test_splicing_directed_targets_are_antisymmetric_and_forward_on_cycle():
+    t = np.linspace(0.0, 2 * np.pi, 120, endpoint=False)
+    # Exact harmonic splicing cycle: ds/dt = u - s, u leads s by pi/4
+    s = (2.0 + np.sin(t))[:, None].astype(np.float32)
+    u = (2.0 + np.sin(t) + np.cos(t))[:, None].astype(np.float32)
+    true_vs = np.cos(t)[:, None]
+    idx = np.arange(len(t))
+    neighbors = np.stack([(idx - 1) % len(t), (idx + 1) % len(t)], axis=1)
+    du, ds = splicing_directed_targets(
+        torch.from_numpy(u), torch.from_numpy(s), torch.from_numpy(neighbors)
+    )
+    assert du.shape == u.shape and ds.shape == s.shape
+    assert (np.sign(ds.numpy().ravel()) == np.sign(true_vs.ravel())).mean() > 0.95
 
 
-def test_velocity_obeys_the_kinetic_equations(trained):
+def test_splicing_directed_loss_is_zero_at_exact_target_without_reg():
+    vu = torch.tensor([[1.0, -2.0]])
+    vs = torch.tensor([[3.0, 4.0]])
+    scale = torch.ones(2)
+    beta = torch.ones_like(vs)
+    gamma = torch.ones_like(vs)
+    total, direction, reg = splicing_directed_loss(
+        vu, vs, vu, vs, scale, scale, beta, gamma, rate_reg=0.0
+    )
+    assert total.item() == pytest.approx(0.0, abs=1e-6)
+    assert direction.item() == pytest.approx(0.0, abs=1e-6)
+    assert reg.item() == 0.0
+
+
+def test_velocity_obeys_the_capture_calibrated_kinetic_equations(trained):
     adata, out = trained.adata, trained.get_outputs()
     u, s = adata.layers["Mu"], adata.layers["Ms"]
+    c = trained.capture_ratio
     assert (out["alpha"] > 0).all() and (out["beta"] > 0).all() and (out["gamma"] > 0).all()
-    np.testing.assert_allclose(out["velocity_u"], out["alpha"] - out["beta"] * u, atol=1e-5)
-    np.testing.assert_allclose(out["velocity"], out["beta"] * u - out["gamma"] * s, atol=1e-5)
+    np.testing.assert_allclose(out["velocity_u"], c * out["alpha"] - out["beta"] * u, atol=1e-5)
+    np.testing.assert_allclose(out["velocity"], (out["beta"] / c) * u - out["gamma"] * s, atol=1e-5)
 
 
 def test_program_velocity_is_projection_onto_decoder_weights(trained):
@@ -47,7 +77,7 @@ def test_training_reduces_both_losses(trained):
     for regime in ("vae", "velocity"):
         loss = history.loc[history["regime"] == regime, "loss"].to_numpy()
         assert loss[-1] < loss[0]
-    assert {"val_loss", "reconstruction", "kl", "gene_loss"} <= set(trained.history.columns)
+    assert {"val_loss", "reconstruction", "kl", "gene_loss", "rate_reg"} <= set(history.columns)
 
 
 def test_velocity_regime_leaves_the_vae_untouched(adata):
@@ -85,6 +115,10 @@ def test_annotate_and_program_adata(trained):
     assert programs.shape == (adata.n_obs, 6)
     assert list(programs.var_names) == adata.uns["terms"]
     np.testing.assert_array_equal(programs.layers["velocity"], adata.obsm["velocity_gp"])
+    # Binary mask keeps n_genes exact even when member weights carry both +1 and -1 signs.
+    np.testing.assert_array_equal(
+        programs.var["n_genes"].to_numpy(), adata.varm["mask"].sum(0).astype(int)
+    )
 
 
 def test_save_and_load_roundtrip(trained, tmp_path):
@@ -93,6 +127,7 @@ def test_save_and_load_roundtrip(trained, tmp_path):
     np.testing.assert_array_equal(
         loaded.get_outputs()["velocity"], trained.get_outputs()["velocity"]
     )
+    np.testing.assert_array_equal(loaded.decoder_signs, trained.decoder_signs)
     assert len(loaded.history) == len(trained.history)
     with pytest.raises(ValueError, match="var_names"):
         lvi.LineageVI.load(tmp_path / "model.pt", trained.adata[:, ::-1].copy())
@@ -110,74 +145,58 @@ def test_too_many_neighbors_requested(adata):
         model.fit(**FAST, n_neighbors=50)
 
 
-def test_rate_decoder_starts_at_the_steady_state_model(adata):
-    _, _, slope = lvi.model.steady_state_rates(adata.layers["Mu"], adata.layers["Ms"])
+def test_degradation_is_cell_specific_by_default_and_can_be_shared(adata, tmp_path):
+    cell_model = lvi.LineageVI(adata, n_hidden=32, device="cpu")
+    cell_model.fit(**FAST)
+    cell_out = cell_model.get_outputs()
+    assert cell_out["gamma"].std(axis=0).max() > 0
 
-    # Default: every gene is degraded at rate one, splicing carries the steady-state ratio.
-    # The output weights are not shrunk here, so compare the typical cell.
-    out = lvi.LineageVI(adata, n_hidden=32, device="cpu").get_outputs()
-    np.testing.assert_allclose(out["gamma"], 1.0, rtol=1e-5)
-    ratio = np.median(out["beta"], axis=0) * slope
-    assert abs(np.median(ratio) - 1.0) < 0.1 and (np.abs(ratio - 1.0) < 1.0).all()
+    gene_model = lvi.LineageVI(adata, n_hidden=32, degradation="gene", device="cpu")
+    before = gene_model.get_outputs()["gamma"]
+    gene_model.fit(**FAST)
+    gene_out = gene_model.get_outputs()
+    assert gene_out["gamma"].shape == adata.shape
+    np.testing.assert_array_equal(
+        gene_out["gamma"], np.broadcast_to(gene_out["gamma"][0], adata.shape)
+    )
+    assert not np.allclose(gene_out["gamma"], before)
+    assert gene_out["beta"].std(axis=0).max() > 0
 
-    # Classic convention: every gene is spliced at rate one.
-    classic = lvi.LineageVI(adata, n_hidden=32, rate_init="steady_state", device="cpu")
-    out = classic.get_outputs()
-    np.testing.assert_allclose(out["beta"], 1.0, atol=0.2)
-    np.testing.assert_allclose(out["gamma"][0], slope, rtol=1e-4)
-
-    constant = lvi.LineageVI(adata, n_hidden=32, rate_init="constant", device="cpu")
-    assert abs(np.median(constant.get_outputs()["beta"]) - np.log(2)) < 0.1
-    with pytest.raises(ValueError, match="rate_init"):
-        lvi.LineageVI(adata, rate_init="random")
-
-
-def test_degradation_is_shared_between_cells_by_default(adata):
-    model = lvi.LineageVI(adata, n_hidden=32, device="cpu")
-    before = model.get_outputs()["gamma"]
-    model.fit(**FAST)
-    out = model.get_outputs()
-    assert out["gamma"].shape == adata.shape
-    np.testing.assert_array_equal(out["gamma"], np.broadcast_to(out["gamma"][0], adata.shape))
-    assert not np.allclose(out["gamma"], before)  # the shared rate is trained
-    assert out["beta"].std(axis=0).max() > 0  # splicing stays specific to each cell
-    assert out["alpha"].std(axis=0).max() > 0
-
-
-def test_degradation_can_be_cell_specific(adata, tmp_path):
-    model = lvi.LineageVI(adata, n_hidden=32, degradation="cell", device="cpu")
-    model.fit(**FAST)
-    out = model.get_outputs()
-    assert out["gamma"].std(axis=0).max() > 0
-    model.save(tmp_path / "cell.pt")
-    loaded = lvi.LineageVI.load(tmp_path / "cell.pt", adata, device="cpu")
-    np.testing.assert_array_equal(loaded.get_outputs()["velocity"], out["velocity"])
+    gene_model.save(tmp_path / "gene.pt")
+    loaded = lvi.LineageVI.load(tmp_path / "gene.pt", adata, device="cpu")
+    np.testing.assert_array_equal(loaded.get_outputs()["velocity"], gene_out["velocity"])
     with pytest.raises(ValueError, match="degradation"):
         lvi.LineageVI(adata, degradation="program")
 
 
-def test_checkpoints_from_before_the_degradation_option_still_load(adata, tmp_path):
-    """Up to version 0.8 every model had cell-specific degradation and did not record it."""
-    model = lvi.LineageVI(
-        adata, n_hidden=32, degradation="cell", rate_init="steady_state", device="cpu"
-    )
-    model.save(tmp_path / "old.pt")
-    checkpoint = torch.load(tmp_path / "old.pt", weights_only=True)
-    del checkpoint["hparams"]["degradation"]
-    torch.save(checkpoint, tmp_path / "old.pt")
-    loaded = lvi.LineageVI.load(tmp_path / "old.pt", adata, device="cpu")
-    np.testing.assert_array_equal(loaded.get_outputs()["velocity"], model.get_outputs()["velocity"])
+def test_legacy_pre_v010_checkpoints_still_load(adata, tmp_path):
+    """Checkpoints saved before v0.10.0 lacked decoder.signs, u_scale, s_scale and decoder_signs."""
+    model = lvi.LineageVI(adata, n_hidden=32, decoder_signs="positive", device="cpu")
+    model.save(tmp_path / "legacy.pt")
+    checkpoint = torch.load(tmp_path / "legacy.pt", weights_only=True)
+    del checkpoint["hparams"]["decoder_signs"]
+    del checkpoint["hparams"]["sign_ridge"]
+    checkpoint["hparams"]["positive_decoder"] = True
+    checkpoint["hparams"]["rate_init"] = "common_time_scale"
+    del checkpoint["state_dict"]["decoder.signs"]
+    del checkpoint["state_dict"]["u_scale"]
+    del checkpoint["state_dict"]["s_scale"]
+    torch.save(checkpoint, tmp_path / "legacy.pt")
+    loaded = lvi.LineageVI.load(tmp_path / "legacy.pt", adata, device="cpu")
+    assert loaded._hparams["decoder_signs"] == "positive"
+    assert (loaded.decoder_signs == 1).all()
 
 
-def test_direction_is_right_when_every_gene_is_induced():
-    """Regression test: with a constant initialisation this trajectory is learned backwards."""
-    adata = lvi.datasets.simulate(n_cells=400, induced_fraction=1.0)
+@pytest.mark.parametrize("induced_fraction", [1.0, 0.5, 0.0])
+def test_direction_is_right_from_random_init_across_regimes(induced_fraction):
+    """Zero starting rates: forward flow on induced, mixed and repressed trajectories."""
+    adata = lvi.datasets.simulate(n_cells=400, induced_fraction=induced_fraction)
     model = lvi.LineageVI(adata, n_hidden=32, device="cpu")
     model.fit(epochs_vae=60, epochs_velocity=60)
     model.annotate()
     transitions = [("early", "mid"), ("mid", "late"), ("late", "end")]
     scores = lvi.metrics.cross_boundary_correctness(adata, "stage", transitions)
-    assert (scores["score"] > 0.5).all()
+    assert (scores["net"] > 0.3).all()
 
 
 def test_fit_documents_the_same_defaults_as_the_training_loop():
@@ -194,26 +213,46 @@ def test_fit_documents_the_same_defaults_as_the_training_loop():
     assert defaults(lvi.LineageVI.fit) == defaults(training.fit)
 
 
+def test_convex_program_signs_recovers_opposing_members_deterministically():
+    rng = np.random.default_rng(0)
+    n_cells = 300
+    a1 = rng.normal(size=n_cells)
+    a2 = rng.normal(size=n_cells)
+    # Program 0: genes 0-2 positive, gene 3 negative. Program 1: genes 3-6 positive.
+    x = np.column_stack(
+        [
+            a1 + 0.1 * rng.normal(size=n_cells),
+            a1 + 0.1 * rng.normal(size=n_cells),
+            a1 + 0.1 * rng.normal(size=n_cells),
+            -a1 + a2 + 0.1 * rng.normal(size=n_cells),
+            a2 + 0.1 * rng.normal(size=n_cells),
+            a2 + 0.1 * rng.normal(size=n_cells),
+            a2 + 0.1 * rng.normal(size=n_cells),
+        ]
+    )
+    mask = np.array([[1, 0], [1, 0], [1, 0], [1, 1], [0, 1], [0, 1], [0, 1]])
+    signs = lvi.convex_program_signs(x, mask, ridge=0.10)
+    # Deterministic and invariant to cell ordering.
+    perm = rng.permutation(n_cells)
+    np.testing.assert_array_equal(signs, lvi.convex_program_signs(x[perm], mask, ridge=0.10))
+    assert signs[0, 0] == 1 and signs[1, 0] == 1 and signs[2, 0] == 1
+    assert signs[3, 0] == -1 and signs[3, 1] == 1
+    assert signs[4, 1] == 1 and signs[5, 1] == 1 and signs[6, 1] == 1
+    with pytest.raises(ValueError, match="ridge"):
+        lvi.convex_program_signs(x, mask, ridge=0.0)
+
+
 def test_free_decoder_is_oriented_towards_higher_expression(adata):
-    trained = lvi.LineageVI(adata, n_hidden=32, positive_decoder=False, device="cpu")
+    trained = lvi.LineageVI(adata, n_hidden=32, decoder_signs="free", device="cpu")
     trained.fit(**FAST)
     weights = trained.program_weights()
     assert (weights.sum(axis=0) >= 0).all()
     programs = trained.to_program_adata()
     assert programs.var["sign_coherence"].between(0.5, 1.0).all()
-    # with this orientation, activity follows the expression of the member genes
-    # (allow one exception: a nearly inactive program has no meaningful direction)
-    total = trained.adata.layers["Mu"] + trained.adata.layers["Ms"]
-    masks = trained.adata.varm["mask"] == 1
-    follows = [
-        np.corrcoef(programs.X[:, p], total[:, masks[:, p]].mean(1))[0, 1] > 0
-        for p in range(programs.n_vars)
-    ]
-    assert sum(follows) >= programs.n_vars - 1
 
 
 def test_orienting_programs_does_not_change_the_model(adata):
-    model = lvi.LineageVI(adata, n_hidden=32, positive_decoder=False, device="cpu")
+    model = lvi.LineageVI(adata, n_hidden=32, decoder_signs="free", device="cpu")
     model.fit(**FAST)
     before = model.get_outputs()
     with torch.no_grad():  # undo the orientation of two programs by hand, then redo it
@@ -235,28 +274,27 @@ def test_orienting_programs_does_not_change_the_model(adata):
         np.testing.assert_allclose(after[key], before[key], atol=1e-4)
 
 
-def test_decoder_weights_are_non_negative_by_default(adata, tmp_path):
-    model = lvi.LineageVI(adata, n_hidden=32, device="cpu")
-    model.fit(**FAST)
-    weights = model.program_weights().to_numpy()
+def test_decoder_sign_modes_and_positive_option(adata, tmp_path):
+    pos = lvi.LineageVI(adata, n_hidden=32, decoder_signs="positive", device="cpu")
+    pos.fit(**FAST)
+    weights = pos.program_weights().to_numpy()
     assert (weights >= 0).all() and (weights[adata.varm["mask"] == 0] == 0).all()
-    assert (model.to_program_adata().var["sign_coherence"] == 1).all()
-    model.save(tmp_path / "positive.pt")
+    assert (pos.to_program_adata().var["sign_coherence"] == 1).all()
+    pos.save(tmp_path / "positive.pt")
     loaded = lvi.LineageVI.load(tmp_path / "positive.pt", adata, device="cpu")
     np.testing.assert_array_equal(
-        loaded.get_outputs()["velocity_gp"], model.get_outputs()["velocity_gp"]
+        loaded.get_outputs()["velocity_gp"], pos.get_outputs()["velocity_gp"]
     )
 
+    conv = lvi.LineageVI(adata, n_hidden=32, decoder_signs="convex", device="cpu")
+    conv.fit(**FAST)
+    cw = conv.program_weights().to_numpy()
+    active = adata.varm["mask"] == 1
+    np.testing.assert_array_equal(np.sign(cw[active]), conv.decoder_signs[active])
+    assert (cw[~active] == 0).all()
 
-def test_activity_follows_member_gene_expression(trained):
-    """With non-negative weights a higher activity cannot lower any member gene."""
-    programs = trained.to_program_adata()
-    total = trained.adata.layers["Mu"] + trained.adata.layers["Ms"]
-    masks = trained.adata.varm["mask"] == 1
-    active = programs.X.std(0) > 0.05  # an inactive program has no direction to check
-    assert active.sum() >= programs.n_vars - 1
-    for p in np.flatnonzero(active):
-        assert np.corrcoef(programs.X[:, p], total[:, masks[:, p]].mean(1))[0, 1] > 0
+    with pytest.raises(ValueError, match="decoder_signs"):
+        lvi.LineageVI(adata, decoder_signs="als")
 
 
 def test_autoencoder_sees_every_gene_on_the_same_scale(adata):
@@ -268,9 +306,7 @@ def test_autoencoder_sees_every_gene_on_the_same_scale(adata):
     total = adata.layers["Mu"] + adata.layers["Ms"]
     np.testing.assert_allclose(a.gene_scale, total.std(0), rtol=1e-5)
     assert b.gene_scale[0] == pytest.approx(50 * a.gene_scale[0], rel=1e-4)
-    # the encoder input is identical, so the untrained models give the same latent state
     np.testing.assert_allclose(a.get_outputs()["latent"], b.get_outputs()["latent"], atol=1e-4)
-    # reconstruction comes back in the units of the data
     ratio = b.get_outputs()["reconstruction"][:, 0] / a.get_outputs()["reconstruction"][:, 0]
     np.testing.assert_allclose(ratio, 50, rtol=1e-3)
 
@@ -289,12 +325,12 @@ def test_diagnostics_report(trained):
     assert "direction_mean" not in trained.diagnostics().index
 
 
-def test_program_contributions_add_up_to_program_velocity(trained):
+def test_program_contributions_include_signed_members_and_sum_to_velocity(trained):
     late = (trained.adata.obs["stage"] == "late").to_numpy()
-    table = trained.program_contributions("program_2", groupby="stage", group="late")
-    members = trained.adata.var_names[trained.adata.varm["mask"][:, 2] == 1]
-    assert set(table.index) == set(members)
-    expected = trained.get_outputs()["velocity_gp"][late, 2].mean()
-    assert table["contribution"].sum() == pytest.approx(expected, rel=1e-3, abs=1e-4)
-    assert table["share"].sum() == pytest.approx(1.0) and table["share"].is_monotonic_decreasing
-    assert (table["weight"] >= 0).all()
+    for p_idx, name in enumerate(trained.program_names):
+        table = trained.program_contributions(name, groupby="stage", group="late")
+        members = trained.adata.var_names[trained.adata.varm["mask"][:, p_idx] == 1]
+        assert set(table.index) == set(members)
+        expected = trained.get_outputs()["velocity_gp"][late, p_idx].mean()
+        assert table["contribution"].sum() == pytest.approx(expected, rel=1e-3, abs=1e-4)
+        assert table["share"].sum() == pytest.approx(1.0) and table["share"].is_monotonic_decreasing

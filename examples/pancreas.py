@@ -51,11 +51,10 @@ def main() -> None:
         lvi.pp.download_enrichr_library(args.library, gmt)
     adata = scv.datasets.pancreas()
     lvi.pp.preprocess(adata, gmt, n_top_genes=2000)
-    sc.tl.leiden(adata, flavor="igraph", n_iterations=2, directed=False)
     print(f"{adata.n_obs} cells, {adata.n_vars} genes, {adata.varm['mask'].shape[1]} programs")
 
     # ----------------------------------------------------------------- model
-    model = lvi.LineageVI(adata, cluster_key="leiden", seed=args.seed)
+    model = lvi.LineageVI(adata, seed=args.seed)
     history = model.fit(
         epochs_vae=args.epochs_vae,
         epochs_velocity=args.epochs_velocity,

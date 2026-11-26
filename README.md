@@ -16,92 +16,79 @@ This is research code that grew out of my master's thesis.
 
 ```mermaid
 flowchart LR
-    X["unspliced + spliced"] --> E["encoder"] --> Z["z<br/>gene-program activity"]
-    Z --> D["masked linear decoder"] --> R["reconstruction"]
-    Z --> K["rate decoder"] --> P["α, β per cell and gene<br/>γ per gene"]
-    P --> V["gene velocity<br/>ds/dt = βu − γs"]
-    V --> G["program velocity<br/>v · W"]
-    D -. "weights W" .-> G
+    X["shared-normalised<br/>unspliced + spliced"] --> E["encoder"] --> Z["z<br/>gene-program activity"]
+    Z --> D["masked linear decoder<br/>(Convex1S fixed signs)"] --> R["reconstruction"]
+    Z --> K["rate decoder<br/>(random init)"] --> P["capture-calibrated<br/>α, β, γ per cell & gene"]
+    P --> V["gene velocity<br/>du/dt = c·α − βu<br/>ds/dt = (β/c)·u − γs"]
+    V --> G["program velocity<br/>(v / σ) · W"]
+    D -. "signed weights W" .-> G
 ```
 
-Training happens in two regimes:
+Preprocessing and training happen in three clean steps:
 
-1. **Gene-program VAE.** An encoder maps total expression to a latent vector
-   with one dimension per gene program. The decoder is linear, *masked* and
-   non-negative: a gene can only be reconstructed from the programs it belongs
-   to, and a higher program activity can only raise its member genes. This is
-   what ties each latent dimension to one named program and gives its sign a
-   meaning.
-2. **Velocity.** With the VAE frozen, a second network predicts a
-   transcription and a splicing rate for every cell and gene from the latent
-   state; the degradation rate is one learned value per gene
-   ([why](#why-the-degradation-rate-is-shared-between-cells)). Velocity follows
-   from the usual splicing kinetics, and the network is trained so that each
-   cell's velocity points towards one of its neighbours.
+1. **Shared `(u + s)` library-size normalisation.** Unspliced and spliced
+   counts are normalised by the *same* per-cell total-count factor
+   `median(U + S) / (U + S)` before kNN smoothing. Normalising `unspliced` and
+   `spliced` separately rescales `u / s` upward whenever cellular intron
+   fraction drops during maturation (such as erythropoiesis or CD34+ bone
+   marrow differentiation), which can invert entire lineages.
+2. **Regime 1 — Signed gene-program VAE (`Convex1S`).** An encoder maps
+   standardised total expression to a latent vector with one dimension per gene
+   program. The decoder is linear and masked. Rather than forcing every member
+   gene to be non-negative (which drops repressed genes and lowers
+   reconstruction $R^2$) or leaving weights free (which flips program signs
+   between seeds), per-membership signs (`+1` / `-1`) are determined
+   **deterministically before training** by a strictly convex two-step rule
+   (`convex_program_signs`): canonical per-program PC1 activities followed by
+   one closed-form ridge regression per gene ($\lambda = 0.10$). Weight
+   magnitudes are learned via softplus, keeping each program's orientation
+   fixed and reproducible across seeds.
+3. **Regime 2 — Splicing-directed velocity from random initialisation.** With
+   the VAE frozen, a rate decoder predicts positive, cell-specific kinetic
+   rates $(\alpha, \beta, \gamma)$ from PyTorch's default random
+   initialisation — **no steady-state starting rates, no post-hoc flips, no
+   labels and no root**. Capture-scale differences between introns and exons
+   are absorbed via the observed per-gene scale ratio $c_g = \sigma_{u,g} /
+   \sigma_{s,g}$:
+   $$\dot{u} = c_g \alpha - \beta u, \qquad \dot{s} = (\beta / c_g) u - \gamma s.$$
+   Because a plain neighbour-cosine loss is time-reversal symmetric, the rate
+   decoder is instead aligned to local directed displacement targets formed
+   from the **antisymmetric midpoint splicing integral** on the kNN graph:
+   $$\psi_{ij} = \sum_{g=1}^G w_g \left(\frac{u_{ig}+u_{jg}}{2 k_g} - \frac{s_{ig}+s_{jg}}{2}\right)(s_{jg} - s_{ig}), \qquad k_g = \frac{\langle u_g s_g \rangle}{\langle s_g^2 \rangle},$$
+   with linear amplitude and signal-to-noise weights $w_g \propto q_{\min,g} / \sigma_{s,g}$.
+   Since $\psi_{ji} = -\psi_{ij}$, time-reversal symmetry is broken cleanly
+   across induction, repression and closed cell cycles without steady-state
+   quantile assumptions.
 
-Gene-program velocity is the total (unspliced + spliced) gene velocity projected
-onto the decoder weights.
-Freezing the VAE in the second regime keeps the velocity objective from
-distorting the interpretable latent space.
+Gene-program velocity is the scaled total (`unspliced + spliced`) gene velocity
+projected onto the signed decoder weights. Freezing the VAE in Regime 2 keeps
+the velocity objective from distorting the interpretable latent space.
 
-## Why the degradation rate is shared between cells
+## Benchmark summary (four development datasets)
 
-Earlier versions predicted all three kinetic rates separately for every cell.
-That gives the model so much freedom that a velocity field and its reversal fit
-the training loss equally well. On human bone marrow, a model that is pointed
-forwards during the first fifth of training and then left alone stays forwards,
-and ends at the same loss as the backwards solution it reaches otherwise. Which
-of the two a run ends in is then settled early in training, by chance, one
-lineage at a time.
+Evaluated with **3 full independent seeds** per dataset (independent Regime-1
+VAE and independent randomly initialised Regime-2 rate decoder per seed), with
+zero per-dataset tuning, zero starting rates, zero flips and zero labels, over
+the 30 curated lineage transitions across mouse pancreas, mouse erythroid
+(batch 2), mouse gastrulation E7.5 and human CD34+ bone marrow:
 
-Measured during development on four datasets (mouse pancreas, human bone
-marrow, mouse gastrulation at E7.5 and the mouse erythroid lineage from one
-sequencing batch), over 30 transitions between cell types whose direction is
-known, in 20 runs that differ only in their random seed:
+| Dataset | Gene `net` fwd (bwd) | Gene mean (spread) | Program `net` fwd (bwd) | Program mean (spread) | Cross-seed agreement (gene / prog) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pancreas (`k=200`) | 5/7 (0 bwd) | `+0.455` (`0.04`) | 6/7 (0 bwd) | `+0.287` (`0.01`) | `0.987` / `0.996` |
+| Pancreas (`k=30` stress) | 6/7 (0 bwd) | `+0.372` (`0.05`) | 7/7 (0 bwd) | `+0.364` (`0.02`) | `0.975` / `0.993` |
+| Erythroid (batch 2) | 4/4 (0 bwd) | `+0.338` (`0.02`) | 4/4 (0 bwd) | `+0.115` (`0.00`) | `0.992` / `0.999` |
+| Gastrulation E7.5 | 5/5 (0 bwd) | `+0.312` (`0.14`) | 5/5 (0 bwd) | `+0.190` (`0.11`) | `0.981` / `0.994` |
+| Bone marrow (CD34+) | 11/14 (2 bwd) | `+0.249` (`0.05`) | 11/14 (2 bwd) | `+0.224` (`0.10`) | `0.986` / `0.995` |
+| **4-dataset total (30)** | **25/30 (2 bwd)** | **`+0.338`** | **26/30 (2 bwd)** | **`+0.204`** | **`0.981–0.992` / `0.994–0.999`** |
 
-| degradation rate | forwards in every run | backwards in every run | direction depends on the run |
-| --- | --- | --- | --- |
-| per cell and gene (`degradation="cell"`) | 8 | 6 | 16 |
-| per gene (`degradation="gene"`, default) | 19 | 7 | 4 |
-
-With one degradation rate per gene, no transition differs by more than 0.17
-(on a scale from -1 to 1) between any two of the 20 runs, and the four
-undecided ones are those where the score is about zero. A result that changes
-with the seed cannot be reported, so this is the default.
-
-What it costs, and what it does not:
-
-- **Kinetics are still cell-specific.** Transcription and splicing rates are
-  predicted per cell, and 78 to 97% of genes rise in some of the cells that
-  express them and fall in others (95 to 98% with cell-specific degradation).
-  The share of genes that fall in nearly every cell expressing them goes from
-  2-3% to 3-21%, depending on the dataset.
-- **They still add something over fixed rates.** Counting every gene equally,
-  and only genes that scVelo's dynamical model fits, LineageVI gives the right
-  sign for 72 to 90% of the changes genes undergo across the known transitions
-  on three of the datasets, against 49 to 59% for scVelo's dynamical model,
-  which has one set of rates per gene. On human bone marrow it is 42% against
-  46%: better on the monocyte and dendritic-cell steps, worse on the steps
-  where its lineage direction is backwards (next point).
-- **Reproducible is not the same as right.** Seven transitions are backwards in
-  every run. Six are in human bone marrow (the steps out of the earliest stem
-  cells and into and along the red-cell lineage). There the splicing signal
-  itself points backwards, a known limit of splicing-based velocity in
-  erythroid maturation (Barile et al., 2021), and scVelo's dynamical model is
-  backwards on the same six. The seventh is the step into pancreatic epsilon
-  cells, which at the gene level is decided by one gene (Ghrl); at the
-  gene-program level that step is forwards.
-- **Not every dataset prefers it.** On the gastrulation data the two steps
-  into blood progenitors are clearer with cell-specific degradation.
-- **Rates are not measurements.** With degradation fixed per gene, a gene that
-  falls in some cells does so through a low splicing rate there; read the
-  sign and size of velocities, not the individual rates.
-
-The shared degradation rate is meant to be used with the default starting
-point, `rate_init="common_time_scale"`; with the classic starting point
-(`"steady_state"`) the direction changes between runs on pancreas and bone
-marrow and is backwards on two erythroid steps. `LineageVI(adata, degradation="cell")` restores cell-specific
-degradation.
+- On pancreas, **100%** of `Ngn3 high EP` cells (`99%` at `k=30`) and **95%**
+  of `Pre-endocrine` cells point forwards in every seed, with mature tips
+  (`Alpha`, `Beta`, `Delta`, `Epsilon`) at `65–68%` forwards.
+- On the 4-dataset Regime-1 audit, `Convex1S` achieves `98.1–99.4%` sign
+  stability under 50% cell subsampling (`0.0–0.3%` program flips),
+  `97.7–100%` strong-weight stability between `k=30` and `k=200` smoothing,
+  and `0.996–1.000` cross-seed weight correlation while recovering 83% of the
+  median $R^2$ gap between all-positive and unconstrained decoders.
 
 ## Installation
 
@@ -139,10 +126,7 @@ lvi.pl.program_trends(adata, ["program_1", "program_2"], time_key="time")
 ```
 
 For real data, [`examples/pancreas.py`](examples/pancreas.py) runs the whole
-analysis on the scVelo pancreas dataset: preprocessing with GO gene sets,
-training, direction metrics, stream plots in gene and program space, program
-trends along velocity pseudotime, differential program velocity, a perturbation
-and uncertainty.
+analysis on the scVelo pancreas dataset:
 
 ```bash
 python examples/pancreas.py --out outputs/pancreas
@@ -160,96 +144,67 @@ python examples/pancreas.py --out outputs/pancreas
 | `obsm["knn_indices"]` | indices of each cell's nearest neighbours |
 
 `lvi.pp.preprocess(adata, "gene_sets.gmt")` produces all of these from raw
-spliced/unspliced counts, using scanpy only. Gene sets can be any GMT file; see
-[Choosing gene programs](#choosing-gene-programs).
+spliced/unspliced counts using shared `(u + s)` library-size normalisation, and
+keeps normalised `layers["unspliced"]` and `layers["spliced"]` so
+`lvi.pp.splicing_signal_quality` can weight genes by signal-to-noise during
+velocity training.
 
 ## Choosing gene programs
 
-The gene programs define the latent space, so everything reported per program
-depends on which collection you use. There is no single right answer, but the
-choice can be made deliberately:
-
 ```python
-lvi.pp.list_enrichr_libraries()  # what Enrichr offers, with size and coverage
+lvi.pp.list_enrichr_libraries()
 gmt = lvi.pp.download_enrichr_library("MSigDB_Hallmark_2020", "gene_sets/hallmark.gmt")
 
 lvi.pp.preprocess(adata, gmt, max_genes_per_program=300, max_program_overlap=0.5)
-lvi.pp.program_summary(adata)  # size, coverage and redundancy on your genes
+lvi.pp.program_summary(adata)
 
 lvi.pp.shuffle_gene_programs(adata)  # control: same structure, random membership
 control = lvi.LineageVI(adata, mask_key="mask_shuffled")
 ```
 
-- **Granularity.** A compact curated collection such as `MSigDB_Hallmark_2020`
-  (50 sets) gives a coarse, readable view but leaves many genes uncovered, and
-  uncovered genes are dropped. Large collections such as
-  `GO_Biological_Process_2025` or `Reactome_Pathways_2024` cover more genes but
-  contain many overlapping terms; limit program size and overlap, and check
-  `program_summary` before training.
-- **Species.** Most Enrichr libraries use human symbols. Matching ignores case,
-  which works for mouse genes that share their name with the human orthologue
-  and silently loses the others.
-- **Always run the shuffled control.** It keeps the size and overlap of every
-  program and randomises which genes belong together. On the simulated data,
-  gene-level velocity is almost unaffected by shuffling (agreement 0.99), while
-  the annotated programs reconstruct expression better (validation error 0.10
-  against 0.68) and give program velocities that follow program activity more
-  closely (trend consistency 0.98 against 0.88). Whatever your collection
-  achieves beyond its control is what the annotation contributes.
+- **Decoder weight signs.** By default `decoder_signs="convex"` fixes each
+  membership's sign deterministically via `lvi.convex_program_signs` so
+  repressed/opposing genes stay active without losing seed reproducibility.
+  Pass `decoder_signs="positive"` for strictly non-negative (VEGA-style)
+  weights or `decoder_signs="free"` for unconstrained weights.
+- **Always run the shuffled control.** Whatever an annotated collection gains
+  in reconstruction and program trend consistency beyond `mask_shuffled` is
+  what the biological annotation contributes beyond mask structure.
 - **Report robustness.**
   [`examples/gene_program_sensitivity.py`](examples/gene_program_sensitivity.py)
-  repeats the analysis for several collections and their controls and compares
-  the resulting velocities with `lvi.metrics.velocity_agreement`.
+  repeats the analysis across collections and their shuffled controls.
 
 ## What is in the package
 
 | module | contents |
 | --- | --- |
-| `lvi.LineageVI` | build, `fit`, `get_outputs`, `annotate`, `to_program_adata`, `program_weights`, `program_contributions`, `perturb_genes`, `perturb_programs`, `velocity_uncertainty`, `save` / `load` |
-| `lvi.pp` | `preprocess`, `add_gene_programs`, `moments`, `knn_indices`, `read_gmt`; gene programs: `list_enrichr_libraries`, `download_enrichr_library`, `program_summary`, `program_overlap`, `remove_redundant_programs`, `shuffle_gene_programs` |
+| `lvi.LineageVI` | build, `fit`, `get_outputs`, `annotate`, `to_program_adata`, `program_weights`, `program_contributions`, `perturb_genes`, `perturb_programs`, `velocity_uncertainty`, `diagnostics`, `save` / `load` |
+| `lvi.convex_program_signs` | strictly convex 1-step joint (`Convex1S`) deterministic decoder sign rule |
+| `lvi.pp` | `preprocess` (shared `u+s` norm), `splicing_signal_quality`, `add_gene_programs`, `moments`, `neighbor_graph`, `knn_indices`, `read_gmt`, Enrichr & redundancy/shuffle controls |
 | `lvi.tl` | `differential`: one-vs-rest test on any layer or program matrix |
-| `lvi.metrics` | `cross_boundary_correctness`, `steady_state_agreement`, `in_cluster_coherence`, `trend_consistency`, `velocity_agreement` |
+| `lvi.metrics` | `cross_boundary_correctness` (`score`, `reverse`, `net`), `steady_state_agreement`, `in_cluster_coherence`, `trend_consistency`, `velocity_agreement` |
 | `lvi.pl` | `phase_plane`, `program_trends`, `loss_curves` |
 | `lvi.datasets` | `simulate`: toy trajectory with ground-truth velocity |
-| `lvi.module`, `lvi.training` | the PyTorch network, losses and the two-regime training loop |
+| `lvi.module`, `lvi.training` | PyTorch network, antisymmetric splicing-directed loss and two-regime training loop |
 
 ## Limitations
 
-- **Check the direction of time on your data.** The velocity loss rewards
-  pointing at *any* neighbour, ahead or behind, so it cannot tell a velocity
-  field from its reversal; the starting point of the rate decoder and the
-  shared degradation rate decide. With a constant initialisation, simulated
-  trajectories in which every gene is switched on are learned backwards (net
-  cross-boundary score -0.76). LineageVI therefore starts the rate decoder at
-  the steady-state solution, which gives the right direction in every
-  simulated setting (0.91 to 0.92, against 0.93 for the true velocity). This
-  inherits the steady-state assumption that the most extreme cells of each
-  gene are close to equilibrium, and on real data the direction is
-  reproducible but not always right (see
-  [above](#why-the-degradation-rate-is-shared-between-cells)). So check it:
-  use `lvi.metrics.cross_boundary_correctness` with transitions you trust and
-  read its `net` column, and `lvi.metrics.steady_state_agreement`, which
-  needs no labels;
-  [`examples/direction_of_time.py`](examples/direction_of_time.py) reproduces
-  the simulated comparison.
-- **Not benchmarked.** There is no systematic comparison with scVelo, veloVI,
-  cellDancer or DeepVelo yet.
-- **Program activities are relative.** The decoder weights are non-negative,
-  so a higher activity means higher expression of the member genes, and a
-  positive program velocity means they are, on weighted balance, being
-  upregulated. Zero has no special meaning and activities can be negative. A
-  member gene that moves against the rest of its program gets a weight near
-  zero, which `model.program_weights()` shows. On the simulated data the
-  constraint costs nothing in reconstruction or direction.
-  `LineageVI(adata, positive_decoder=False)` lifts it and lets a program act
-  as a contrast between two groups of genes, at the price of a sign that is
-  set by a convention and can differ between runs.
-- **Program velocities are projections.** Their scale depends on the size and
-  weights of each program, so compare one program across cells rather than
-  different programs with each other.
-- **Perturbations are model predictions**, not experimentally validated
-  effects. With hundreds of cells the paired test makes almost everything
-  significant; rank by effect size.
+- **Check the direction of time on your data.** While the antisymmetric
+  splicing-directed loss removes the time-reversal degeneracy without starting
+  rates, splicing-based velocity can still be fooled locally by sharp
+  transcriptional boosts or cell-cycle loops (e.g. `Ery_1→Ery_2` and
+  `Mono_2→DCs` on human CD34+ bone marrow, and the cycling boundary
+  `Ductal→Ngn3 low EP` on pancreas). Always inspect both `net` in
+  `lvi.metrics.cross_boundary_correctness` and interior cluster flow, not
+  one-way scores alone.
+- **Held-out generalisation.** The four datasets above were used during method
+  development; out-of-sample evaluation on held-out datasets (including FUCCI
+  cell-cycle and mature PBMC negative controls) is tracked separately in the
+  paper repository.
+- **Program activities are relative and velocities are projections.** Zero has
+  no special meaning, and program velocity scale depends on program size and
+  weights — compare a program across cells rather than across programs.
+- **Perturbations are correlational model predictions**, not causal claims.
 
 ## Development
 
@@ -260,17 +215,16 @@ pytest
 ```
 
 The test suite trains small models on simulated data and takes a few seconds.
-The exact package versions of the environment used for development are pinned in
+The exact package versions of the development environment are pinned in
 [`requirements-lock.txt`](requirements-lock.txt).
 
 ## Related work
 
-LineageVI combines ideas from several methods: the masked linear decoder of
-VEGA (Seninge et al., 2021) and expiMap (Lotfollahi et al., 2023),
-cell-specific transcription and splicing rates trained with a
-neighbour-direction loss as in cellDancer (Li et al., 2023), the posterior-sampling uncertainty of veloVI
-(Gayoso et al., 2024), and the preprocessing and visualisation tools of scVelo
-(Bergen et al., 2020).
+LineageVI combines ideas from VEGA (Seninge et al., 2021) and expiMap
+(Lotfollahi et al., 2023) for masked gene-program autoencoders, cell-specific
+kinetics as in cellDancer (Li et al., 2023), posterior-sampling uncertainty as
+in veloVI (Gayoso et al., 2024), and preprocessing/visualisation conventions
+from scVelo (Bergen et al., 2020).
 
 ## License
 

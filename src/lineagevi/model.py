@@ -12,12 +12,13 @@ import pandas as pd
 import torch
 from anndata import AnnData
 
-from . import training
+from . import pp, training
 from ._utils import bh_adjust, positions, signed_rank_pvalues, to_dense
 from .module import LineageVIModule
 
+_DECODER_SIGN_MODES = ("convex", "positive", "free")
+
 #: Model outputs that are averaged over posterior samples when ``n_samples > 0``.
-_RATE_INITS = ("steady_state", "common_time_scale", "constant")
 _SAMPLED_OUTPUTS = (
     "reconstruction",
     "velocity",
@@ -37,13 +38,86 @@ def steady_state_rates(
     With the splicing rate fixed to one, the degradation rate of a gene is the
     slope of unspliced on spliced abundance among the cells in the extreme
     quantiles of spliced abundance, which are assumed to be close to steady
-    state (La Manno et al., 2018). The transcription rate is set to the median
-    unspliced abundance, which gives the unspliced velocity no preferred sign.
+    state (La Manno et al., 2018). Used as a label-free diagnostic reference
+    in :func:`lineagevi.metrics.steady_state_agreement`.
     """
     low, high = np.quantile(s, [quantile, 1 - quantile], axis=0)
     extreme = (s <= low) | (s >= high)
     gamma = (u * s * extreme).sum(0) / np.maximum((s * s * extreme).sum(0), 1e-8)
     return np.median(u, axis=0), np.ones(u.shape[1]), gamma
+
+
+def convex_program_signs(
+    expression: np.ndarray, mask: np.ndarray, ridge: float = 0.10
+) -> np.ndarray:
+    """Deterministic, globally unique ``+1 / -1`` decoder weight signs from expression.
+
+    Implements the Strictly Convex 1-Step Joint (``Convex1S``) sign rule:
+
+    1. Standardise every gene in ``expression`` to zero mean and unit variance.
+    2. For each program ``k``, compute the first principal component of its
+       member genes via exact eigendecomposition of the member covariance
+       matrix, oriented canonically so the loading sum is non-negative, and
+       standardise the resulting program score ``A0[:, k]``.
+    3. Holding ``A0`` fixed, solve one strictly convex ridge regression per
+       gene ``g`` over only the programs ``p(g)`` that contain ``g``:
+
+       .. math::
+           w_{g,p(g)} = \\left(A_{0,p(g)}^\\top A_{0,p(g)} + \\lambda N I\\right)^{-1}
+                        A_{0,p(g)}^\\top Z_{:,g}
+
+       and take ``sign(w_{g,k})`` (mapping exact zero to ``+1``).
+
+    Unlike iterated alternating least squares (which is non-convex and
+    sensitive to initialisation, ridge and smoothing), this two-step rule has a
+    unique closed-form global optimum and stays stable under cell subsampling
+    and smoothing while capturing both positively and negatively associated
+    member genes across overlapping programs.
+
+    Returns
+    -------
+    Float32 array of shape ``(n_genes, n_programs)`` with ``+1`` / ``-1`` on
+    masked memberships and ``+1`` outside the mask.
+    """
+    if ridge <= 0:
+        raise ValueError("ridge must be strictly positive.")
+    x = np.asarray(expression, dtype=np.float64)
+    binary = np.asarray(mask, dtype=bool)
+    n_cells, n_genes = x.shape
+    n_programs = binary.shape[1]
+
+    std = x.std(axis=0)
+    z = (x - x.mean(axis=0)) / np.where(std > 1e-9, std, 1.0)
+
+    activities = np.zeros((n_cells, n_programs), dtype=np.float64)
+    for k in range(n_programs):
+        members = np.flatnonzero(binary[:, k])
+        if len(members) == 0:
+            continue
+        if len(members) == 1:
+            score = z[:, members[0]].copy()
+        else:
+            sub = z[:, members]
+            _, vecs = np.linalg.eigh((sub.T @ sub) / n_cells)
+            v1 = vecs[:, -1]
+            if v1.sum() < 0:
+                v1 = -v1
+            score = sub @ v1
+        s_std = score.std()
+        activities[:, k] = (score - score.mean()) / (s_std if s_std > 1e-9 else 1.0)
+
+    ata = activities.T @ activities
+    atz = activities.T @ z
+    signs = np.ones((n_genes, n_programs), dtype=np.float32)
+    penalty = ridge * n_cells
+    for g in range(n_genes):
+        progs = np.flatnonzero(binary[g])
+        if len(progs) == 0:
+            continue
+        gram = ata[np.ix_(progs, progs)] + penalty * np.eye(len(progs))
+        weights = np.linalg.solve(gram, atz[progs, g])
+        signs[g, progs] = np.where(weights >= 0, 1.0, -1.0).astype(np.float32)
+    return signs
 
 
 @dataclass
@@ -100,52 +174,37 @@ class LineageVI:
     unspliced_layer, spliced_layer
         Keys in ``adata.layers``.
     mask_key
-        Key in ``adata.varm`` holding the gene x program mask.
+        Key in ``adata.varm`` holding the binary gene x program mask.
     program_names_key
         Key in ``adata.uns`` holding one name per program (optional).
     neighbors_key
         Key in ``adata.obsm`` holding an ``(n_cells, k)`` integer array of
         neighbour indices, self excluded, nearest first.
-    rate_init
-        How the rate decoder starts out. The training loss cannot tell a
-        velocity field from its reversal, so the start decides the direction
-        of time. ``'common_time_scale'`` (default) and ``'steady_state'`` both
-        start at the classic steady-state solution, in which the ratio of
-        degradation to splicing of a gene is the slope of unspliced on spliced
-        abundance among its most extreme cells (see
-        :func:`steady_state_rates`). They differ in the unit of time given to
-        each gene, which the data leave open: ``'common_time_scale'`` sets
-        every degradation rate to one, so that velocities start in units of
-        spliced abundance, the units of the displacements they are compared
-        with; ``'steady_state'`` sets every splicing rate to one (the classic
-        convention, default up to version 0.8). ``'constant'`` keeps PyTorch's
-        default initialisation, as in the original implementation.
+    decoder_signs
+        How the signs of the masked decoder weights are handled:
+
+        * ``'convex'`` (default): fixed per-membership ``+1 / -1`` signs
+          computed deterministically before training via
+          :func:`convex_program_signs` (``Convex1S``), with strictly positive
+          softplus magnitudes. Allows repressed/opposing member genes while
+          eliminating random per-seed sign flips.
+        * ``'positive'``: all decoder weights constrained to be non-negative
+          (VEGA-style).
+        * ``'free'``: unconstrained masked linear weights; programs are
+          oriented after VAE training so their weights sum to a non-negative
+          value.
+    sign_ridge
+        Ridge regularisation ``lambda`` passed to :func:`convex_program_signs`
+        when ``decoder_signs='convex'`` (default ``0.10``).
     degradation
-        ``'gene'`` (default): one learned degradation rate per gene, shared by
-        all cells; transcription and splicing rates stay specific to each
-        cell. ``'cell'``: all three rates are specific to each cell. With all
-        three free, a velocity field and its reversal fit the training loss
-        equally well and independent runs disagree about the direction of
-        whole lineages; sharing the degradation rate removes most of that
-        freedom and makes the direction reproducible. The price is that fewer
-        genes rise in some cells and fall in others. Use it with
-        ``rate_init='common_time_scale'``. See *Why the degradation rate is
-        shared between cells* in the README for the evidence.
-    positive_decoder
-        Constrain the decoder weights to be non-negative (default). A higher
-        program activity then raises every member gene by construction, and
-        program velocity is a non-negative weighted sum of member-gene
-        velocities, so neither needs a sign convention. With ``False`` the
-        weights are free, which reconstructs expression better but makes the
-        sign of each program arbitrary; programs are then oriented after
-        training so that their weights sum to a positive value.
+        ``'cell'`` (default): all three kinetic rates (transcription, splicing
+        and degradation) are predicted per cell from the latent state.
+        ``'gene'``: one learned degradation rate per gene, shared across cells.
     scale_genes
         In the autoencoder, divide the total expression of every gene by its
         standard deviation (default). All genes then weigh equally in the
         reconstruction loss; without it a few highly expressed genes dominate
-        and most programs go unused. The velocity part of the model keeps
-        working on the abundances as given, and gene-level outputs are in the
-        units of the data.
+        and most programs go unused.
     seed
         Seed for weight initialisation.
     device
@@ -174,15 +233,15 @@ class LineageVI:
         mask_key: str = "mask",
         program_names_key: str = "terms",
         neighbors_key: str = "knn_indices",
-        rate_init: str = "common_time_scale",
-        degradation: str = "gene",
-        positive_decoder: bool = True,
+        decoder_signs: str = "convex",
+        sign_ridge: float = 0.10,
+        degradation: str = "cell",
         scale_genes: bool = True,
         seed: int = 0,
         device: str | torch.device | None = None,
     ):
-        if rate_init not in _RATE_INITS:
-            raise ValueError(f"rate_init must be one of {_RATE_INITS}.")
+        if decoder_signs not in _DECODER_SIGN_MODES:
+            raise ValueError(f"decoder_signs must be one of {_DECODER_SIGN_MODES}.")
         if degradation not in ("gene", "cell"):
             raise ValueError("degradation must be 'gene' or 'cell'.")
         for layer in (unspliced_layer, spliced_layer):
@@ -216,9 +275,26 @@ class LineageVI:
             if names is not None and len(names) == mask.shape[1]
             else [f"GP_{i}" for i in range(mask.shape[1])]
         )
-        total = to_dense(adata.layers[unspliced_layer]) + to_dense(adata.layers[spliced_layer])
+        u = to_dense(adata.layers[unspliced_layer])
+        s = to_dense(adata.layers[spliced_layer])
+        total = u + s
         scale = total.std(axis=0) if scale_genes else np.ones(adata.n_vars)
         scale = np.where(scale > 0, scale, 1.0).astype(np.float32)
+        u_scale = np.where((u_std := u.std(axis=0)) > 0, u_std, 1.0).astype(np.float32)
+        s_scale = np.where((s_std := s.std(axis=0)) > 0, s_std, 1.0).astype(np.float32)
+
+        if decoder_signs == "convex":
+            sign_tensor: torch.Tensor | None = torch.from_numpy(
+                convex_program_signs(total, mask, ridge=sign_ridge)
+            )
+            positive_decoder = True
+        elif decoder_signs == "positive":
+            sign_tensor = None
+            positive_decoder = True
+        else:
+            sign_tensor = None
+            positive_decoder = False
+
         self.cluster_categories: list[str] | None = None
         if cluster_key is not None:
             self.cluster_categories = sorted(adata.obs[cluster_key].astype(str).unique())
@@ -234,9 +310,9 @@ class LineageVI:
             mask_key=mask_key,
             program_names_key=program_names_key,
             neighbors_key=neighbors_key,
-            rate_init=rate_init,
+            decoder_signs=decoder_signs,
+            sign_ridge=sign_ridge,
             degradation=degradation,
-            positive_decoder=positive_decoder,
             scale_genes=scale_genes,
             seed=seed,
         )
@@ -249,28 +325,29 @@ class LineageVI:
             n_clusters=len(self.cluster_categories or ()),
             cluster_embedding_dim=cluster_embedding_dim,
             positive_decoder=positive_decoder,
+            decoder_signs=sign_tensor,
             gene_scale=torch.from_numpy(scale),
+            u_scale=torch.from_numpy(u_scale),
+            s_scale=torch.from_numpy(s_scale),
             degradation=degradation,
         ).to(self.device)
         self.module.eval()
-        if rate_init != "constant":
-            u, s, _ = self._arrays(adata)
-            alpha, beta, gamma = steady_state_rates(u, s)
-            weight_scale = 0.1
-            if rate_init == "common_time_scale":
-                # Same ratio of degradation to splicing per gene, in units in which every gene
-                # is degraded at rate one instead of spliced at rate one.
-                beta = 1.0 / np.maximum(gamma, 1e-4)
-                alpha, gamma = alpha * beta, gamma * beta
-                weight_scale = 1.0
-            rates = [torch.from_numpy(r.astype(np.float32)) for r in (alpha, beta, gamma)]
-            self.module.rate_decoder.set_initial_rates(*rates, weight_scale=weight_scale)
         self.history = pd.DataFrame()
 
     @property
     def gene_scale(self) -> np.ndarray:
         """Per-gene factor by which total expression is divided inside the autoencoder."""
         return self.module.gene_scale.cpu().numpy()
+
+    @property
+    def capture_ratio(self) -> np.ndarray:
+        """Per-gene unspliced-to-spliced scale ratio ``c_g = u_scale / s_scale``."""
+        return self.module.capture_ratio.cpu().numpy()
+
+    @property
+    def decoder_signs(self) -> np.ndarray:
+        """Per-membership ``+1 / -1`` sign matrix stored in the masked decoder."""
+        return self.module.decoder.signs.cpu().numpy()
 
     def __repr__(self) -> str:
         clusters = len(self.cluster_categories or ())
@@ -291,8 +368,8 @@ class LineageVI:
         lr_velocity: float = 5e-3,
         kl_weight: float = 1.0,
         kl_warmup_frac: float = 0.2,
-        n_neighbors: int = 10,
-        program_loss_weight: float = 0.0,
+        n_neighbors: int | None = None,
+        rate_reg: float = 1e-2,
         train_size: float = 0.9,
         seed: int = 0,
         verbose: bool = False,
@@ -300,8 +377,9 @@ class LineageVI:
         """Train the model on the AnnData it was created with.
 
         Training has two regimes: the gene-program autoencoder is fitted first,
-        then frozen while the rate decoder learns velocities. Calling ``fit``
-        again continues from the current weights.
+        then frozen while the rate decoder learns capture-calibrated velocities
+        from random initialisation against local splicing-directed targets.
+        Calling ``fit`` again continues from the current weights.
 
         Parameters
         ----------
@@ -323,9 +401,13 @@ class LineageVI:
             Fraction of ``epochs_vae`` over which the KL weight rises linearly
             from zero to ``kl_weight``.
         n_neighbors
-            Number of nearest neighbours a cell's velocity may point at.
-        program_loss_weight
-            Weight of the same neighbour loss computed in gene-program space.
+            Number of nearest neighbours used to form the splicing-directed
+            targets. Defaults to ``min(20, k)`` where ``k`` is the number of
+            stored neighbours.
+        rate_reg
+            Weight of the mild log-rate regularisation
+            ``mean(log(beta)^2) + mean(log(gamma)^2)`` keeping dimensionless
+            rates well-conditioned (default ``1e-2``).
         train_size
             Fraction of cells used for training; the rest give validation losses.
         seed
@@ -342,11 +424,17 @@ class LineageVI:
         neighbors = np.asarray(self.adata.obsm[self._hparams["neighbors_key"]])
         if neighbors.min() < 0 or neighbors.max() >= self.adata.n_obs:
             raise ValueError("Neighbour indices must lie in [0, n_cells).")
+        quality = pp.splicing_signal_quality(
+            self.adata,
+            unspliced_layer=self._hparams["unspliced_layer"],
+            spliced_layer=self._hparams["spliced_layer"],
+        )
         data = training.TrainingData(
             unspliced=torch.from_numpy(u).to(self.device),
             spliced=torch.from_numpy(s).to(self.device),
             neighbors=torch.from_numpy(neighbors.astype(np.int64)).to(self.device),
             cluster=None if cluster is None else torch.from_numpy(cluster).to(self.device),
+            gene_quality=torch.from_numpy(quality).to(self.device),
         )
         history = training.fit(
             self.module,
@@ -359,7 +447,7 @@ class LineageVI:
             kl_weight=kl_weight,
             kl_warmup_frac=kl_warmup_frac,
             n_neighbors=n_neighbors,
-            program_loss_weight=program_loss_weight,
+            rate_reg=rate_reg,
             train_size=train_size,
             seed=seed,
             verbose=verbose,
@@ -395,22 +483,17 @@ class LineageVI:
         Dictionary of ``(n_cells, ...)`` arrays:
 
         ``latent``, ``latent_logvar``
-            Posterior over gene-program activities. Activities are relative,
-            not absolute: a higher value means higher expression of the member
-            genes, but zero has no special meaning and values can be negative.
+            Posterior over gene-program activities.
         ``reconstruction``
-            Decoded total expression.
-
-        Gene-level outputs are in the units of the data. Program-level
-        outputs, like the decoder weights, refer to genes scaled to unit
-        standard deviation (see ``scale_genes``).
+            Decoded total expression in the units of the data.
         ``velocity``, ``velocity_u``
-            Spliced and unspliced velocity per gene.
+            Spliced and unspliced velocity per gene in the units of the data.
         ``velocity_gp``
-            Velocity per gene program (total gene velocity projected onto the
-            decoder weights).
+            Velocity per gene program (scaled total gene velocity projected
+            onto the decoder weights).
         ``alpha``, ``beta``, ``gamma``
-            Transcription, splicing and degradation rates per gene.
+            Capture-calibrated transcription (in spliced units), splicing and
+            degradation rates per gene.
         """
         generator = torch.Generator(device=self.device).manual_seed(seed)
         chunks: dict[str, list[torch.Tensor]] = {}
@@ -458,10 +541,10 @@ class LineageVI:
         and ``seed`` have the same meaning as in :meth:`get_outputs`.
 
         ``var['sign_coherence']`` is the share of a program's decoder weight
-        that is positive. It is 1 with the default non-negative decoder. With
-        ``positive_decoder=False``, values below 1 mean that some member genes
-        move against the rest, so the activity is a contrast between two
-        groups of genes; :meth:`program_weights` shows which.
+        magnitude that is positive. It is 1 for ``decoder_signs='positive'``;
+        with ``'convex'`` or ``'free'``, values below 1 indicate programs with
+        both positively and negatively associated member genes
+        (:meth:`program_weights` shows the sign and magnitude of each gene).
         """
         adata = self.adata if adata is None else adata
         out = self.get_outputs(adata, n_samples=n_samples, seed=seed)
@@ -552,18 +635,6 @@ class LineageVI:
         With the default ``value=0`` this is an in-silico knock-out. The
         perturbed abundances pass through the whole model, so the effect
         reaches other genes via the latent gene-program state.
-
-        Parameters
-        ----------
-        genes
-            Gene(s) to perturb.
-        value
-            Abundance the genes are set to.
-        groupby, group
-            Restrict the perturbation to cells with ``adata.obs[groupby] == group``.
-            By default all cells are perturbed.
-        unspliced, spliced
-            Which abundances to overwrite.
         """
         cells = self._select_cells(groupby, group)
         columns = positions(self.var_names, genes, "genes")
@@ -589,15 +660,6 @@ class LineageVI:
 
         The edit is made directly in latent space; the observed abundances
         entering the kinetic equations are left untouched.
-
-        Parameters
-        ----------
-        programs
-            Name(s) of the programs to clamp.
-        value
-            Latent activity the programs are set to.
-        groupby, group
-            Restrict the perturbation to cells with ``adata.obs[groupby] == group``.
         """
         cells = self._select_cells(groupby, group)
         columns = positions(self.program_names, programs, "programs")
@@ -624,23 +686,6 @@ class LineageVI:
         the velocity for each and measures how well the samples agree in
         direction with their mean, following the intrinsic uncertainty of
         veloVI (Gayoso et al., 2024).
-
-        Parameters
-        ----------
-        n_samples
-            Posterior samples per cell.
-        space
-            ``'gene'`` for spliced gene velocity or ``'program'`` for
-            gene-program velocity.
-        key_added
-            If not ``None``, the directional variance is also written to
-            ``adata.obs[key_added]``.
-
-        Returns
-        -------
-        Per-cell table with ``cosine_mean`` and ``cosine_variance`` (cosine
-        similarity between each sample and the mean velocity, after centring)
-        and ``angle_variance`` (variance of the corresponding angles, in radians).
         """
         if space not in ("gene", "program"):
             raise ValueError("space must be 'gene' or 'program'.")
@@ -680,34 +725,9 @@ class LineageVI:
     ) -> pd.Series:
         """One-call health check of a trained model, with the same numbers on every dataset.
 
-        Meant to replace judging a run by its stream plot or its training loss,
-        neither of which can tell a good model from a bad one.
-
-        Parameters
-        ----------
-        cluster_key, transitions
-            Optional column of ``adata.obs`` and known ``(source, target)``
-            cluster pairs. If given, the direction of velocity across those
-            transitions is added.
-
-        Returns
-        -------
-        ``programs_in_use``
-            Programs whose posterior is not at the prior. Few of many means
-            the latent space is over-regularised or the collection does not
-            fit the data.
-        ``median_gene_r2``, ``genes_r2_above_0.5``
-            How well the autoencoder explains individual genes.
-        ``steady_state_agreement``, ``cells_agreeing_with_steady_state``
-            Label-free direction check (see
-            :func:`lineagevi.metrics.steady_state_agreement`); values near -1
-            point to a time-reversed solution.
-        ``direction_mean``, ``direction_min``
-            Cross-boundary direction over the given transitions, and its
-            worst transition.
-        ``val_reconstruction``, ``val_velocity_loss``
-            Final validation losses, for comparison between runs on the same
-            data only.
+        Reports the net cross-boundary direction (``(score - reverse) / 2``)
+        rather than the one-way score alone, which can be positive in both
+        directions.
         """
         from . import metrics
 
@@ -739,7 +759,7 @@ class LineageVI:
                 transitions,
                 state=self._hparams["spliced_layer"],
                 neighbors_key=self._hparams["neighbors_key"],
-            )["score"]
+            )["net"]
             report["direction_mean"] = float(scores.mean())
             report["direction_min"] = float(scores.min())
         if len(self.history):
@@ -774,10 +794,24 @@ class LineageVI:
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
         if list(adata.var_names) != checkpoint["var_names"]:
             raise ValueError("adata.var_names do not match the genes the model was trained on.")
-        # Checkpoints written before the option existed have cell-specific degradation.
-        hparams = {"degradation": "cell", **checkpoint["hparams"]}
-        model = cls(adata, device=device, **hparams)
-        model.module.load_state_dict(checkpoint["state_dict"])
+        raw_hparams = dict(checkpoint["hparams"])
+        state = dict(checkpoint["state_dict"])
+
+        # Compatibility with checkpoints saved before v0.10.0.
+        raw_hparams.pop("rate_init", None)
+        if "positive_decoder" in raw_hparams:
+            pos = raw_hparams.pop("positive_decoder")
+            raw_hparams.setdefault("decoder_signs", "positive" if pos else "free")
+        raw_hparams.setdefault("degradation", "cell")
+        if "decoder.signs" not in state:
+            state["decoder.signs"] = torch.ones_like(state["decoder.mask"])
+        if "u_scale" not in state:
+            state["u_scale"] = torch.ones_like(state["gene_scale"])
+        if "s_scale" not in state:
+            state["s_scale"] = torch.ones_like(state["gene_scale"])
+
+        model = cls(adata, device=device, **raw_hparams)
+        model.module.load_state_dict(state)
         model.history = pd.DataFrame(checkpoint["history"])
         return model
 

@@ -1,9 +1,10 @@
 """Two-regime training loop.
 
 Regime 1 fits the gene-program VAE (encoder + masked decoder) on total
-expression. Regime 2 freezes it and fits the rate decoder so that predicted
-velocities point towards neighbouring cells. Keeping the regimes separate means
-the velocity objective cannot distort the interpretable latent space.
+expression. Regime 2 freezes it and fits the rate decoder from random
+initialisation against local splicing-directed displacement targets computed
+from the antisymmetric midpoint splicing integral. Keeping the regimes separate
+means the velocity objective cannot distort the interpretable latent space.
 """
 
 from __future__ import annotations
@@ -15,7 +16,12 @@ import pandas as pd
 import torch
 import torch.nn.functional as F
 
-from .module import LineageVIModule, kl_divergence, neighbor_cosine_loss
+from .module import (
+    LineageVIModule,
+    kl_divergence,
+    splicing_directed_loss,
+    splicing_directed_targets,
+)
 
 
 @dataclass
@@ -26,6 +32,7 @@ class TrainingData:
     spliced: torch.Tensor  #: (n_cells, n_genes)
     neighbors: torch.Tensor  #: (n_cells, k) indices of nearest neighbours, self excluded
     cluster: torch.Tensor | None = None  #: (n_cells,) cluster index per cell
+    gene_quality: torch.Tensor | None = None  #: (n_genes,) signal-to-noise weight in [0, 1]
 
     @property
     def n_cells(self) -> int:
@@ -137,22 +144,25 @@ def train_velocity(
     epochs: int,
     batch_size: int,
     lr: float,
-    n_neighbors: int,
-    program_loss_weight: float,
+    n_neighbors: int | None,
+    rate_reg: float,
     generator: torch.Generator,
     noise_generator: torch.Generator,
     verbose: bool = False,
 ) -> list[dict]:
     """Regime 2: fit the rate decoder with the VAE frozen.
 
-    The loss compares the concatenated ``[unspliced, spliced]`` velocity with
-    displacements to the ``n_neighbors`` nearest cells. If
-    ``program_loss_weight > 0`` the same loss is added in gene-program space,
-    using the projected velocity and displacements between latent means.
+    Local directed targets ``(du_target, ds_target)`` are computed once from
+    the antisymmetric midpoint splicing integral over each cell's
+    ``n_neighbors`` nearest neighbours. The rate decoder is trained from its
+    random initialisation to align its capture-calibrated kinetic velocities
+    with those targets in both gene-equal (scale-normalised) and raw units.
     """
-    if n_neighbors > data.neighbors.shape[1]:
+    k_available = data.neighbors.shape[1]
+    k_use = min(20, k_available) if n_neighbors is None else n_neighbors
+    if k_use < 1 or k_use > k_available:
         raise ValueError(
-            f"n_neighbors={n_neighbors} but only {data.neighbors.shape[1]} neighbours are stored."
+            f"n_neighbors={k_use} must be between 1 and {k_available} stored neighbours."
         )
     _set_trainable(module.encoder, False)
     _set_trainable(module.decoder, False)
@@ -163,34 +173,31 @@ def train_velocity(
         params += list(module.cluster_embedding.parameters())
     optimizer = torch.optim.Adam(params, lr=lr)
 
-    neighbors = data.neighbors[:, :n_neighbors]
-    state = torch.cat([data.unspliced, data.spliced], dim=1)
-    with torch.no_grad():
-        latent_mean = torch.cat(
-            [
-                module.encode(data.unspliced[i], data.spliced[i])[0]
-                for i in torch.arange(data.n_cells, device=state.device).split(batch_size)
-            ]
-        )
+    neighbors = data.neighbors[:, :k_use]
+    du_target, ds_target = splicing_directed_targets(
+        data.unspliced, data.spliced, neighbors, gene_quality=data.gene_quality
+    )
 
     def step(idx: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
         u, s = data.unspliced[idx], data.spliced[idx]
         with torch.no_grad():
             z = module.sample(*module.encode(u, s), noise_generator)
         v = module.velocity(u, s, z, data.cluster_of(idx))
-        gene_loss = neighbor_cosine_loss(
-            torch.cat([v.unspliced, v.spliced], dim=1), state[idx], state[neighbors[idx]]
+        loss, gene_loss, reg = splicing_directed_loss(
+            v.unspliced,
+            v.spliced,
+            du_target[idx],
+            ds_target[idx],
+            module.u_scale,
+            module.s_scale,
+            v.beta,
+            v.gamma,
+            rate_reg=rate_reg,
         )
-        program_loss = neighbor_cosine_loss(
-            module.project_to_programs(v.unspliced + v.spliced),
-            latent_mean[idx],
-            latent_mean[neighbors[idx]],
-        )
-        loss = gene_loss + program_loss_weight * program_loss
         return loss, {
             "loss": loss.item(),
             "gene_loss": gene_loss.item(),
-            "program_loss": program_loss.item(),
+            "rate_reg": reg.item(),
         }
 
     history = []
@@ -228,8 +235,8 @@ def fit(
     lr_velocity: float = 5e-3,
     kl_weight: float = 1.0,
     kl_warmup_frac: float = 0.2,
-    n_neighbors: int = 10,
-    program_loss_weight: float = 0.0,
+    n_neighbors: int | None = None,
+    rate_reg: float = 1e-2,
     train_size: float = 0.9,
     seed: int = 0,
     verbose: bool = False,
@@ -276,7 +283,7 @@ def fit(
             batch_size=batch_size,
             lr=lr_velocity,
             n_neighbors=n_neighbors,
-            program_loss_weight=program_loss_weight,
+            rate_reg=rate_reg,
             generator=generator,
             noise_generator=noise_generator,
             verbose=verbose,

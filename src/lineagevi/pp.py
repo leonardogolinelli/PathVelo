@@ -330,6 +330,61 @@ def _scale_rows(matrix, factors: np.ndarray):
     return (np.asarray(matrix) * factors[:, None]).astype(np.float32)
 
 
+def splicing_signal_quality(
+    adata: AnnData,
+    *,
+    raw_unspliced_layer: str = "unspliced",
+    raw_spliced_layer: str = "spliced",
+    unspliced_layer: str = "Mu",
+    spliced_layer: str = "Ms",
+) -> np.ndarray:
+    """Data-only signal-to-noise weight per gene from kNN variance reduction.
+
+    Under kNN averaging over ``k_eff`` neighbours (including self), independent
+    measurement noise has its variance reduced by ``1 / k_eff`` while smooth
+    biological variation is preserved. The fraction of smoothed variance
+    attributable to biological signal is therefore
+
+    .. math::
+        q_g = \\operatorname{clip}\\!\\left(
+            \\frac{\\operatorname{Var}(M_g) - \\operatorname{Var}(R_g)/k_{\\text{eff}}}
+                 {(1 - 1/k_{\\text{eff}})\\,\\operatorname{Var}(M_g)},\\, 0,\\, 1
+        \\right)
+
+    where ``R`` is the normalised pre-smoothing layer and ``M`` is the smoothed
+    moment layer. Returns ``min(q_u, q_s)`` per gene so genes whose unspliced or
+    spliced counts are dominated by shot noise receive lower weight in the
+    splicing-directed velocity objective. If raw layers or the neighbour graph
+    are not stored on ``adata`` (e.g. simulated data), returns ones.
+    """
+    if (
+        raw_unspliced_layer not in adata.layers
+        or raw_spliced_layer not in adata.layers
+        or "connectivities" not in adata.obsp
+    ):
+        return np.ones(adata.n_vars, dtype=np.float32)
+
+    k_eff = float(np.asarray((adata.obsp["connectivities"] > 0).sum(axis=1)).mean()) + 1.0
+    if k_eff <= 1.0 + 1e-6:
+        return np.ones(adata.n_vars, dtype=np.float32)
+
+    def _layer_quality(raw_key: str, smooth_key: str) -> np.ndarray:
+        raw = to_dense(adata.layers[raw_key]).astype(np.float64)
+        smooth = to_dense(adata.layers[smooth_key]).astype(np.float64)
+        var_raw = raw.var(axis=0)
+        var_smooth = smooth.var(axis=0)
+        num = var_smooth - var_raw / k_eff
+        den = (1.0 - 1.0 / k_eff) * np.maximum(var_smooth, 1e-12)
+        return np.clip(num / den, 0.0, 1.0).astype(np.float32)
+
+    q_u = _layer_quality(raw_unspliced_layer, unspliced_layer)
+    q_s = _layer_quality(raw_spliced_layer, spliced_layer)
+    q_min = np.minimum(q_u, q_s)
+    if float(q_min.sum()) <= 1e-12:
+        return np.ones(adata.n_vars, dtype=np.float32)
+    return q_min
+
+
 def preprocess(
     adata: AnnData,
     gene_sets: Mapping[str, Iterable[str]] | str | Path,
@@ -342,6 +397,7 @@ def preprocess(
     n_pcs: int = 100,
     n_neighbors: int = 200,
     k: int = 20,
+    shared_normalization: bool = True,
 ) -> AnnData:
     """Standard pipeline from raw spliced/unspliced counts to model-ready data.
 
@@ -351,8 +407,12 @@ def preprocess(
     1. annotate genes with programs and keep genes that belong to at least one;
     2. keep genes with at least ``min_shared_counts`` counts in cells where
        both unspliced and spliced reads were detected;
-    3. normalise each cell to the median library size, separately for total,
-       unspliced and spliced counts;
+    3. normalise each cell to the median total (``unspliced + spliced``)
+       library size, applying the same per-cell factor to total, unspliced and
+       spliced counts when ``shared_normalization=True`` (default). Scaling
+       unspliced and spliced counts separately distorts ``u / s`` ratios
+       whenever the cellular unspliced fraction changes during differentiation
+       (e.g. enucleation or haematopoiesis);
     4. log-transform total expression and keep the ``n_top_genes`` most
        variable genes;
     5. drop programs left with fewer than ``min_genes_per_program`` genes and,
@@ -364,7 +424,7 @@ def preprocess(
        (:func:`moments`);
     7. store the ``k`` nearest neighbours of every cell (:func:`knn_indices`).
 
-    The steps follow the usual scVelo recipe; only scanpy is required.
+    Only scanpy and scikit-learn are required.
 
     Parameters
     ----------
@@ -383,6 +443,12 @@ def preprocess(
         Principal components and neighbours used for the graph and the smoothing.
     k
         Nearest neighbours stored for training.
+    shared_normalization
+        If ``True`` (default), normalise ``unspliced``, ``spliced`` and total
+        expression by the same total-count (``u + s``) library-size factor per
+        cell so that biological changes in cellular ``u / (u + s)`` are
+        preserved. Set ``False`` to reproduce legacy separate-layer
+        normalisation.
 
     Returns
     -------
@@ -396,10 +462,14 @@ def preprocess(
 
     # The encoder sees total expression, so gene selection is done on u + s as well.
     adata.X = adata.layers["unspliced"] + adata.layers["spliced"]
-    library_size = {
-        key: np.asarray((adata.X if key == "X" else adata.layers[key]).sum(axis=1)).ravel()
-        for key in ("X", "unspliced", "spliced")
-    }
+    if shared_normalization:
+        total_size = np.asarray(adata.X.sum(axis=1)).ravel()
+        library_size = {"X": total_size, "unspliced": total_size, "spliced": total_size}
+    else:
+        library_size = {
+            key: np.asarray((adata.X if key == "X" else adata.layers[key]).sum(axis=1)).ravel()
+            for key in ("X", "unspliced", "spliced")
+        }
 
     add_gene_programs(
         adata, gene_sets, min_genes=min_genes_per_program, max_genes=max_genes_per_program
