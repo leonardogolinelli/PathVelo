@@ -67,9 +67,90 @@ def test_velocity_obeys_the_capture_calibrated_kinetic_equations(trained):
 def test_program_velocity_is_projection_onto_decoder_weights(trained):
     out = trained.get_outputs()
     weights = trained.program_weights().to_numpy()
+    proj = trained.module.program_projection_matrix().detach().cpu().numpy()
     total = (out["velocity_u"] + out["velocity"]) / trained.gene_scale  # programs see scaled genes
-    np.testing.assert_allclose(out["velocity_gp"], total @ weights, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(out["velocity_gp"], total @ proj, rtol=1e-4, atol=1e-4)
+    # Default projection is primal ridge pseudoinverse W (W^T W + lam I)^{-1}
+    lam = trained._hparams["projection_ridge"]
+    expected_proj = weights @ np.linalg.inv(weights.T @ weights + lam * np.eye(weights.shape[1]))
+    np.testing.assert_allclose(proj, expected_proj, rtol=1e-4, atol=1e-4)
     assert (weights[trained.adata.varm["mask"] == 0] == 0).all()
+
+
+@pytest.mark.parametrize("projection", ["pinv", "jvp", "dual"])
+def test_program_projection_modes_and_overlapping_contributions(adata, projection, tmp_path):
+    # Create overlapping gene programs to verify primal deconvolution and exact additivity.
+    ov = adata.copy()
+    mask = ov.varm["mask"].copy()
+    mask[:15, 1] = 1  # program 1 overlaps program 0 on genes 0..14
+    ov.varm["mask"] = mask
+    model = lvi.LineageVI(ov, n_hidden=32, program_projection=projection, device="cpu")
+    model.fit(**FAST)
+    out = model.get_outputs()
+    total = (out["velocity_u"] + out["velocity"]) / model.gene_scale
+    if projection == "dual":
+        np.testing.assert_allclose(
+            out["velocity_gp"], total @ model.program_weights().to_numpy(), rtol=1e-4, atol=1e-4
+        )
+    elif projection == "jvp":
+        # Verify JVP matches finite-difference directional derivative of the encoder mean
+        # (allowing rare ReLU boundary crossings at finite step size eps).
+        eps = 1e-4
+        u = ov.layers["Mu"]
+        s = ov.layers["Ms"]
+        x = (u + s) / model.gene_scale
+        x_p = torch.from_numpy((x + eps * total).astype(np.float32))
+        x_m = torch.from_numpy((x - eps * total).astype(np.float32))
+        with torch.no_grad():
+            fd = (model.module.encoder(x_p)[0] - model.module.encoder(x_m)[0]).numpy() / (2 * eps)
+        diff = np.abs(out["velocity_gp"] - fd)
+        assert np.median(diff) < 1e-3 and (diff < 1e-2).mean() > 0.98
+
+    late = (ov.obs["stage"] == "late").to_numpy()
+    table = model.program_contributions("program_0", groupby="stage", group="late")
+    expected = out["velocity_gp"][late, 0].mean()
+    assert "member" in table.columns and table["member"].dtype == bool
+    assert table["contribution"].sum() == pytest.approx(expected, rel=1e-3, abs=1e-4)
+    assert table["share"].sum() == pytest.approx(1.0)
+    if projection == "dual":
+        assert table["member"].all()
+
+    model.save(tmp_path / f"{projection}.pt")
+    loaded = lvi.LineageVI.load(tmp_path / f"{projection}.pt", ov, device="cpu")
+    np.testing.assert_allclose(loaded.get_outputs()["velocity_gp"], out["velocity_gp"], atol=1e-5)
+
+    with pytest.raises(ValueError, match="program_projection"):
+        lvi.LineageVI(ov, program_projection="diag")
+
+
+def test_batch_key_absorbs_intron_capture_shift_between_replicates():
+    # Two replicate batches with identical forward cycle dynamics, but batch 1 has 3x unspliced
+    # capture efficiency. Pooling breaks calibration; batch_key restores >95% forward sign.
+    t = np.linspace(0.0, 2 * np.pi, 400, endpoint=False)
+    s0 = (2.0 + np.sin(t))[:, None].astype(np.float32)
+    u0 = (2.0 + np.sin(t) + np.cos(t))[:, None].astype(np.float32)
+    true_vs = np.concatenate([np.cos(t), np.cos(t)])
+    u = np.concatenate([u0, 3.0 * u0], axis=0)
+    s = np.concatenate([s0, s0], axis=0)
+    n = len(t)
+    idx = np.arange(n)
+    nb0 = np.stack([(idx - 1) % n, (idx + 1) % n], axis=1)
+    neighbors = np.concatenate([nb0, nb0 + n], axis=0)
+    batch = np.concatenate([np.zeros(n, dtype=np.int64), np.ones(n, dtype=np.int64)])
+
+    _, ds_pooled = splicing_directed_targets(
+        torch.from_numpy(u), torch.from_numpy(s), torch.from_numpy(neighbors)
+    )
+    _, ds_batched = splicing_directed_targets(
+        torch.from_numpy(u),
+        torch.from_numpy(s),
+        torch.from_numpy(neighbors),
+        batch=torch.from_numpy(batch),
+    )
+    acc_pooled = (np.sign(ds_pooled.numpy().ravel()) == np.sign(true_vs)).mean()
+    acc_batched = (np.sign(ds_batched.numpy().ravel()) == np.sign(true_vs)).mean()
+    assert acc_batched > 0.95
+    assert acc_batched > acc_pooled + 0.15
 
 
 def test_training_reduces_both_losses(trained):
@@ -176,6 +257,9 @@ def test_legacy_pre_v010_checkpoints_still_load(adata, tmp_path):
     checkpoint = torch.load(tmp_path / "legacy.pt", weights_only=True)
     del checkpoint["hparams"]["decoder_signs"]
     del checkpoint["hparams"]["sign_ridge"]
+    del checkpoint["hparams"]["program_projection"]
+    del checkpoint["hparams"]["projection_ridge"]
+    del checkpoint["hparams"]["batch_key"]
     checkpoint["hparams"]["positive_decoder"] = True
     checkpoint["hparams"]["rate_init"] = "common_time_scale"
     del checkpoint["state_dict"]["decoder.signs"]
@@ -184,6 +268,7 @@ def test_legacy_pre_v010_checkpoints_still_load(adata, tmp_path):
     torch.save(checkpoint, tmp_path / "legacy.pt")
     loaded = lvi.LineageVI.load(tmp_path / "legacy.pt", adata, device="cpu")
     assert loaded._hparams["decoder_signs"] == "positive"
+    assert loaded._hparams["program_projection"] == "dual"
     assert (loaded.decoder_signs == 1).all()
 
 
@@ -330,7 +415,7 @@ def test_program_contributions_include_signed_members_and_sum_to_velocity(traine
     for p_idx, name in enumerate(trained.program_names):
         table = trained.program_contributions(name, groupby="stage", group="late")
         members = trained.adata.var_names[trained.adata.varm["mask"][:, p_idx] == 1]
-        assert set(table.index) == set(members)
+        assert set(table.index[table["member"]]) == set(members)
         expected = trained.get_outputs()["velocity_gp"][late, p_idx].mean()
         assert table["contribution"].sum() == pytest.approx(expected, rel=1e-3, abs=1e-4)
         assert table["share"].sum() == pytest.approx(1.0) and table["share"].is_monotonic_decreasing

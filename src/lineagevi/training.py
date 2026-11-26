@@ -33,6 +33,7 @@ class TrainingData:
     neighbors: torch.Tensor  #: (n_cells, k) indices of nearest neighbours, self excluded
     cluster: torch.Tensor | None = None  #: (n_cells,) cluster index per cell
     gene_quality: torch.Tensor | None = None  #: (n_genes,) signal-to-noise weight in [0, 1]
+    batch: torch.Tensor | None = None  #: (n_cells,) replicate batch index per cell
 
     @property
     def n_cells(self) -> int:
@@ -175,7 +176,11 @@ def train_velocity(
 
     neighbors = data.neighbors[:, :k_use]
     du_target, ds_target = splicing_directed_targets(
-        data.unspliced, data.spliced, neighbors, gene_quality=data.gene_quality
+        data.unspliced,
+        data.spliced,
+        neighbors,
+        gene_quality=data.gene_quality,
+        batch=data.batch,
     )
 
     def step(idx: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:

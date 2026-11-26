@@ -20,18 +20,22 @@ flowchart LR
     Z --> D["masked linear decoder<br/>(Convex1S fixed signs)"] --> R["reconstruction"]
     Z --> K["rate decoder<br/>(random init)"] --> P["capture-calibrated<br/>α, β, γ per cell & gene"]
     P --> V["gene velocity<br/>du/dt = c·α − βu<br/>ds/dt = (β/c)·u − γs"]
-    V --> G["program velocity<br/>(v / σ) · W"]
+    V --> G["program velocity<br/>(v / σ) · W⁺ (primal pinv)"]
     D -. "signed weights W" .-> G
 ```
 
 Preprocessing and training happen in three clean steps:
 
-1. **Shared `(u + s)` library-size normalisation.** Unspliced and spliced
-   counts are normalised by the *same* per-cell total-count factor
-   `median(U + S) / (U + S)` before kNN smoothing. Normalising `unspliced` and
-   `spliced` separately rescales `u / s` upward whenever cellular intron
-   fraction drops during maturation (such as erythropoiesis or CD34+ bone
-   marrow differentiation), which can invert entire lineages.
+1. **Shared `(u + s)` library-size normalisation & local smoothing (`n_neighbors=30`).**
+   Unspliced and spliced counts are normalised by the *same* per-cell total-count
+   factor `median(U + S) / (U + S)` before kNN moment smoothing (default
+   `n_neighbors=30`, avoiding over-smearing rare progenitor clusters).
+   Normalising `unspliced` and `spliced` separately rescales `u / s` upward
+   whenever cellular intron fraction drops during maturation (such as
+   erythropoiesis or CD34+ bone marrow differentiation), which can invert entire
+   lineages. When datasets combine technical replicate batches with different
+   intron-capture efficiencies, passing `batch_key` keeps kNN smoothing and
+   velocity calibration strictly within each batch.
 2. **Regime 1 — Signed gene-program VAE (`Convex1S`).** An encoder maps
    standardised total expression to a latent vector with one dimension per gene
    program. The decoder is linear and masked. Rather than forcing every member
@@ -58,37 +62,67 @@ Preprocessing and training happen in three clean steps:
    with linear amplitude and signal-to-noise weights $w_g \propto q_{\min,g} / \sigma_{s,g}$.
    Since $\psi_{ji} = -\psi_{ij}$, time-reversal symmetry is broken cleanly
    across induction, repression and closed cell cycles without steady-state
-   quantile assumptions.
+   quantile assumptions. When `batch_key` is provided for technical replicate
+   batches, cross-batch edges are masked and each batch uses conjugate
+   empirical-Bayes shrunk $k_{g,b}$ (prior strength 20 cells).
 
-Gene-program velocity is the scaled total (`unspliced + spliced`) gene velocity
-projected onto the signed decoder weights. Freezing the VAE in Regime 2 keeps
-the velocity objective from distorting the interpretable latent space.
+Gene-program velocity is projected into the **primal latent tangent space** via
+the ridge pseudoinverse of the linear masked decoder,
+$\dot{z} = (\dot{x}/\sigma) W (W^\top W + \lambda I)^{-1}$
+(`program_projection="pinv"`, default, $\lambda = 0.1$), matching the primal
+basis of `X_lineagevi` and deconvolving overlapping programs while preserving
+exact additive gene-level `program_contributions`. Exact encoder Jacobian
+pushforward (`program_projection="jvp"`) and legacy covariant transpose
+(`program_projection="dual"`) are also available. Freezing the VAE in Regime 2
+keeps the velocity objective from distorting the interpretable latent space.
 
-## Benchmark summary (four development datasets)
+## Benchmark summary (14 datasets, zero per-dataset tuning)
 
 Evaluated with **3 full independent seeds** per dataset (independent Regime-1
 VAE and independent randomly initialised Regime-2 rate decoder per seed), with
-zero per-dataset tuning, zero starting rates, zero flips and zero labels, over
-the 30 curated lineage transitions across mouse pancreas, mouse erythroid
-(batch 2), mouse gastrulation E7.5 and human CD34+ bone marrow:
+identical `v0.11.0` defaults (`n_neighbors=30`, `decoder_signs="convex"`,
+`program_projection="pinv"`, zero starting rates, zero flips, zero labels):
 
-| Dataset | Gene `net` fwd (bwd) | Gene mean (spread) | Program `net` fwd (bwd) | Program mean (spread) | Cross-seed agreement (gene / prog) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Pancreas (`k=200`) | 5/7 (0 bwd) | `+0.455` (`0.04`) | 6/7 (0 bwd) | `+0.287` (`0.01`) | `0.987` / `0.996` |
-| Pancreas (`k=30` stress) | 6/7 (0 bwd) | `+0.372` (`0.05`) | 7/7 (0 bwd) | `+0.364` (`0.02`) | `0.975` / `0.993` |
-| Erythroid (batch 2) | 4/4 (0 bwd) | `+0.338` (`0.02`) | 4/4 (0 bwd) | `+0.115` (`0.00`) | `0.992` / `0.999` |
-| Gastrulation E7.5 | 5/5 (0 bwd) | `+0.312` (`0.14`) | 5/5 (0 bwd) | `+0.190` (`0.11`) | `0.981` / `0.994` |
-| Bone marrow (CD34+) | 11/14 (2 bwd) | `+0.249` (`0.05`) | 11/14 (2 bwd) | `+0.224` (`0.10`) | `0.986` / `0.995` |
-| **4-dataset total (30)** | **25/30 (2 bwd)** | **`+0.338`** | **26/30 (2 bwd)** | **`+0.204`** | **`0.981–0.992` / `0.994–0.999`** |
+| Split / Dataset | Gene `net` fwd (bwd) | Gene mean (spread) | Program `pinv` fwd (bwd) | Program `pinv` mean (spread) | Program `jvp` mean | `AVG_BASE` mean | Cross-seed ag (g / pinv) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Dev:** Pancreas | **7/7 (0b)** | `+0.349` (`0.06`) | **7/7 (0b)** | **`+0.429`** (`0.03`) | `+0.463` | `+0.189` | `0.975` / `0.989` |
+| **Dev:** Erythroid (batch 2) | **4/4 (0b)** | `+0.261` (`0.02`) | **4/4 (0b)** | **`+0.350`** (`0.04`) | `+0.366` | `+0.325` | `0.984` / `0.991` |
+| **Dev:** Gastrulation E7.5 | 4/5 (0b) | `+0.131` (`0.02`) | **5/5 (0b)** | **`+0.256`** (`0.05`) | `+0.308` | `+0.204` | `0.961` / `0.963` |
+| **Dev:** Bone marrow (CD34+) | 11/14 (2b) | `+0.161` (`0.13`) | **12/14 (2b)** | `+0.144` (`0.02`) | `+0.191` | `+0.141` | `0.985` / `0.981` |
+| **4-Dev Total (30 trans)** | **26/30 (2b)** | `+0.225` | **28/30 (2b)** | **`+0.295`** | **`+0.332`** | `+0.215` | `0.961–0.985` |
+| **Held-out:** Forebrain | **3/3 (0b)** | `+0.390` (`0.06`) | **3/3 (0b)** | **`+0.425`** (`0.03`) | `+0.553` | `+0.295` | `0.973` / `0.963` |
+| **Held-out:** Retina | **4/4 (0b)** | `+0.317` (`0.01`) | **4/4 (0b)** | **`+0.341`** (`0.02`) | `+0.406` | `+0.278` | `0.983` / `0.978` |
+| **Held-out:** Hindbrain pons | 1/2 (0b) | `+0.260` (`0.03`) | **2/2 (0b)** | **`+0.231`** (`0.01`) | `+0.249` | `+0.170` | `0.987` / `0.982` |
+| **Held-out:** Small intestine (pooled) | **11/11 (0b)** | `+0.137` (`0.01`) | 8/11 (1b) | `+0.114` (`0.02`) | `+0.149` | `+0.063` | `0.975` / `0.961` |
+| **Held-out:** Hematopoiesis | 5/7 (2b) | `+0.186` (`0.04`) | **6/7 (1b)** | **`+0.218`** (`0.04`) | `+0.252` | `+0.146` | `0.982` / `0.985` |
+| **Held-out:** Dentate gyrus | 2/4 (2b) | `+0.097` (`0.03`) | 2/4 (1b) | **`+0.185`** (`0.03`) | `+0.263` | `+0.206` | `0.988` / `0.977` |
+| **Held-out:** scNT-seq neurons | **3/4 (0b)** | `+0.106` (`0.00`) | **3/4 (0b)** | **`+0.093`** (`0.01`) | `+0.129` | `+0.048` | `0.980` / `0.983` |
+| **Held-out:** FUCCI RPE1 (pooled) | **3/4 (0b)** | `+0.023` (`0.01`) | **3/4 (0b)** | `+0.051` (`0.01`) | `+0.056` | `+0.068` | `0.984` / `0.981` |
+| **Held-out:** RPE cell cycle | 2/3 (1b) | `+0.043` (`0.01`) | **2/3 (0b)** | **`+0.054`** (`0.01`) | `+0.064` | `+0.024` | `0.976` / `0.985` |
+| **9-Held-out Total (42 trans)** | **34/42 (5b)** | `+0.173` | **33/42 (3b)** | **`+0.190`** | **`+0.236`** | `+0.144` | `0.973–0.988` |
+| **All 13 Directional (72 trans)** | **60/72 (7b)** | `+0.189` | **61/72 (5b)** | **`+0.222`** | **`+0.265`** | `+0.166` | **13/13 positive** |
+| **Negative control:** PBMC 68k (34 pairs) | `mean\|net\|=0.023` | `max=0.090` | — | — | — | — | Clean null |
 
-- On pancreas, **100%** of `Ngn3 high EP` cells (`99%` at `k=30`) and **95%**
-  of `Pre-endocrine` cells point forwards in every seed, with mature tips
-  (`Alpha`, `Beta`, `Delta`, `Epsilon`) at `65–68%` forwards.
-- On the 4-dataset Regime-1 audit, `Convex1S` achieves `98.1–99.4%` sign
-  stability under 50% cell subsampling (`0.0–0.3%` program flips),
-  `97.7–100%` strong-weight stability between `k=30` and `k=200` smoothing,
-  and `0.996–1.000` cross-seed weight correlation while recovering 83% of the
-  median $R^2$ gap between all-positive and unconstrained decoders.
+- **Within-batch replicate calibration (`batch_key`):** On 13-condition scEU-seq
+  `fucci_rpe1`, passing `batch_key="Condition_Id"` raises `pinv` to **4/4 (0b)**
+  (`+0.077`, `jvp +0.099`) and continuous circular phase alignment from `50.3%`
+  to **`65.5%` gene / `66.9%` program**. On 10-batch `small_intestine`
+  (`batch_key="Bamfile"`), mean `net` increases from `+0.137 / +0.114` to
+  **`+0.190 / +0.176`**; on 2-batch `gastrulation_e75`
+  (`batch_key="sequencing.batch"`), gene flow reaches **5/5 (0b)** (`+0.147`,
+  `pinv +0.262`, `jvp +0.331`).
+- **Pancreas interior flow:** `Ngn3 high EP` `96.6%` forwards and
+  `Pre-endocrine` `90.0%` forwards across all seeds, with mature tips
+  (`Alpha`, `Beta`, `Delta`, `Epsilon`) at `58–66%` forwards.
+- **Biological program value:** Real gene programs beat size- and
+  overlap-matched `mask_shuffled` controls on reconstruction $R^2$ in **13/13**
+  directional datasets (`0.352` vs `0.316`), and primal `pinv` / `jvp`
+  outperform both legacy covariant `dual` (`+0.163`) and unweighted gene-set
+  velocity averaging `AVG_BASE` (`+0.166`).
+- **Regime-1 sign robustness (`Convex1S`):** `98.1–99.4%` sign stability under
+  50% cell subsampling (`0.0–0.3%` program flips), `97.7–100%` strong-weight
+  stability between `k=30` and `k=200` smoothing, and `0.996–1.000` cross-seed
+  weight correlation.
 
 ## Installation
 
@@ -144,10 +178,22 @@ python examples/pancreas.py --out outputs/pancreas
 | `obsm["knn_indices"]` | indices of each cell's nearest neighbours |
 
 `lvi.pp.preprocess(adata, "gene_sets.gmt")` produces all of these from raw
-spliced/unspliced counts using shared `(u + s)` library-size normalisation, and
-keeps normalised `layers["unspliced"]` and `layers["spliced"]` so
-`lvi.pp.splicing_signal_quality` can weight genes by signal-to-noise during
-velocity training.
+spliced/unspliced counts using shared `(u + s)` library-size normalisation and
+`n_neighbors=30` local smoothing, and keeps normalised `layers["unspliced"]`
+and `layers["spliced"]` so `lvi.pp.splicing_signal_quality` can weight genes
+by signal-to-noise during velocity training.
+
+For datasets spanning multiple **technical replicate batches** (plates, lanes,
+or pulse/chase conditions with different intron-capture efficiencies), pass
+`batch_key` to both preprocessing and model construction so smoothing and
+splicing calibration stay strictly within each batch:
+
+```python
+lvi.pp.preprocess(adata, "gene_sets.gmt", batch_key="sample")
+model = lvi.LineageVI(adata, batch_key="sample")
+```
+
+Do **not** pass confounded developmental timepoints as `batch_key`.
 
 ## Choosing gene programs
 
@@ -192,18 +238,20 @@ control = lvi.LineageVI(adata, mask_key="mask_shuffled")
 - **Check the direction of time on your data.** While the antisymmetric
   splicing-directed loss removes the time-reversal degeneracy without starting
   rates, splicing-based velocity can still be fooled locally by sharp
-  transcriptional boosts or cell-cycle loops (e.g. `Ery_1→Ery_2` and
-  `Mono_2→DCs` on human CD34+ bone marrow, and the cycling boundary
-  `Ductal→Ngn3 low EP` on pancreas). Always inspect both `net` in
+  transcriptional boosts or cell-type-specific intron-length shifts (e.g.
+  `Ery_1→Ery_2` and `Mono_2→DCs` on human CD34+ bone marrow, and mature
+  granule neurons on dentate gyrus). Always inspect both `net` in
   `lvi.metrics.cross_boundary_correctness` and interior cluster flow, not
   one-way scores alone.
-- **Held-out generalisation.** The four datasets above were used during method
-  development; out-of-sample evaluation on held-out datasets (including FUCCI
-  cell-cycle and mature PBMC negative controls) is tracked separately in the
-  paper repository.
-- **Program activities are relative and velocities are projections.** Zero has
-  no special meaning, and program velocity scale depends on program size and
+- **Technical batches vs biological timepoints.** `batch_key` removes cross-batch
+  intron-capture artefacts across technical replicates without altering raw
+  `(u, s)` counts; avoid splitting single-timepoint biological stages into
+  separate batches.
+- **Program activities are relative and velocities are primal projections.**
+  Zero has no special meaning, and program velocity scale depends on program
   weights — compare a program across cells rather than across programs.
+  `program_projection="pinv"` (default) keeps contributions exact and linear;
+  `program_projection="jvp"` uses the exact encoder Jacobian.
 - **Perturbations are correlational model predictions**, not causal claims.
 
 ## Development

@@ -232,14 +232,23 @@ def shuffle_gene_programs(
 
 
 def knn_indices(
-    adata: AnnData, k: int = 20, *, distances_key: str = "distances", key_added: str = "knn_indices"
+    adata: AnnData,
+    k: int = 20,
+    *,
+    distances_key: str = "distances",
+    key_added: str = "knn_indices",
+    allow_pad: bool = False,
 ) -> None:
     """Extract each cell's ``k`` nearest neighbours from a precomputed distance graph.
 
     Reads the sparse matrix ``adata.obsp[distances_key]`` (as written by
-    ``scanpy.pp.neighbors``) and stores an
+    :func:`neighbor_graph` or ``scanpy.pp.neighbors``) and stores an
     ``(n_cells, k)`` integer array, nearest first and excluding the cell itself,
     in ``adata.obsm[key_added]``.
+
+    When ``allow_pad=True`` (used for small replicate batches), cells with fewer
+    than ``k`` neighbours in their batch are padded by repeating their furthest
+    available neighbour (falling back to self only for singleton batches).
     """
     distances = sp.csr_matrix(adata.obsp[distances_key])
     indices = np.empty((adata.n_obs, k), dtype=np.int64)
@@ -247,39 +256,74 @@ def knn_indices(
         start, stop = distances.indptr[i], distances.indptr[i + 1]
         neighbors, dist = distances.indices[start:stop], distances.data[start:stop]
         neighbors, dist = neighbors[neighbors != i], dist[neighbors != i]
+        order = np.argsort(dist, kind="stable")
         if len(neighbors) < k:
-            raise ValueError(
-                f"Cell {i} has only {len(neighbors)} neighbours in the graph but k={k}; "
-                "recompute neighbours with a larger n_neighbors."
-            )
-        indices[i] = neighbors[np.argsort(dist, kind="stable")[:k]]
+            if not allow_pad:
+                raise ValueError(
+                    f"Cell {i} has only {len(neighbors)} neighbours in the graph but k={k}; "
+                    "recompute neighbours with a larger n_neighbors."
+                )
+            ordered = neighbors[order]
+            fill = int(ordered[-1]) if len(ordered) else i
+            pad = np.full(k - len(ordered), fill, dtype=np.int64)
+            indices[i] = np.concatenate([ordered, pad])
+        else:
+            indices[i] = neighbors[order[:k]]
     adata.obsm[key_added] = indices
 
 
 def neighbor_graph(
-    adata: AnnData, n_neighbors: int = 200, *, use_rep: str = "X_pca", n_pcs: int | None = None
+    adata: AnnData,
+    n_neighbors: int = 30,
+    *,
+    use_rep: str = "X_pca",
+    n_pcs: int | None = None,
+    batch_key: str | None = None,
 ) -> None:
     """Exact nearest-neighbour graph in a low-dimensional representation.
 
     Writes ``adata.obsp['distances']`` (each cell's ``n_neighbors - 1`` nearest
     cells, as scanpy does), ``adata.obsp['connectivities']`` (1 where either
-    cell is among the other's neighbours) and ``adata.uns['neighbors']``, so
-    that scanpy tools which need a graph (UMAP, Leiden, diffusion maps) can use
-    it. The search is exact, which keeps preprocessing deterministic and
-    independent of approximate-neighbour backends.
+    cell is among the other's neighbours) and ``adata.uns['neighbors']``.
+
+    When ``batch_key`` is given (a column of ``adata.obs``), neighbours are
+    searched strictly within each batch so moment smoothing and splicing
+    targets never mix cells from different technical replicates.
     """
     from sklearn.neighbors import NearestNeighbors
 
     x = np.asarray(adata.obsm[use_rep])[:, :n_pcs]
-    k = min(n_neighbors, adata.n_obs) - 1
-    distance, index = NearestNeighbors(n_neighbors=k + 1).fit(x).kneighbors(x)
-    rows = np.repeat(np.arange(adata.n_obs), k + 1)
-    keep = index.ravel() != rows  # drop each cell itself, wherever it was returned
     shape = (adata.n_obs, adata.n_obs)
-    distances = sp.csr_matrix((distance.ravel()[keep], (rows[keep], index.ravel()[keep])), shape)
-    linked = sp.csr_matrix(
-        (np.ones(keep.sum(), np.float32), (rows[keep], index.ravel()[keep])), shape
-    )
+
+    if batch_key is None:
+        k = min(n_neighbors, adata.n_obs) - 1
+        distance, index = NearestNeighbors(n_neighbors=k + 1).fit(x).kneighbors(x)
+        rows = np.repeat(np.arange(adata.n_obs), k + 1)
+        keep = index.ravel() != rows  # drop each cell itself, wherever it was returned
+        all_rows = rows[keep]
+        all_cols = index.ravel()[keep]
+        all_dist = distance.ravel()[keep]
+    else:
+        batches = adata.obs[batch_key].astype(str).to_numpy()
+        row_parts, col_parts, dist_parts = [], [], []
+        for b in np.unique(batches):
+            idx = np.flatnonzero(batches == b)
+            if len(idx) < 2:
+                continue
+            k_b = min(n_neighbors, len(idx)) - 1
+            distance, local = NearestNeighbors(n_neighbors=k_b + 1).fit(x[idx]).kneighbors(x[idx])
+            rows = np.repeat(idx, k_b + 1)
+            cols = idx[local.ravel()]
+            keep = cols != rows
+            row_parts.append(rows[keep])
+            col_parts.append(cols[keep])
+            dist_parts.append(distance.ravel()[keep])
+        all_rows = np.concatenate(row_parts) if row_parts else np.empty(0, dtype=np.int64)
+        all_cols = np.concatenate(col_parts) if col_parts else np.empty(0, dtype=np.int64)
+        all_dist = np.concatenate(dist_parts) if dist_parts else np.empty(0, dtype=np.float32)
+
+    distances = sp.csr_matrix((all_dist, (all_rows, all_cols)), shape)
+    linked = sp.csr_matrix((np.ones(len(all_rows), np.float32), (all_rows, all_cols)), shape)
     adata.obsp["distances"] = distances
     adata.obsp["connectivities"] = ((linked + linked.T) > 0).astype(np.float32).tocsr()
     adata.uns["neighbors"] = {
@@ -290,6 +334,7 @@ def neighbor_graph(
             "method": "exact",
             "metric": "euclidean",
             "use_rep": use_rep,
+            **({"batch_key": batch_key} if batch_key is not None else {}),
         },
     }
 
@@ -337,6 +382,7 @@ def splicing_signal_quality(
     raw_spliced_layer: str = "spliced",
     unspliced_layer: str = "Mu",
     spliced_layer: str = "Ms",
+    batch_key: str | None = None,
 ) -> np.ndarray:
     """Data-only signal-to-noise weight per gene from kNN variance reduction.
 
@@ -354,8 +400,10 @@ def splicing_signal_quality(
     where ``R`` is the normalised pre-smoothing layer and ``M`` is the smoothed
     moment layer. Returns ``min(q_u, q_s)`` per gene so genes whose unspliced or
     spliced counts are dominated by shot noise receive lower weight in the
-    splicing-directed velocity objective. If raw layers or the neighbour graph
-    are not stored on ``adata`` (e.g. simulated data), returns ones.
+    splicing-directed velocity objective. When ``batch_key`` is given, the
+    estimate is computed within each batch and averaged weighted by batch size.
+    If raw layers or the neighbour graph are not stored on ``adata`` (e.g.
+    simulated data), returns ones.
     """
     if (
         raw_unspliced_layer not in adata.layers
@@ -364,22 +412,47 @@ def splicing_signal_quality(
     ):
         return np.ones(adata.n_vars, dtype=np.float32)
 
-    k_eff = float(np.asarray((adata.obsp["connectivities"] > 0).sum(axis=1)).mean()) + 1.0
-    if k_eff <= 1.0 + 1e-6:
-        return np.ones(adata.n_vars, dtype=np.float32)
+    deg = np.asarray((adata.obsp["connectivities"] > 0).sum(axis=1)).ravel() + 1.0
+    raw_u = to_dense(adata.layers[raw_unspliced_layer]).astype(np.float64)
+    raw_s = to_dense(adata.layers[raw_spliced_layer]).astype(np.float64)
+    sm_u = to_dense(adata.layers[unspliced_layer]).astype(np.float64)
+    sm_s = to_dense(adata.layers[spliced_layer]).astype(np.float64)
 
-    def _layer_quality(raw_key: str, smooth_key: str) -> np.ndarray:
-        raw = to_dense(adata.layers[raw_key]).astype(np.float64)
-        smooth = to_dense(adata.layers[smooth_key]).astype(np.float64)
-        var_raw = raw.var(axis=0)
-        var_smooth = smooth.var(axis=0)
-        num = var_smooth - var_raw / k_eff
-        den = (1.0 - 1.0 / k_eff) * np.maximum(var_smooth, 1e-12)
-        return np.clip(num / den, 0.0, 1.0).astype(np.float32)
+    def _subset_quality(idx: np.ndarray | None) -> np.ndarray:
+        k_eff = float(deg.mean() if idx is None else deg[idx].mean())
+        if k_eff <= 1.0 + 1e-6:
+            return np.ones(adata.n_vars, dtype=np.float32)
+        ru = raw_u if idx is None else raw_u[idx]
+        rs = raw_s if idx is None else raw_s[idx]
+        mu = sm_u if idx is None else sm_u[idx]
+        ms = sm_s if idx is None else sm_s[idx]
 
-    q_u = _layer_quality(raw_unspliced_layer, unspliced_layer)
-    q_s = _layer_quality(raw_spliced_layer, spliced_layer)
-    q_min = np.minimum(q_u, q_s)
+        def _q(r: np.ndarray, m: np.ndarray) -> np.ndarray:
+            vr, vm = r.var(axis=0), m.var(axis=0)
+            num = vm - vr / k_eff
+            den = (1.0 - 1.0 / k_eff) * np.maximum(vm, 1e-12)
+            return np.clip(num / den, 0.0, 1.0).astype(np.float32)
+
+        return np.minimum(_q(ru, mu), _q(rs, ms))
+
+    if batch_key is None:
+        q_min = _subset_quality(None)
+    else:
+        batches = adata.obs[batch_key].astype(str).to_numpy()
+        acc = np.zeros(adata.n_vars, dtype=np.float64)
+        total_w = 0.0
+        for b in np.unique(batches):
+            idx = np.flatnonzero(batches == b)
+            if len(idx) < 2:
+                continue
+            acc += len(idx) * _subset_quality(idx)
+            total_w += len(idx)
+        q_min = (
+            (acc / total_w).astype(np.float32)
+            if total_w > 0
+            else np.ones(adata.n_vars, dtype=np.float32)
+        )
+
     if float(q_min.sum()) <= 1e-12:
         return np.ones(adata.n_vars, dtype=np.float32)
     return q_min
@@ -395,9 +468,10 @@ def preprocess(
     max_genes_per_program: int | None = None,
     max_program_overlap: float | None = None,
     n_pcs: int = 100,
-    n_neighbors: int = 200,
+    n_neighbors: int = 30,
     k: int = 20,
     shared_normalization: bool = True,
+    batch_key: str | None = None,
 ) -> AnnData:
     """Standard pipeline from raw spliced/unspliced counts to model-ready data.
 
@@ -419,9 +493,11 @@ def preprocess(
        if ``max_program_overlap`` is given, programs that nearly duplicate a
        larger one (:func:`remove_redundant_programs`);
     6. build an exact neighbour graph (:func:`neighbor_graph`) on ``n_pcs``
-       principal components and smooth
-       unspliced and spliced abundances over ``n_neighbors`` neighbours
-       (:func:`moments`);
+       principal components (default ``n_neighbors=30`` to avoid smearing rare
+       progenitor clusters) and smooth unspliced and spliced abundances over
+       those neighbours (:func:`moments`). When ``batch_key`` is given for
+       technical replicate batches, both smoothing and stored neighbours stay
+       strictly within each batch;
     7. store the ``k`` nearest neighbours of every cell (:func:`knn_indices`).
 
     Only scanpy and scikit-learn are required.
@@ -441,6 +517,7 @@ def preprocess(
         Highest Jaccard overlap allowed between two programs; ``None`` keeps all.
     n_pcs, n_neighbors
         Principal components and neighbours used for the graph and the smoothing.
+        Defaults to ``n_neighbors=30`` (standard scVelo smoothing scale).
     k
         Nearest neighbours stored for training.
     shared_normalization
@@ -449,6 +526,9 @@ def preprocess(
         cell so that biological changes in cellular ``u / (u + s)`` are
         preserved. Set ``False`` to reproduce legacy separate-layer
         normalisation.
+    batch_key
+        Optional column of ``adata.obs`` identifying technical replicate
+        batches. Do **not** pass confounded biological timepoints here.
 
     Returns
     -------
@@ -459,6 +539,8 @@ def preprocess(
     for layer in ("unspliced", "spliced"):
         if layer not in adata.layers:
             raise KeyError(f"adata.layers[{layer!r}] with raw counts is required.")
+    if batch_key is not None and batch_key not in adata.obs:
+        raise KeyError(f"adata.obs[{batch_key!r}] not found.")
 
     # The encoder sees total expression, so gene selection is done on u + s as well.
     adata.X = adata.layers["unspliced"] + adata.layers["spliced"]
@@ -494,7 +576,7 @@ def preprocess(
 
     n_pcs = min(n_pcs, adata.n_vars - 1, adata.n_obs - 1)
     sc.pp.pca(adata, n_comps=n_pcs)
-    neighbor_graph(adata, n_neighbors=n_neighbors, n_pcs=n_pcs)
+    neighbor_graph(adata, n_neighbors=n_neighbors, n_pcs=n_pcs, batch_key=batch_key)
     moments(adata)
-    knn_indices(adata, k=k)
+    knn_indices(adata, k=k, allow_pad=(batch_key is not None))
     return adata

@@ -183,6 +183,21 @@ class LineageVIModule(nn.Module):
         to parameterise the capture-calibrated kinetic ODE so network outputs
         remain :math:`O(1)` across genes regardless of intron capture
         efficiency. Defaults to ones (uncalibrated ODE).
+    program_projection
+        How scaled total gene velocity ``(du/dt + ds/dt) / gene_scale`` is
+        projected into gene-program space:
+
+        * ``'pinv'`` (default): primal ridge pseudoinverse of the linear
+          masked decoder, ``W (W^T W + ridge * I)^{-1}``. Lives in the same
+          primal tangent space as the latent activities ``z`` (fixing Gram
+          distortion across overlapping programs) while remaining strictly
+          linear in ``W``.
+        * ``'jvp'``: exact encoder Jacobian pushforward
+          ``(d Enc(x) / d x) @ v``.
+        * ``'dual'``: covariant transpose ``v @ W`` (legacy v0.10 default).
+    projection_ridge
+        Ridge regularisation ``lambda`` used when ``program_projection='pinv'``
+        (default ``0.1``).
     degradation
         ``'cell'`` (default): all three kinetic rates predicted per cell.
         ``'gene'``: one learned degradation rate per gene, shared across cells.
@@ -201,12 +216,20 @@ class LineageVIModule(nn.Module):
         gene_scale: torch.Tensor | None = None,
         u_scale: torch.Tensor | None = None,
         s_scale: torch.Tensor | None = None,
+        program_projection: str = "pinv",
+        projection_ridge: float = 0.1,
         degradation: str = "cell",
     ):
         super().__init__()
+        if program_projection not in ("pinv", "jvp", "dual"):
+            raise ValueError("program_projection must be 'pinv', 'jvp' or 'dual'.")
+        if projection_ridge <= 0:
+            raise ValueError("projection_ridge must be strictly positive.")
         n_genes, n_latent = mask.shape
         self.n_genes = n_genes
         self.n_latent = n_latent
+        self.program_projection = program_projection
+        self.projection_ridge = projection_ridge
         scale = torch.ones(n_genes) if gene_scale is None else gene_scale.to(torch.float32)
         u_sc = torch.ones(n_genes) if u_scale is None else u_scale.to(torch.float32)
         s_sc = torch.ones(n_genes) if s_scale is None else s_scale.to(torch.float32)
@@ -301,14 +324,51 @@ class LineageVIModule(nn.Module):
         vs = (beta * (self.s_scale / self.u_scale)) * u - gamma * s
         return Velocity(vu, vs, alpha, beta, gamma)
 
-    def project_to_programs(self, velocity: torch.Tensor) -> torch.Tensor:
-        """Gene-program velocity: total gene velocity projected onto decoder weights.
+    def program_projection_matrix(
+        self, *, method: str | None = None, ridge: float | None = None
+    ) -> torch.Tensor:
+        """Linear ``(n_genes, n_programs)`` matrix mapping scaled gene velocity to programs.
 
-        The decoder models total expression as ``(u + s) / gene_scale ~ W z``,
-        so a velocity ``v = du/dt + ds/dt`` in gene space projects to
-        ``(v / gene_scale) @ W`` in program space.
+        For ``method='pinv'`` returns the primal ridge pseudoinverse
+        ``W (W^T W + ridge * I)^{-1}`` of the linear masked decoder
+        ``x = W z + b``. For ``method='dual'`` returns ``W``.
         """
-        return (velocity / self.gene_scale) @ self.decoder.weight
+        mode = self.program_projection if method is None else method
+        w = self.decoder.weight
+        if mode == "dual":
+            return w
+        if mode == "pinv":
+            lam = self.projection_ridge if ridge is None else ridge
+            gram = w.T @ w + lam * torch.eye(self.n_latent, device=w.device, dtype=w.dtype)
+            return torch.linalg.solve(gram, w.T).T
+        raise ValueError(f"No fixed linear matrix for program_projection={mode!r}.")
+
+    def project_to_programs(
+        self,
+        velocity: torch.Tensor,
+        *,
+        x: torch.Tensor | None = None,
+        method: str | None = None,
+    ) -> torch.Tensor:
+        """Gene-program velocity from total gene velocity ``du/dt + ds/dt``.
+
+        By default uses ``self.program_projection``:
+
+        * ``'pinv'``: primal least-squares inverse ``(v / gene_scale) @ W^+``
+          of the linear masked decoder ``(u + s) / gene_scale ~ W z``.
+        * ``'jvp'``: exact encoder Jacobian pushforward
+          ``J_enc(x / gene_scale) @ (v / gene_scale)`` (requires ``x = u + s``).
+        * ``'dual'``: covariant transpose ``(v / gene_scale) @ W``.
+        """
+        mode = self.program_projection if method is None else method
+        v_scaled = velocity / self.gene_scale
+        if mode == "jvp":
+            if x is None:
+                raise ValueError("`x = u + s` is required when program_projection='jvp'.")
+            x_scaled = x / self.gene_scale
+            _, v_gp = torch.func.jvp(lambda inp: self.encoder(inp)[0], (x_scaled,), (v_scaled,))
+            return v_gp
+        return v_scaled @ self.program_projection_matrix(method=mode)
 
 
 # ---------------------------------------------------------------------- losses
@@ -325,6 +385,7 @@ def splicing_directed_targets(
     s: torch.Tensor,
     neighbors: torch.Tensor,
     gene_quality: torch.Tensor | None = None,
+    batch: torch.Tensor | None = None,
     batch_size: int = 512,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Local directed velocity targets from the antisymmetric midpoint splicing integral.
@@ -341,17 +402,22 @@ def splicing_directed_targets(
     steady-state quantile assumption) and :math:`w_g \\propto q_g / \\sigma_{s,g}`
     weights genes linearly by amplitude and data-only signal quality ``q_g``.
 
-    Because :math:`\\psi_{ji} = -\\psi_{ij}` is strictly antisymmetric, summing
-    ``psi_ij * (x_j - x_i)`` over neighbours breaks time-reversal symmetry,
-    cancels one-way neighbour noise bias, works across induction, repression
-    and closed cell cycles, and prevents terminal tips from reversing.
+    When ``batch`` is provided (integer batch index per cell), cross-batch
+    edges are excluded and each batch ``b`` uses its own empirical calibration
+    :math:`k_{g,b}` with conjugate sufficient-statistic shrinkage toward the
+    global ratio (prior strength ``20`` cells), eliminating phantom velocity
+    across technical replicates with different intron-capture efficiencies
+    while staying well-conditioned for small batches or batch-specific gene
+    dropouts.
 
     Returns
     -------
     ``(du_target, ds_target)`` tensors of shape ``(n_cells, n_genes)``.
     """
     s_std = s.std(dim=0).clamp_min(1e-6)
-    k_g = ((u * s).sum(dim=0) / (s * s).sum(dim=0).clamp_min(1e-8)).clamp_min(1e-4)
+    us_mean = (u * s).mean(dim=0)
+    ss_mean = (s * s).mean(dim=0).clamp_min(1e-8)
+    k_global = (us_mean / ss_mean).clamp_min(1e-4)
     if gene_quality is None:
         raw_w = 1.0 / s_std
     else:
@@ -361,21 +427,49 @@ def splicing_directed_targets(
     wg = raw_w / raw_w.sum().clamp_min(1e-12)
 
     n_cells = u.shape[0]
-    du_chunks: list[torch.Tensor] = []
-    ds_chunks: list[torch.Tensor] = []
-    for start in range(0, n_cells, batch_size):
-        stop = min(n_cells, start + batch_size)
-        j = neighbors[start:stop]
-        ui = u[start:stop].unsqueeze(1)
-        si = s[start:stop].unsqueeze(1)
-        um = 0.5 * (ui + u[j])
-        sm = 0.5 * (si + s[j])
-        du_nb = u[j] - ui
-        ds_nb = s[j] - si
-        psi = (((um / k_g - sm) * ds_nb) * wg).sum(dim=-1, keepdim=True)
-        du_chunks.append((psi * du_nb).sum(dim=1))
-        ds_chunks.append((psi * ds_nb).sum(dim=1))
-    return torch.cat(du_chunks), torch.cat(ds_chunks)
+    if batch is None:
+        du_chunks: list[torch.Tensor] = []
+        ds_chunks: list[torch.Tensor] = []
+        for start in range(0, n_cells, batch_size):
+            stop = min(n_cells, start + batch_size)
+            j = neighbors[start:stop]
+            ui = u[start:stop].unsqueeze(1)
+            si = s[start:stop].unsqueeze(1)
+            um = 0.5 * (ui + u[j])
+            sm = 0.5 * (si + s[j])
+            du_nb = u[j] - ui
+            ds_nb = s[j] - si
+            psi = (((um / k_global - sm) * ds_nb) * wg).sum(dim=-1, keepdim=True)
+            du_chunks.append((psi * du_nb).sum(dim=1))
+            ds_chunks.append((psi * ds_nb).sum(dim=1))
+        return torch.cat(du_chunks), torch.cat(ds_chunks)
+
+    du_out = torch.zeros_like(u)
+    ds_out = torch.zeros_like(s)
+    prior_cells = 20.0
+    for b_id in torch.unique(batch):
+        idx = torch.nonzero(batch == b_id, as_tuple=False).squeeze(1)
+        if len(idx) < 2:
+            continue
+        ub, sb = u[idx], s[idx]
+        k_use = (
+            ((ub * sb).sum(dim=0) + prior_cells * us_mean)
+            / ((sb * sb).sum(dim=0) + prior_cells * ss_mean).clamp_min(1e-8)
+        ).clamp_min(1e-4)
+        for start in range(0, len(idx), batch_size):
+            sub = idx[start : start + batch_size]
+            j = neighbors[sub]
+            same_batch = (batch[j] == b_id).to(u.dtype).unsqueeze(-1)
+            ui = u[sub].unsqueeze(1)
+            si = s[sub].unsqueeze(1)
+            um = 0.5 * (ui + u[j])
+            sm = 0.5 * (si + s[j])
+            du_nb = u[j] - ui
+            ds_nb = s[j] - si
+            psi = (((um / k_use - sm) * ds_nb) * wg).sum(dim=-1, keepdim=True) * same_batch
+            du_out[sub] = (psi * du_nb).sum(dim=1)
+            ds_out[sub] = (psi * ds_nb).sum(dim=1)
+    return du_out, ds_out
 
 
 def splicing_directed_loss(

@@ -368,3 +368,46 @@ def test_neighbor_graph_is_exact_and_usable_by_knn_indices(adata):
     x = adata.obsm["X_pca"]
     brute = np.argsort(((x[:, None, :] - x[None, :, :]) ** 2).sum(-1), axis=1)[:, 1:11]
     np.testing.assert_array_equal(adata.obsm["knn_indices"], brute)
+
+
+def test_preprocess_with_batch_key_keeps_graph_and_training_within_batch():
+    import anndata as ad
+
+    source = lvi.datasets.simulate(n_cells=120, n_genes=60, n_programs=4)
+    rng = np.random.default_rng(3)
+    raw = ad.AnnData(
+        X=np.zeros(source.shape, dtype=np.float32),
+        obs=source.obs.copy(),
+        var=source.var.copy(),
+        layers={
+            "unspliced": sp.csr_matrix(rng.poisson(10 * source.layers["Mu"]).astype(np.float32)),
+            "spliced": sp.csr_matrix(rng.poisson(10 * source.layers["Ms"]).astype(np.float32)),
+        },
+    )
+    # Two normal replicate batches plus one tiny 5-cell batch to exercise allow_pad.
+    batches = np.array(["b0"] * 60 + ["b1"] * 55 + ["tiny"] * 5)
+    raw.obs["batch"] = batches
+    gene_sets = {
+        f"set_{p}": list(source.var_names[source.varm["mask"][:, p] == 1]) for p in range(4)
+    }
+
+    lvi.pp.preprocess(
+        raw, gene_sets, n_top_genes=60, n_pcs=8, n_neighbors=15, k=10, batch_key="batch"
+    )
+    # Zero cross-batch edges in connectivities, distances, and knn_indices.
+    rows, cols = raw.obsp["connectivities"].nonzero()
+    assert (batches[rows] == batches[cols]).all()
+    rows_d, cols_d = raw.obsp["distances"].nonzero()
+    assert (batches[rows_d] == batches[cols_d]).all()
+    nb = raw.obsm["knn_indices"]
+    assert nb.shape == (120, 10)
+    assert (batches[nb] == batches[:, None]).all()
+
+    q = lvi.pp.splicing_signal_quality(raw, batch_key="batch")
+    assert q.shape == (raw.n_vars,) and (q >= 0).all() and (q <= 1).all()
+
+    model = lvi.LineageVI(raw, n_hidden=16, batch_key="batch", device="cpu")
+    model.fit(epochs_vae=2, epochs_velocity=2)
+    assert np.isfinite(model.get_outputs()["velocity"]).all()
+    with pytest.raises(KeyError, match="missing_batch"):
+        lvi.LineageVI(raw, batch_key="missing_batch")

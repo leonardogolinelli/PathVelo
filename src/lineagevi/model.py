@@ -17,6 +17,7 @@ from ._utils import bh_adjust, positions, signed_rank_pvalues, to_dense
 from .module import LineageVIModule
 
 _DECODER_SIGN_MODES = ("convex", "positive", "free")
+_PROGRAM_PROJECTIONS = ("pinv", "jvp", "dual")
 
 #: Model outputs that are averaged over posterior samples when ``n_samples > 0``.
 _SAMPLED_OUTPUTS = (
@@ -171,6 +172,12 @@ class LineageVI:
         cell's cluster is passed to the rate decoder alongside the latent state.
     cluster_embedding_dim
         Dimension of that embedding.
+    batch_key
+        Optional column of ``adata.obs`` identifying technical replicate
+        batches. When given, splicing-directed velocity targets are computed
+        strictly within each batch using per-batch empirical unspliced-to-
+        spliced calibration ``k_{g,b}`` shrunk toward the global ratio. Do not
+        pass confounded developmental timepoints here.
     unspliced_layer, spliced_layer
         Keys in ``adata.layers``.
     mask_key
@@ -196,6 +203,20 @@ class LineageVI:
     sign_ridge
         Ridge regularisation ``lambda`` passed to :func:`convex_program_signs`
         when ``decoder_signs='convex'`` (default ``0.10``).
+    program_projection
+        How total gene velocity is mapped into gene-program space:
+
+        * ``'pinv'`` (default): primal ridge pseudoinverse
+          ``(v / gene_scale) @ W (W^T W + ridge * I)^{-1}`` of the linear
+          masked decoder, keeping velocities in the same primal tangent space
+          as the latent activities ``z`` and deconvolving overlapping programs.
+        * ``'jvp'``: exact encoder Jacobian pushforward
+          ``J_enc(x / gene_scale) @ (v / gene_scale)``.
+        * ``'dual'``: covariant transpose ``(v / gene_scale) @ W`` (v0.10
+          behaviour).
+    projection_ridge
+        Ridge regularisation ``lambda`` for ``program_projection='pinv'``
+        (default ``0.1``).
     degradation
         ``'cell'`` (default): all three kinetic rates (transcription, splicing
         and degradation) are predicted per cell from the latent state.
@@ -228,6 +249,7 @@ class LineageVI:
         dropout: float = 0.0,
         cluster_key: str | None = None,
         cluster_embedding_dim: int = 32,
+        batch_key: str | None = None,
         unspliced_layer: str = "Mu",
         spliced_layer: str = "Ms",
         mask_key: str = "mask",
@@ -235,6 +257,8 @@ class LineageVI:
         neighbors_key: str = "knn_indices",
         decoder_signs: str = "convex",
         sign_ridge: float = 0.10,
+        program_projection: str = "pinv",
+        projection_ridge: float = 0.1,
         degradation: str = "cell",
         scale_genes: bool = True,
         seed: int = 0,
@@ -242,8 +266,12 @@ class LineageVI:
     ):
         if decoder_signs not in _DECODER_SIGN_MODES:
             raise ValueError(f"decoder_signs must be one of {_DECODER_SIGN_MODES}.")
+        if program_projection not in _PROGRAM_PROJECTIONS:
+            raise ValueError(f"program_projection must be one of {_PROGRAM_PROJECTIONS}.")
         if degradation not in ("gene", "cell"):
             raise ValueError("degradation must be 'gene' or 'cell'.")
+        if batch_key is not None and batch_key not in adata.obs:
+            raise KeyError(f"adata.obs[{batch_key!r}] not found.")
         for layer in (unspliced_layer, spliced_layer):
             if layer not in adata.layers:
                 raise KeyError(f"adata.layers[{layer!r}] not found.")
@@ -305,6 +333,7 @@ class LineageVI:
             dropout=dropout,
             cluster_key=cluster_key,
             cluster_embedding_dim=cluster_embedding_dim,
+            batch_key=batch_key,
             unspliced_layer=unspliced_layer,
             spliced_layer=spliced_layer,
             mask_key=mask_key,
@@ -312,6 +341,8 @@ class LineageVI:
             neighbors_key=neighbors_key,
             decoder_signs=decoder_signs,
             sign_ridge=sign_ridge,
+            program_projection=program_projection,
+            projection_ridge=projection_ridge,
             degradation=degradation,
             scale_genes=scale_genes,
             seed=seed,
@@ -329,6 +360,8 @@ class LineageVI:
             gene_scale=torch.from_numpy(scale),
             u_scale=torch.from_numpy(u_scale),
             s_scale=torch.from_numpy(s_scale),
+            program_projection=program_projection,
+            projection_ridge=projection_ridge,
             degradation=degradation,
         ).to(self.device)
         self.module.eval()
@@ -424,10 +457,16 @@ class LineageVI:
         neighbors = np.asarray(self.adata.obsm[self._hparams["neighbors_key"]])
         if neighbors.min() < 0 or neighbors.max() >= self.adata.n_obs:
             raise ValueError("Neighbour indices must lie in [0, n_cells).")
+        batch_key = self._hparams["batch_key"]
+        batch_t: torch.Tensor | None = None
+        if batch_key is not None:
+            codes = pd.Categorical(self.adata.obs[batch_key].astype(str)).codes.astype(np.int64)
+            batch_t = torch.from_numpy(codes).to(self.device)
         quality = pp.splicing_signal_quality(
             self.adata,
             unspliced_layer=self._hparams["unspliced_layer"],
             spliced_layer=self._hparams["spliced_layer"],
+            batch_key=batch_key,
         )
         data = training.TrainingData(
             unspliced=torch.from_numpy(u).to(self.device),
@@ -435,6 +474,7 @@ class LineageVI:
             neighbors=torch.from_numpy(neighbors.astype(np.int64)).to(self.device),
             cluster=None if cluster is None else torch.from_numpy(cluster).to(self.device),
             gene_quality=torch.from_numpy(quality).to(self.device),
+            batch=batch_t,
         )
         history = training.fit(
             self.module,
@@ -489,8 +529,9 @@ class LineageVI:
         ``velocity``, ``velocity_u``
             Spliced and unspliced velocity per gene in the units of the data.
         ``velocity_gp``
-            Velocity per gene program (scaled total gene velocity projected
-            onto the decoder weights).
+            Velocity per gene program, mapped from scaled total gene velocity
+            using ``program_projection`` (default ``'pinv'``, the primal ridge
+            pseudoinverse of the masked decoder).
         ``alpha``, ``beta``, ``gamma``
             Capture-calibrated transcription (in spliced units), splicing and
             degradation rates per gene.
@@ -576,15 +617,23 @@ class LineageVI:
     def program_contributions(
         self, program: str, *, groupby: str | None = None, group: str | None = None
     ) -> pd.DataFrame:
-        """Which member genes account for the velocity of a gene program.
+        """Which genes account for the velocity of a gene program.
 
-        Program velocity is a weighted sum of the velocities of its member
-        genes, so it splits exactly into one term per gene: decoder weight
-        times (scaled) total velocity. The terms add up to the program's
-        velocity; nothing is approximated.
+        Program velocity is decomposed exactly into one term per gene using the
+        active ``program_projection``:
 
-        These are contributions, not causes: a gene with a large share is
-        where the program's change shows, not necessarily what brings it about.
+        * ``'pinv'`` (default): primal ridge pseudoinverse weight
+          ``(W (W^T W + ridge * I)^{-1})_{g, p}`` times scaled total velocity.
+          When programs overlap, genes in overlapping programs can carry
+          non-zero deconvolution weights (marked with ``member=False``).
+        * ``'jvp'``: local encoder Jacobian ``d z_p / d x_g`` times scaled
+          total velocity, averaged across cells.
+        * ``'dual'``: decoder weight ``W_{g, p}`` times scaled total velocity
+          (member genes only).
+
+        In every mode the ``contribution`` column sums exactly to the mean
+        program velocity of the selected cells. These are contributions, not
+        causes.
 
         Parameters
         ----------
@@ -596,26 +645,42 @@ class LineageVI:
 
         Returns
         -------
-        One row per member gene with its decoder ``weight``, its mean
-        ``velocity`` (total velocity in units of the gene's standard
-        deviation), its ``contribution`` (their product, averaged over cells)
-        and its ``share`` of the summed absolute contributions, largest first.
-        The contributions sum to the mean program velocity of those cells.
+        DataFrame indexed by gene with ``weight``, mean scaled ``velocity``,
+        mean ``contribution``, boolean ``member`` (whether the gene belongs to
+        ``program`` in the mask) and ``share`` of the summed absolute
+        contributions, largest first.
         """
         cells = self._select_cells(groupby, group)
         column = positions(self.program_names, program, "programs")[0]
         out = self._run(cells)
-        weight = self.module.decoder.weight[:, column].detach().cpu().numpy()
         velocity = (out["velocity_u"] + out["velocity"]) / self.gene_scale
-        contribution = (velocity * weight).mean(0)
-        members = self.module.decoder.mask[:, column].cpu().numpy() > 0
+        is_member = self.module.decoder.mask[:, column].cpu().numpy() > 0
+
+        if self.module.program_projection == "jvp":
+            u_np, s_np, _ = self._arrays(self.adata)
+            with torch.enable_grad():
+                x_sc = torch.from_numpy(
+                    ((u_np[cells] + s_np[cells]) / self.gene_scale).astype(np.float32)
+                ).to(self.device)
+                x_sc.requires_grad_(True)
+                z_col = self.module.encoder(x_sc)[0][:, column].sum()
+                grad = torch.autograd.grad(z_col, x_sc)[0].detach().cpu().numpy()
+            weight = grad.mean(0)
+            contribution = (velocity * grad).mean(0)
+            included = is_member | (np.abs(contribution) > 1e-8)
+        else:
+            weight = self.module.program_projection_matrix()[:, column].detach().cpu().numpy()
+            contribution = (velocity * weight).mean(0)
+            included = is_member | (np.abs(weight) > 1e-8)
+
         table = pd.DataFrame(
             {
-                "weight": weight[members],
-                "velocity": velocity.mean(0)[members],
-                "contribution": contribution[members],
+                "weight": weight[included],
+                "velocity": velocity.mean(0)[included],
+                "contribution": contribution[included],
+                "member": is_member[included],
             },
-            index=pd.Index(np.asarray(self.var_names)[members], name="gene"),
+            index=pd.Index(np.asarray(self.var_names)[included], name="gene"),
         )
         table["share"] = table["contribution"].abs() / max(table["contribution"].abs().sum(), 1e-12)
         return table.sort_values("share", ascending=False)
@@ -797,12 +862,13 @@ class LineageVI:
         raw_hparams = dict(checkpoint["hparams"])
         state = dict(checkpoint["state_dict"])
 
-        # Compatibility with checkpoints saved before v0.10.0.
+        # Compatibility with checkpoints saved before v0.11.0.
         raw_hparams.pop("rate_init", None)
         if "positive_decoder" in raw_hparams:
             pos = raw_hparams.pop("positive_decoder")
             raw_hparams.setdefault("decoder_signs", "positive" if pos else "free")
         raw_hparams.setdefault("degradation", "cell")
+        raw_hparams.setdefault("program_projection", "dual")
         if "decoder.signs" not in state:
             state["decoder.signs"] = torch.ones_like(state["decoder.mask"])
         if "u_scale" not in state:
@@ -865,7 +931,7 @@ class LineageVI:
             "reconstruction": self.module.decode(z) * self.module.gene_scale,
             "velocity": v.spliced,
             "velocity_u": v.unspliced,
-            "velocity_gp": self.module.project_to_programs(v.unspliced + v.spliced),
+            "velocity_gp": self.module.project_to_programs(v.unspliced + v.spliced, x=u + s),
             "alpha": v.alpha,
             "beta": v.beta,
             "gamma": v.gamma,

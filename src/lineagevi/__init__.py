@@ -4,7 +4,7 @@ from . import datasets, metrics, pl, pp, tl
 from .model import LineageVI, PerturbationResult, convex_program_signs
 from .module import LineageVIModule
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 __all__ = [
     "LineageVI",
