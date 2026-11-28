@@ -317,7 +317,6 @@ def fit(
             noise_generator=noise_generator,
             verbose=verbose,
         )
-        module.orient_programs()
     if epochs_velocity > 0:
         history += train_velocity(
             module,

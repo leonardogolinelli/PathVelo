@@ -90,7 +90,7 @@ keeps the velocity objective from distorting the interpretable latent space.
 
 Evaluated with **3 full independent seeds** per dataset (independent Regime-1
 VAE and independent randomly initialised Regime-2 rate decoder per seed), with
-identical `v0.14.0` defaults (`n_neighbors=30`, `decoder_signs="convex"`,
+identical `v0.14.0` defaults (`n_neighbors=30`, `Convex1S` fixed decoder signs,
 `program_projection="pinv"`, `k_diffusion_steps=50`, `consensus_gate=0.1`,
 zero starting rates, zero flips, zero labels):
 
@@ -314,11 +314,10 @@ lvi.pp.shuffle_gene_programs(adata)  # control: same structure, random membershi
 control = lvi.LineageVI(adata, mask_key="mask_shuffled")
 ```
 
-- **Decoder weight signs.** By default `decoder_signs="convex"` fixes each
-  membership's sign deterministically via `lvi.convex_program_signs` so
-  repressed/opposing genes stay active without losing seed reproducibility.
-  Pass `decoder_signs="positive"` for strictly non-negative (VEGA-style)
-  weights or `decoder_signs="free"` for unconstrained weights.
+- **Deterministic decoder weight signs (`Convex1S`).** Every membership's
+  `+1 / -1` sign is determined deterministically before training via
+  `lvi.convex_program_signs` so repressed/opposing genes stay active without
+  losing cross-seed sign reproducibility.
 - **Always run the shuffled control.** Whatever an annotated collection gains
   in reconstruction and program trend consistency beyond `mask_shuffled` is
   what the biological annotation contributes beyond mask structure.

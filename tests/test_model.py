@@ -12,18 +12,16 @@ from lineagevi.module import (
 from .conftest import FAST
 
 
-@pytest.mark.parametrize("positive", [True, False])
-def test_masked_decoder_ignores_weights_outside_mask(positive):
+def test_masked_decoder_ignores_weights_outside_mask():
     mask = torch.tensor([[1, 0], [0, 1], [1, 1]])
     signs = torch.tensor([[1, 1], [1, -1], [1, -1]])
-    decoder = MaskedLinearDecoder(mask, positive=positive, signs=signs)
+    decoder = MaskedLinearDecoder(mask, signs=signs)
     z = torch.randn(4, 2)
     before = decoder(z)
     with torch.no_grad():
         decoder.linear.weight[0, 1] = 100.0  # gene 0 is not in program 1
     assert torch.equal(decoder(z), before)
-    if positive:
-        assert decoder.weight[1, 1] < 0 and decoder.weight[2, 0] > 0 and decoder.weight[2, 1] < 0
+    assert decoder.weight[1, 1] < 0 and decoder.weight[2, 0] > 0 and decoder.weight[2, 1] < 0
 
 
 def test_splicing_directed_targets_are_antisymmetric_and_forward_on_cycle():
@@ -361,23 +359,22 @@ def test_degradation_is_cell_specific_by_default_and_can_be_shared(adata, tmp_pa
 
 
 def test_legacy_pre_v010_checkpoints_still_load(adata, tmp_path):
-    """Checkpoints saved before v0.10.0 lacked decoder.signs, u_scale, s_scale and decoder_signs."""
-    model = lvi.LineageVI(adata, n_hidden=32, decoder_signs="positive", device="cpu")
+    """Checkpoints saved before v0.10.0 lacked decoder.signs, u_scale, and s_scale."""
+    model = lvi.LineageVI(adata, n_hidden=32, device="cpu")
     model.save(tmp_path / "legacy.pt")
     checkpoint = torch.load(tmp_path / "legacy.pt", weights_only=True)
-    del checkpoint["hparams"]["decoder_signs"]
     del checkpoint["hparams"]["sign_ridge"]
     del checkpoint["hparams"]["program_projection"]
     del checkpoint["hparams"]["projection_ridge"]
     del checkpoint["hparams"]["batch_key"]
     checkpoint["hparams"]["positive_decoder"] = True
+    checkpoint["hparams"]["decoder_signs"] = "positive"
     checkpoint["hparams"]["rate_init"] = "common_time_scale"
     del checkpoint["state_dict"]["decoder.signs"]
     del checkpoint["state_dict"]["u_scale"]
     del checkpoint["state_dict"]["s_scale"]
     torch.save(checkpoint, tmp_path / "legacy.pt")
     loaded = lvi.LineageVI.load(tmp_path / "legacy.pt", adata, device="cpu")
-    assert loaded._hparams["decoder_signs"] == "positive"
     assert loaded._hparams["program_projection"] == "dual"
     assert (loaded.decoder_signs == 1).all()
 
@@ -437,59 +434,13 @@ def test_convex_program_signs_recovers_opposing_members_deterministically():
         lvi.convex_program_signs(x, mask, ridge=0.0)
 
 
-def test_free_decoder_is_oriented_towards_higher_expression(adata):
-    trained = lvi.LineageVI(adata, n_hidden=32, decoder_signs="free", device="cpu")
-    trained.fit(**FAST)
-    weights = trained.program_weights()
-    assert (weights.sum(axis=0) >= 0).all()
-    programs = trained.to_program_adata()
-    assert programs.var["sign_coherence"].between(0.5, 1.0).all()
-
-
-def test_orienting_programs_does_not_change_the_model(adata):
-    model = lvi.LineageVI(adata, n_hidden=32, decoder_signs="free", device="cpu")
-    model.fit(**FAST)
-    before = model.get_outputs()
-    with torch.no_grad():  # undo the orientation of two programs by hand, then redo it
-        flip = torch.ones(model.module.n_latent)
-        flip[[1, 4]] = -1
-        model.module.decoder.linear.weight.mul_(flip)
-        model.module.encoder.mean.weight.mul_(flip[:, None])
-        model.module.encoder.mean.bias.mul_(flip)
-        model.module.rate_decoder.body[0].weight[:, : model.module.n_latent].mul_(flip)
-    flipped = model.get_outputs()
-    np.testing.assert_allclose(flipped["latent"], before["latent"] * flip.numpy(), atol=1e-5)
-    np.testing.assert_allclose(flipped["velocity"], before["velocity"], atol=1e-4)
-    np.testing.assert_allclose(flipped["reconstruction"], before["reconstruction"], atol=1e-4)
-
-    signs = model.module.orient_programs()
-    assert signs.tolist() == flip.tolist()
-    after = model.get_outputs()
-    for key in ("latent", "velocity", "velocity_gp", "reconstruction"):
-        np.testing.assert_allclose(after[key], before[key], atol=1e-4)
-
-
-def test_decoder_sign_modes_and_positive_option(adata, tmp_path):
-    pos = lvi.LineageVI(adata, n_hidden=32, decoder_signs="positive", device="cpu")
-    pos.fit(**FAST)
-    weights = pos.program_weights().to_numpy()
-    assert (weights >= 0).all() and (weights[adata.varm["mask"] == 0] == 0).all()
-    assert (pos.to_program_adata().var["sign_coherence"] == 1).all()
-    pos.save(tmp_path / "positive.pt")
-    loaded = lvi.LineageVI.load(tmp_path / "positive.pt", adata, device="cpu")
-    np.testing.assert_array_equal(
-        loaded.get_outputs()["velocity_gp"], pos.get_outputs()["velocity_gp"]
-    )
-
-    conv = lvi.LineageVI(adata, n_hidden=32, decoder_signs="convex", device="cpu")
+def test_convex_decoder_signs_are_enforced_in_weights(adata):
+    conv = lvi.LineageVI(adata, n_hidden=32, device="cpu")
     conv.fit(**FAST)
     cw = conv.program_weights().to_numpy()
     active = adata.varm["mask"] == 1
     np.testing.assert_array_equal(np.sign(cw[active]), conv.decoder_signs[active])
     assert (cw[~active] == 0).all()
-
-    with pytest.raises(ValueError, match="decoder_signs"):
-        lvi.LineageVI(adata, decoder_signs="als")
 
 
 def test_autoencoder_sees_every_gene_on_the_same_scale(adata):

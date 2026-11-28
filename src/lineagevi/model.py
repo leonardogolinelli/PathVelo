@@ -16,7 +16,6 @@ from . import pp, training
 from ._utils import bh_adjust, positions, signed_rank_pvalues, to_dense
 from .module import LineageVIModule
 
-_DECODER_SIGN_MODES = ("convex", "positive", "free")
 _PROGRAM_PROJECTIONS = ("pinv", "jvp", "dual")
 _KINETIC_MODES = ("splicing", "labeling")
 
@@ -210,22 +209,10 @@ class LineageVI:
     neighbors_key
         Key in ``adata.obsm`` holding an ``(n_cells, k)`` integer array of
         neighbour indices, self excluded, nearest first.
-    decoder_signs
-        How the signs of the masked decoder weights are handled:
-
-        * ``'convex'`` (default): fixed per-membership ``+1 / -1`` signs
-          computed deterministically before training via
-          :func:`convex_program_signs` (``Convex1S``), with strictly positive
-          softplus magnitudes. Allows repressed/opposing member genes while
-          eliminating random per-seed sign flips.
-        * ``'positive'``: all decoder weights constrained to be non-negative
-          (VEGA-style).
-        * ``'free'``: unconstrained masked linear weights; programs are
-          oriented after VAE training so their weights sum to a non-negative
-          value.
     sign_ridge
         Ridge regularisation ``lambda`` passed to :func:`convex_program_signs`
-        when ``decoder_signs='convex'`` (default ``0.10``).
+        (``Convex1S``, default ``0.10``) to determine fixed per-membership
+        ``+1 / -1`` decoder weight signs deterministically before training.
     program_projection
         How total gene velocity is mapped into gene-program space:
 
@@ -280,7 +267,6 @@ class LineageVI:
         mask_key: str = "mask",
         program_names_key: str = "terms",
         neighbors_key: str = "knn_indices",
-        decoder_signs: str = "convex",
         sign_ridge: float = 0.10,
         program_projection: str = "pinv",
         projection_ridge: float = 0.1,
@@ -291,8 +277,6 @@ class LineageVI:
     ):
         if mode not in _KINETIC_MODES:
             raise ValueError(f"mode must be one of {_KINETIC_MODES}.")
-        if decoder_signs not in _DECODER_SIGN_MODES:
-            raise ValueError(f"decoder_signs must be one of {_DECODER_SIGN_MODES}.")
         if program_projection not in _PROGRAM_PROJECTIONS:
             raise ValueError(f"program_projection must be one of {_PROGRAM_PROJECTIONS}.")
         if degradation not in ("gene", "cell"):
@@ -361,17 +345,9 @@ class LineageVI:
             if not (0 <= n_annotated <= mask.shape[1]):
                 n_annotated = None
 
-        if decoder_signs == "convex":
-            sign_tensor: torch.Tensor | None = torch.from_numpy(
-                convex_program_signs(total, mask, ridge=sign_ridge, n_annotated=n_annotated)
-            )
-            positive_decoder = True
-        elif decoder_signs == "positive":
-            sign_tensor = None
-            positive_decoder = True
-        else:
-            sign_tensor = None
-            positive_decoder = False
+        sign_tensor = torch.from_numpy(
+            convex_program_signs(total, mask, ridge=sign_ridge, n_annotated=n_annotated)
+        )
 
         self.cluster_categories: list[str] | None = None
         if cluster_key is not None:
@@ -391,7 +367,6 @@ class LineageVI:
             mask_key=mask_key,
             program_names_key=program_names_key,
             neighbors_key=neighbors_key,
-            decoder_signs=decoder_signs,
             sign_ridge=sign_ridge,
             program_projection=program_projection,
             projection_ridge=projection_ridge,
@@ -407,7 +382,6 @@ class LineageVI:
             dropout=dropout,
             n_clusters=len(self.cluster_categories or ()),
             cluster_embedding_dim=cluster_embedding_dim,
-            positive_decoder=positive_decoder,
             decoder_signs=sign_tensor,
             gene_scale=torch.from_numpy(scale),
             u_scale=torch.from_numpy(u_scale),
@@ -669,10 +643,10 @@ class LineageVI:
         and ``seed`` have the same meaning as in :meth:`get_outputs`.
 
         ``var['sign_coherence']`` is the share of a program's decoder weight
-        magnitude that is positive. It is 1 for ``decoder_signs='positive'``;
-        with ``'convex'`` or ``'free'``, values below 1 indicate programs with
-        both positively and negatively associated member genes
-        (:meth:`program_weights` shows the sign and magnitude of each gene).
+        magnitude that is positive; values below 1 indicate programs with
+        both positively and negatively associated member genes under
+        ``Convex1S`` (:meth:`program_weights` shows the sign and magnitude of
+        each gene).
         """
         adata = self.adata if adata is None else adata
         out = self.get_outputs(adata, n_samples=n_samples, seed=seed)
@@ -950,11 +924,10 @@ class LineageVI:
         raw_hparams = dict(checkpoint["hparams"])
         state = dict(checkpoint["state_dict"])
 
-        # Compatibility with checkpoints saved before v0.11.0.
+        # Compatibility with checkpoints saved before v0.15.0.
         raw_hparams.pop("rate_init", None)
-        if "positive_decoder" in raw_hparams:
-            pos = raw_hparams.pop("positive_decoder")
-            raw_hparams.setdefault("decoder_signs", "positive" if pos else "free")
+        raw_hparams.pop("positive_decoder", None)
+        raw_hparams.pop("decoder_signs", None)
         raw_hparams.setdefault("degradation", "cell")
         raw_hparams.setdefault("program_projection", "dual")
         raw_hparams.setdefault("mode", "splicing")

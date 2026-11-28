@@ -63,50 +63,43 @@ class Encoder(nn.Module):
 class MaskedLinearDecoder(nn.Module):
     """Linear decoder in which gene ``g`` only receives input from its programs.
 
+    Each active membership's magnitude is parameterised through a softplus and
+    multiplied by a fixed ``+1`` / ``-1`` sign buffer ``signs[g, p]`` (computed
+    deterministically via :func:`lineagevi.convex_program_signs`). This breaks
+    per-program sign symmetry across seeds while allowing both positively and
+    negatively associated member genes.
+
     Parameters
     ----------
     mask
         Binary tensor of shape ``(n_genes, n_programs)``; ``mask[g, p] = 1`` if
         gene ``g`` belongs to program ``p``.
-    positive
-        If ``True`` (default), each active membership's magnitude is
-        parameterised through a softplus and multiplied by ``signs[g, p]``
-        (``+1`` or ``-1``). This breaks the per-program sign symmetry while
-        allowing both positively and negatively associated member genes when
-        ``signs`` carries ``-1`` entries. With ``False``, weights are
-        unconstrained within ``mask`` and the sign of each latent dimension is
-        arbitrary until :meth:`LineageVIModule.orient_programs` is applied.
     signs
-        Optional ``(n_genes, n_programs)`` tensor of ``+1`` / ``-1`` signs
-        applied when ``positive=True``. Defaults to all ``+1`` (non-negative
-        weights). Kept separate from the binary ``mask`` so membership queries
-        (gene counts, contribution breakdowns) never lose negative members.
+        Optional ``(n_genes, n_programs)`` tensor of ``+1`` / ``-1`` signs.
+        Defaults to all ``+1`` when omitted. Kept separate from the binary
+        ``mask`` so membership queries (gene counts, contribution breakdowns)
+        never lose negative members.
     """
 
     def __init__(
         self,
         mask: torch.Tensor,
-        positive: bool = True,
         signs: torch.Tensor | None = None,
     ):
         super().__init__()
         n_genes, n_programs = mask.shape
-        self.positive = positive
         self.register_buffer("mask", mask.to(torch.float32))
         sign_buf = torch.ones_like(self.mask) if signs is None else signs.to(torch.float32)
         self.register_buffer("signs", sign_buf)
         self.linear = nn.Linear(n_programs, n_genes)
-        if positive:
-            # Start every magnitude at softplus(0). Starting lower leaves the softplus in its
-            # flat region, where gradients are small and the autoencoder trains much slower.
-            nn.init.zeros_(self.linear.weight)
+        # Start every magnitude at softplus(0). Starting lower leaves the softplus in its
+        # flat region, where gradients are small and the autoencoder trains much slower.
+        nn.init.zeros_(self.linear.weight)
 
     @property
     def weight(self) -> torch.Tensor:
         """Effective ``(n_genes, n_programs)`` weights, zero outside the mask."""
-        if self.positive:
-            return F.softplus(self.linear.weight) * self.signs * self.mask
-        return self.linear.weight * self.mask
+        return F.softplus(self.linear.weight) * self.signs * self.mask
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
         return F.linear(z, self.weight, self.linear.bias)
@@ -171,13 +164,10 @@ class LineageVIModule(nn.Module):
         latent state before predicting rates.
     cluster_embedding_dim
         Dimension of that embedding.
-    positive_decoder
-        Constrain decoder weight magnitudes with softplus and fix their signs
-        using ``decoder_signs`` (default). Set ``False`` for free weights.
     decoder_signs
         Optional ``(n_genes, n_programs)`` tensor of ``+1`` / ``-1`` signs for
-        the masked decoder when ``positive_decoder=True``. Defaults to all
-        ``+1``.
+        the masked decoder (typically computed by
+        :func:`lineagevi.convex_program_signs`). Defaults to all ``+1``.
     gene_scale
         Per-gene factor by which total expression is divided before it enters
         the encoder and before it is compared with the reconstruction.
@@ -214,7 +204,6 @@ class LineageVIModule(nn.Module):
         dropout: float = 0.0,
         n_clusters: int = 0,
         cluster_embedding_dim: int = 32,
-        positive_decoder: bool = True,
         decoder_signs: torch.Tensor | None = None,
         gene_scale: torch.Tensor | None = None,
         u_scale: torch.Tensor | None = None,
@@ -249,7 +238,7 @@ class LineageVIModule(nn.Module):
         self.register_buffer("time_scale", torch.tensor(float(time_scale), dtype=torch.float32))
 
         self.encoder = Encoder(n_genes, n_latent, n_hidden, n_layers, dropout)
-        self.decoder = MaskedLinearDecoder(mask, positive=positive_decoder, signs=decoder_signs)
+        self.decoder = MaskedLinearDecoder(mask, signs=decoder_signs)
 
         self.cluster_embedding: nn.Embedding | None = None
         n_rate_input = n_latent
@@ -292,22 +281,6 @@ class LineageVIModule(nn.Module):
     def decode(self, z: torch.Tensor) -> torch.Tensor:
         """Reconstruct scaled total expression, ``(u + s) / gene_scale``, from activities."""
         return self.decoder(z)
-
-    @torch.no_grad()
-    def orient_programs(self) -> torch.Tensor:
-        """Fix the sign of every latent dimension so that positive means "more expressed".
-
-        Only acts when ``decoder.positive`` is ``False`` (free weights).
-        Signed and all-positive decoders are already oriented by construction.
-        """
-        if self.decoder.positive:
-            return torch.ones(self.n_latent, device=self.decoder.mask.device)
-        sign = torch.where(self.decoder.weight.sum(dim=0) < 0, -1.0, 1.0)
-        self.decoder.linear.weight.mul_(sign)
-        self.encoder.mean.weight.mul_(sign[:, None])
-        self.encoder.mean.bias.mul_(sign)
-        self.rate_decoder.body[0].weight[:, : self.n_latent].mul_(sign)
-        return sign
 
     # ------------------------------------------------------------- velocity
 
