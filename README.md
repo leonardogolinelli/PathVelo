@@ -90,7 +90,7 @@ keeps the velocity objective from distorting the interpretable latent space.
 
 Evaluated with **3 full independent seeds** per dataset (independent Regime-1
 VAE and independent randomly initialised Regime-2 rate decoder per seed), with
-identical `v0.12.0` defaults (`n_neighbors=30`, `decoder_signs="convex"`,
+identical `v0.13.0` defaults (`n_neighbors=30`, `decoder_signs="convex"`,
 `program_projection="pinv"`, `k_diffusion_steps=50`, `consensus_gate=0.1`,
 zero starting rates, zero flips, zero labels):
 
@@ -143,6 +143,19 @@ zero starting rates, zero flips, zero labels):
   `0.296`, `+0.103`), and primal `pinv` / `jvp` outperform both legacy
   covariant `dual` (`+0.170`) and unweighted gene-set velocity averaging
   `AVG_BASE` (`+0.169`).
+- **Native root/terminal states & Helmholtz–Hodge pseudotime (`lvi.tl.pseudotime`):**
+  Computes `root_prob`, `terminal_prob`, and global `lineagevi_pseudotime`
+  directly in program space (or gene space) via a one-sided velocity-tilted
+  Markov kernel with self-loop absorption and a weighted Helmholtz–Hodge graph
+  potential — no scVelo or CellRank required. On the full 89,267-cell mouse
+  gastrulation atlas, native Hodge pseudotime runs in ~17 s, orders `27/30`
+  canonical transitions (`mean AUC = 0.826`), and correlates at Spearman
+  **`ρ = +0.65`** with true experimental embryonic stage (`E6.5→E8.5`) with zero
+  stage or root labels; on Pancreas (`7/7`, `AUC 0.936`), Erythroid (`4/4`,
+  `ρ = +0.91`), Retina (`4/4`, `AUC 0.927`), Bone Marrow (`98%` top-50 `HSC_1`
+  root purity), and Gastrulation E7.5 (`5/5`, `AUC 0.897`), it outperforms
+  diffusion pseudotime while flagging mature nulls via `gradient_fraction`
+  (`0.44` on PBMC 68k vs `0.78–0.98` on developmental trajectories).
 - **Regime-1 sign robustness (`Convex1S`):** `98.1–99.4%` sign stability under
   50% cell subsampling (`0.0–0.3%` program flips), `97.7–100%` strong-weight
   stability between `k=30` and `k=200` smoothing, and `0.996–1.000` cross-seed
@@ -175,12 +188,15 @@ lvi.metrics.cross_boundary_correctness(
     adata, "stage", [("early", "mid"), ("mid", "late"), ("late", "end")]
 )
 
+# Native root/terminal state detection and Helmholtz-Hodge velocity pseudotime
+lvi.tl.pseudotime(adata)  # adds lineagevi_pseudotime, root_prob, terminal_prob to adata.obs
+
 # In-silico knock-out of one gene in one group of cells
 knockout = model.perturb_genes("gene_0", groupby="stage", group="mid")
 knockout.programs.head()
 
-# Program activity and program velocity along (pseudo)time
-lvi.pl.program_trends(adata, ["program_1", "program_2"], time_key="time")
+# Program activity and program velocity along inferred pseudotime (default time_key="lineagevi_pseudotime")
+lvi.pl.program_trends(adata, ["program_1", "program_2"])
 ```
 
 For real data, [`examples/pancreas.py`](examples/pancreas.py) runs the whole
@@ -251,7 +267,7 @@ control = lvi.LineageVI(adata, mask_key="mask_shuffled")
 | `lvi.LineageVI` | build, `fit`, `get_outputs`, `annotate`, `to_program_adata`, `program_weights`, `program_contributions`, `perturb_genes`, `perturb_programs`, `velocity_uncertainty`, `diagnostics`, `save` / `load` |
 | `lvi.convex_program_signs` | strictly convex 1-step joint (`Convex1S`) deterministic decoder sign rule |
 | `lvi.pp` | `preprocess` (shared `u+s` norm), `splicing_signal_quality`, `add_gene_programs`, `moments`, `neighbor_graph`, `knn_indices`, `read_gmt`, Enrichr & redundancy/shuffle controls |
-| `lvi.tl` | `differential`: one-vs-rest test on any layer or program matrix |
+| `lvi.tl` | `pseudotime` (native Markov roots/terminals + Helmholtz–Hodge pseudotime + `gradient_fraction` diagnostic), `differential` (one-vs-rest test on any layer or program matrix) |
 | `lvi.metrics` | `cross_boundary_correctness` (`score`, `reverse`, `net`), `steady_state_agreement`, `in_cluster_coherence`, `trend_consistency`, `velocity_agreement` |
 | `lvi.pl` | `phase_plane`, `program_trends`, `loss_curves` |
 | `lvi.datasets` | `simulate`: toy trajectory with ground-truth velocity |

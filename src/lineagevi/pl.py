@@ -92,7 +92,7 @@ def phase_plane(
 def program_trends(
     adata: AnnData,
     programs: Sequence[str] | str,
-    time_key: str,
+    time_key: str = "lineagevi_pseudotime",
     *,
     n_bins: int = 20,
     activity: str = "X_lineagevi",
@@ -110,8 +110,8 @@ def program_trends(
     programs
         Names of the programs to show.
     time_key
-        Column of ``adata.obs`` with a (pseudo)time, e.g. ``'velocity_pseudotime'``
-        from scVelo or any other ordering of the cells.
+        Column of ``adata.obs`` with a (pseudo)time, defaulting to
+        ``'lineagevi_pseudotime'`` produced by :func:`lineagevi.tl.pseudotime`.
     activity, velocity
         Keys of the two matrices to plot. The defaults are the program-level
         outputs of :meth:`lineagevi.LineageVI.annotate`; pass ``'Ms'`` and

@@ -10,10 +10,15 @@ from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
 from anndata import AnnData
 from scipy import stats
+from scipy.sparse.csgraph import connected_components
 
 from ._utils import bh_adjust, feature_names, get_matrix
+
+_SPACES = ("program", "gene")
 
 
 def differential(
@@ -69,3 +74,416 @@ def differential(
         .sort_values(["group", "padj", "pval"], kind="stable")
         .reset_index(drop=True)
     )
+
+
+# ------------------------------------------------------------------ pseudotime
+
+
+def _build_knn_graph(
+    x_knn: np.ndarray, n_neighbors: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Symmetrised Euclidean kNN edge list with local-scaling Gaussian affinities."""
+    from sklearn.neighbors import NearestNeighbors
+
+    n = x_knn.shape[0]
+    k = min(n_neighbors, n) - 1
+    dists, idx = (
+        NearestNeighbors(n_neighbors=k + 1, metric="euclidean", n_jobs=-1)
+        .fit(x_knn)
+        .kneighbors(x_knn)
+    )
+    rows = np.repeat(np.arange(n, dtype=np.int64), k + 1)
+    cols = idx.ravel().astype(np.int64)
+    d_flat = dists.ravel().astype(np.float64)
+    keep = cols != rows
+    rows, cols, d_flat = rows[keep], cols[keep], d_flat[keep]
+
+    k_sig = min(max(k // 2, 1), k)
+    sigma = np.maximum(
+        np.partition(dists[:, 1:], k_sig - 1, axis=1)[:, k_sig - 1].astype(np.float64),
+        1e-8,
+    )
+
+    mat_d = sp.csr_matrix((d_flat, (rows, cols)), shape=(n, n))
+    mat_sym = mat_d.maximum(mat_d.T).tocoo()
+    src = mat_sym.row.astype(np.int64)
+    dst = mat_sym.col.astype(np.int64)
+    d_ij = mat_sym.data.astype(np.float64)
+    w_ij = np.exp(-0.5 * (d_ij * d_ij) / np.maximum(sigma[src] * sigma[dst], 1e-16))
+    return src, dst, d_ij, w_ij
+
+
+def _edge_cosines(
+    x: np.ndarray,
+    v: np.ndarray,
+    src: np.ndarray,
+    dst: np.ndarray,
+    *,
+    chunk_size: int = 200_000,
+) -> np.ndarray:
+    """Chunked outgoing velocity cosine ``cos(v_i, x_j - x_i)`` on directed edges ``(i, j)``."""
+    v_norm = np.linalg.norm(v, axis=1, keepdims=True)
+    v_hat = np.divide(v, np.maximum(v_norm, 1e-12))
+    out = np.empty(len(src), dtype=np.float64)
+    for start in range(0, len(src), chunk_size):
+        stop = min(len(src), start + chunk_size)
+        i = src[start:stop]
+        j = dst[start:stop]
+        dx = x[j] - x[i]
+        dx_norm = np.maximum(np.linalg.norm(dx, axis=1), 1e-12)
+        out[start:stop] = np.clip(np.einsum("ij,ij->i", v_hat[i], dx) / dx_norm, -1.0, 1.0)
+    return out
+
+
+def _velocity_transitions(
+    n: int,
+    src: np.ndarray,
+    dst: np.ndarray,
+    w_ij: np.ndarray,
+    c_ij: np.ndarray,
+    *,
+    temperature: float,
+    self_weight: float,
+) -> tuple[sp.csr_matrix, sp.csr_matrix]:
+    """Forward velocity-tilted Markov kernel ``T_fwd`` and incoming-flow reverse ``T_bwd``.
+
+    Each cell ``i`` transitions along outgoing edges weighted by
+    ``w_ij * exp(c_ij / temperature)`` plus a scale-matched self-loop at
+    ``c_ii = 0`` so terminal states absorb probability instead of bouncing
+    backwards. ``T_bwd`` row-normalises ``T_fwd.T`` so backward walks flow
+    upstream toward root states.
+    """
+    deg_w = np.bincount(src, weights=w_ij, minlength=n)
+    deg_cnt = np.maximum(np.bincount(src, minlength=n), 1)
+    w_self = self_weight * (deg_w / deg_cnt)
+    idx_self = np.arange(n, dtype=np.int64)
+
+    vals = w_ij * np.exp(np.clip(c_ij / temperature, -20.0, 20.0))
+    t_raw = sp.csr_matrix(
+        (
+            np.concatenate([vals, w_self]),
+            (np.concatenate([src, idx_self]), np.concatenate([dst, idx_self])),
+        ),
+        shape=(n, n),
+    )
+    row_sum = np.asarray(t_raw.sum(axis=1)).ravel()
+    t_fwd = sp.diags(1.0 / np.maximum(row_sum, 1e-12)) @ t_raw
+
+    t_tr = t_fwd.T.tocsr()
+    col_sum = np.asarray(t_tr.sum(axis=1)).ravel()
+    t_bwd = sp.diags(1.0 / np.maximum(col_sum, 1e-12)) @ t_tr
+    return t_fwd.tocsr(), t_bwd.tocsr()
+
+
+def _damped_stationary(t_mat: sp.csr_matrix, *, teleport: float, max_iter: int = 200) -> np.ndarray:
+    """Damped stationary distribution (PageRank) of a row-stochastic Markov matrix."""
+    n = t_mat.shape[0]
+    p = np.full(n, 1.0 / n, dtype=np.float64)
+    for _ in range(max_iter):
+        p_next = (1.0 - teleport) * (p @ t_mat) + teleport / n
+        if np.abs(p_next - p).sum() < 1e-7:
+            return p_next
+        p = p_next
+    return p
+
+
+def _normalize_component(v: np.ndarray, *, robust: bool) -> np.ndarray:
+    """Map values onto ``[0, 1]`` using 0.5–99.5% clipping on large components."""
+    if len(v) < 2:
+        return np.full_like(v, 0.5)
+    lo, hi = np.quantile(v, [0.005, 0.995]) if robust and len(v) >= 200 else (v.min(), v.max())
+    span = float(hi - lo)
+    if span <= 1e-12:
+        return np.full_like(v, 0.5)
+    return np.clip((v - lo) / span, 0.0, 1.0)
+
+
+def _solve_hodge(
+    n: int,
+    src: np.ndarray,
+    dst: np.ndarray,
+    w_ij: np.ndarray,
+    omega_ij: np.ndarray,
+    *,
+    pin_roots: np.ndarray | None = None,
+) -> tuple[np.ndarray, float, int]:
+    """Weighted Helmholtz-Hodge scalar potential ``L phi = div(omega)`` per component."""
+    w_mat = sp.csr_matrix((w_ij, (src, dst)), shape=(n, n))
+    deg = np.asarray(w_mat.sum(axis=1)).ravel()
+    lap = sp.diags(deg) - w_mat
+    rhs = -np.bincount(src, weights=w_ij * omega_ij, minlength=n)
+
+    n_comp, comp_labels = connected_components(w_mat, directed=False)
+    phi = np.zeros(n, dtype=np.float64)
+
+    pin_mask = np.zeros(n, dtype=bool)
+    if pin_roots is not None and len(pin_roots) > 0:
+        pin_mask[pin_roots] = True
+
+    for comp in range(n_comp):
+        idx = np.flatnonzero(comp_labels == comp)
+        if len(idx) < 2:
+            continue
+        l_c = lap[idx][:, idx].tocsr()
+        b_c = rhs[idx] - rhs[idx].mean()
+        diag_reg = np.full(len(idx), 1e-8 * max(float(deg[idx].mean()), 1.0))
+        if pin_mask[idx].any():
+            diag_reg[pin_mask[idx]] += np.maximum(deg[idx[pin_mask[idx]]], 1.0)
+        l_reg = l_c + sp.diags(diag_reg)
+        precond = sp.diags(1.0 / np.maximum(l_reg.diagonal(), 1e-12))
+        sol, _ = spla.cg(l_reg, b_c, M=precond, rtol=1e-6, maxiter=2000)
+        if pin_mask[idx].any():
+            sol = sol - float(np.median(sol[pin_mask[idx]]))
+        else:
+            sol = sol - sol.mean()
+        phi[idx] = sol
+
+    grad_ij = phi[dst] - phi[src]
+    e_grad = float(np.sum(w_ij * grad_ij * grad_ij))
+    e_tot = float(np.sum(w_ij * omega_ij * omega_ij))
+    grad_frac = e_grad / max(e_tot, 1e-16)
+
+    comp_sizes = np.bincount(comp_labels)
+    main_comp = int(np.argmax(comp_sizes))
+    phi_norm = np.zeros(n, dtype=np.float64)
+    for comp in range(n_comp):
+        idx = np.flatnonzero(comp_labels == comp)
+        phi_norm[idx] = _normalize_component(phi[idx], robust=(comp == main_comp))
+    return phi_norm, grad_frac, int(n_comp)
+
+
+def _resolve_root_indices(
+    adata: AnnData,
+    root_cells: Sequence[int | str] | np.ndarray | None,
+    root_groupby: str | None,
+    root_group: str | Sequence[str] | None,
+) -> np.ndarray | None:
+    """Resolve optional user-specified root cells (by index, obs_name or obs group)."""
+    if root_cells is not None and (root_groupby is not None or root_group is not None):
+        raise ValueError("Pass either `root_cells` or `root_groupby`/`root_group`, not both.")
+    if (root_groupby is None) != (root_group is None):
+        raise ValueError("`root_groupby` and `root_group` must be supplied together.")
+    if root_groupby is not None:
+        if root_groupby not in adata.obs:
+            raise KeyError(f"adata.obs[{root_groupby!r}] not found.")
+        groups = [root_group] if isinstance(root_group, str) else list(root_group)
+        labels = adata.obs[root_groupby].astype(str)
+        idx = np.flatnonzero(labels.isin([str(g) for g in groups]).to_numpy())
+        if len(idx) == 0:
+            raise ValueError(f"No cells matched {groups!r} in adata.obs[{root_groupby!r}].")
+        return idx.astype(np.int64)
+    if root_cells is None:
+        return None
+
+    arr = np.asarray(root_cells)
+    if arr.dtype == bool:
+        if len(arr) != adata.n_obs:
+            raise ValueError("Boolean `root_cells` mask must match adata.n_obs.")
+        idx = np.flatnonzero(arr)
+    elif np.issubdtype(arr.dtype, np.integer):
+        idx = arr.astype(np.int64).ravel()
+        if len(idx) > 0 and ((idx < 0).any() or (idx >= adata.n_obs).any()):
+            raise IndexError("Integer `root_cells` out of range.")
+    else:
+        obs_lookup = {str(name): i for i, name in enumerate(adata.obs_names)}
+        missing = [str(c) for c in arr.ravel() if str(c) not in obs_lookup]
+        if missing:
+            raise KeyError(f"Unknown root cell names: {missing[:5]}")
+        idx = np.array([obs_lookup[str(c)] for c in arr.ravel()], dtype=np.int64)
+    if len(idx) == 0:
+        raise ValueError("`root_cells` selected zero cells.")
+    return np.unique(idx)
+
+
+def _scale_prob(p: np.ndarray) -> np.ndarray:
+    """Scale non-negative stationary weights onto ``[0, 1]`` using 99th-percentile clipping."""
+    hi = float(np.quantile(p, 0.99)) if len(p) >= 100 else float(p.max())
+    if hi <= 1e-16:
+        return np.zeros_like(p, dtype=np.float64)
+    return np.clip(p / hi, 0.0, 1.0)
+
+
+def pseudotime(
+    adata: AnnData,
+    *,
+    space: str = "program",
+    state_key: str | None = None,
+    velocity_key: str | None = None,
+    knn_rep: str | None = None,
+    n_neighbors: int = 30,
+    temperature: float = 0.2,
+    teleport: float = 0.02,
+    self_weight: float = 0.5,
+    root_cells: Sequence[int | str] | np.ndarray | None = None,
+    root_groupby: str | None = None,
+    root_group: str | Sequence[str] | None = None,
+    key_added: str = "lineagevi_pseudotime",
+    root_key: str = "root_prob",
+    terminal_key: str = "terminal_prob",
+    copy_transitions: bool = False,
+) -> pd.DataFrame:
+    """Native root/terminal state detection and Helmholtz-Hodge velocity pseudotime.
+
+    Combines expression/program manifold geometry with LineageVI's predicted
+    velocities without requiring scVelo or CellRank:
+
+    1. Builds a symmetrised local-scaling kNN graph across all cells (bridging
+       technical replicate batches calibrated with ``batch_key`` during
+       training).
+    2. Constructs a one-sided velocity-tilted Markov transition matrix
+       :math:`T_{\\mathrm{fwd}}(i \\to j) \\propto w_{ij}\\exp(c_{ij}/\\tau)`
+       with a scale-matched self-loop at :math:`c_{ii}=0` (preventing boundary
+       bounce-back at mature terminal states) and its incoming-flow reverse
+       :math:`T_{\\mathrm{bwd}} = \\mathrm{row\\_norm}(T_{\\mathrm{fwd}}^\\top)`.
+       Damped stationary distributions (PageRank) of :math:`T_{\\mathrm{bwd}}`
+       and :math:`T_{\\mathrm{fwd}}` identify root and terminal states across
+       all branches.
+    3. Solves the weighted Helmholtz-Hodge scalar potential
+       :math:`L\\phi = \\mathrm{div}(\\omega)` of the irreversible Markov edge
+       flow :math:`\\omega_{ij} = \\tfrac{1}{2}\\log(T_{\\mathrm{fwd}}(i\\to j)
+       / T_{\\mathrm{fwd}}(j\\to i))\\,d_{ij}`. Uses velocity globally on
+       every edge, handles multi-root and multi-branch atlases natively,
+       optionally pins user-supplied root cells near zero, and reports an exact
+       ``gradient_fraction`` diagnostic in ``[0, 1]`` that drops on disordered
+       steady-state populations.
+
+    Writes ``adata.obs[key_added]``, ``adata.obs[root_key]``,
+    ``adata.obs[terminal_key]`` and summary metadata in ``adata.uns[key_added]``.
+
+    Parameters
+    ----------
+    adata
+        Annotated data after :meth:`lineagevi.LineageVI.annotate`.
+    space
+        ``'program'`` (default: ``X_lineagevi`` and ``velocity_gp``) or
+        ``'gene'`` (standardised ``Ms`` and ``velocity``). Ignored when both
+        ``state_key`` and ``velocity_key`` are given explicitly.
+    state_key, velocity_key
+        Optional overrides for the state and velocity matrices (layer or
+        ``obsm`` keys).
+    knn_rep
+        Optional ``adata.obsm`` representation used to build the kNN graph.
+        Defaults to ``X_lineagevi`` in program space, and ``X_pca`` (first 50
+        PCs, when present) in gene space.
+    n_neighbors
+        Number of nearest neighbours (including self) for the manifold graph.
+    temperature
+        Softmax temperature :math:`\\tau > 0` for velocity tilting.
+    teleport
+        PageRank damping factor :math:`\\eta \\in (0, 1)` for root/terminal
+        stationary walks (preserves mass across all branches).
+    self_weight
+        Relative weight of the zero-alignment self-loop (``>= 0``).
+    root_cells
+        Optional explicit root cell indices, boolean mask, or ``obs_names`` to
+        pin near zero in the Helmholtz-Hodge solve.
+    root_groupby, root_group
+        Optional ``adata.obs`` column and label(s) defining known root cells to
+        pin near zero in the Helmholtz-Hodge solve.
+    key_added, root_key, terminal_key
+        Column names written to ``adata.obs`` (``key_added`` is also the key
+        written to ``adata.uns``).
+    copy_transitions
+        If ``True``, store ``T_fwd`` and ``T_bwd`` in ``adata.obsp`` as
+        ``'velocity_transitions'`` and ``'velocity_transitions_backward'``.
+
+    Returns
+    -------
+    DataFrame with columns ``[key_added, root_key, terminal_key]`` indexed by
+    ``adata.obs_names``.
+    """
+    if space not in _SPACES:
+        raise ValueError(f"space must be one of {_SPACES}.")
+    if adata.n_obs < 4:
+        raise ValueError("pseudotime requires at least 4 cells.")
+    if n_neighbors < 2:
+        raise ValueError("n_neighbors must be at least 2.")
+    if temperature <= 0:
+        raise ValueError("temperature must be strictly positive.")
+    if not (0.0 < teleport < 1.0):
+        raise ValueError("teleport must lie in (0, 1).")
+    if self_weight < 0:
+        raise ValueError("self_weight must be non-negative.")
+
+    if state_key is None:
+        state_key = "X_lineagevi" if space == "program" else "Ms"
+    if velocity_key is None:
+        velocity_key = "velocity_gp" if space == "program" else "velocity"
+
+    x_raw, _ = get_matrix(adata, state_key)
+    v_raw, _ = get_matrix(adata, velocity_key)
+    if x_raw.shape != v_raw.shape:
+        raise ValueError(
+            f"State {state_key!r} {x_raw.shape} and velocity {velocity_key!r} {v_raw.shape} "
+            "must have the same shape."
+        )
+
+    if space == "gene" and state_key in adata.layers:
+        scale = np.maximum(x_raw.std(axis=0), 1e-6)
+        x = x_raw / scale
+        v = v_raw / scale
+    else:
+        x = x_raw
+        v = v_raw
+
+    if knn_rep is not None:
+        if knn_rep not in adata.obsm:
+            raise KeyError(f"adata.obsm[{knn_rep!r}] not found.")
+        x_knn = np.asarray(adata.obsm[knn_rep], dtype=np.float64)
+    elif space == "gene" and "X_pca" in adata.obsm:
+        x_knn = np.asarray(adata.obsm["X_pca"][:, :50], dtype=np.float64)
+    else:
+        x_knn = x
+
+    user_roots = _resolve_root_indices(adata, root_cells, root_groupby, root_group)
+
+    n = adata.n_obs
+    src, dst, d_ij, w_ij = _build_knn_graph(x_knn, n_neighbors=n_neighbors)
+    c_ij = _edge_cosines(x, v, src, dst)
+    t_fwd, t_bwd = _velocity_transitions(
+        n, src, dst, w_ij, c_ij, temperature=temperature, self_weight=self_weight
+    )
+    p_root_raw = _damped_stationary(t_bwd, teleport=teleport)
+    p_term_raw = _damped_stationary(t_fwd, teleport=teleport)
+
+    t_ij = np.asarray(t_fwd[src, dst]).ravel()
+    t_ji = np.asarray(t_fwd[dst, src]).ravel()
+    f_log = 0.5 * np.log(np.maximum(t_ij, 1e-12) / np.maximum(t_ji, 1e-12))
+    omega_ij = f_log * d_ij
+
+    # Unpinned Hodge solve gives exact velocity-field gradient fraction and root/terminal prior.
+    phi_free, grad_frac, n_comp = _solve_hodge(n, src, dst, w_ij, omega_ij)
+
+    p_root_refined = p_root_raw * np.exp(-3.0 * phi_free)
+    p_term_refined = p_term_raw * np.exp(-3.0 * (1.0 - phi_free))
+    root_prob = _scale_prob(p_root_refined)
+    term_prob = _scale_prob(p_term_refined)
+
+    if user_roots is not None:
+        pt, _, _ = _solve_hodge(n, src, dst, w_ij, omega_ij, pin_roots=user_roots)
+    else:
+        pt = phi_free
+
+    k_top = max(1, min(20, int(np.ceil(0.01 * n))))
+    top_roots = np.argsort(-root_prob)[:k_top]
+    top_terms = np.argsort(-term_prob)[:k_top]
+
+    adata.obs[key_added] = pt
+    adata.obs[root_key] = root_prob
+    adata.obs[terminal_key] = term_prob
+    adata.uns[key_added] = {
+        "space": space,
+        "state_key": state_key,
+        "velocity_key": velocity_key,
+        "n_neighbors": int(n_neighbors),
+        "n_components": int(n_comp),
+        "gradient_fraction": float(grad_frac),
+        "mean_alignment": float(np.mean(np.abs(c_ij))),
+        "root_cells": [str(adata.obs_names[i]) for i in top_roots],
+        "terminal_cells": [str(adata.obs_names[i]) for i in top_terms],
+    }
+    if copy_transitions:
+        adata.obsp["velocity_transitions"] = t_fwd
+        adata.obsp["velocity_transitions_backward"] = t_bwd
+
+    return adata.obs[[key_added, root_key, terminal_key]].copy()

@@ -411,3 +411,111 @@ def test_preprocess_with_batch_key_keeps_graph_and_training_within_batch():
     assert np.isfinite(model.get_outputs()["velocity"]).all()
     with pytest.raises(KeyError, match="missing_batch"):
         lvi.LineageVI(raw, batch_key="missing_batch")
+
+
+def test_pseudotime_recovers_roots_terminals_and_ordering(adata, trained):
+    """Native Hodge pseudotime orders true trajectories, flips on reversed flow, and flags nulls."""
+    from scipy.stats import spearmanr
+
+    # Gene space with known analytic velocity
+    res = lvi.tl.pseudotime(
+        adata, space="gene", velocity_key="true_velocity", n_neighbors=15, copy_transitions=True
+    )
+    assert list(res.columns) == ["lineagevi_pseudotime", "root_prob", "terminal_prob"]
+    assert res["lineagevi_pseudotime"].between(0.0, 1.0).all()
+    assert res["root_prob"].between(0.0, 1.0).all()
+    assert res["terminal_prob"].between(0.0, 1.0).all()
+    assert spearmanr(res["lineagevi_pseudotime"], adata.obs["time"]).statistic > 0.9
+    assert (
+        res.loc[adata.obs["stage"] == "early", "root_prob"].mean()
+        > res.loc[adata.obs["stage"] == "end", "root_prob"].mean()
+    )
+    assert (
+        res.loc[adata.obs["stage"] == "end", "terminal_prob"].mean()
+        > res.loc[adata.obs["stage"] == "early", "terminal_prob"].mean()
+    )
+    meta = adata.uns["lineagevi_pseudotime"]
+    assert meta["gradient_fraction"] > 0.7
+    assert meta["n_components"] == 1
+    assert len(meta["root_cells"]) > 0 and len(meta["terminal_cells"]) > 0
+
+    # Transition matrices are row-stochastic
+    for obsp_key in ("velocity_transitions", "velocity_transitions_backward"):
+        t_mat = adata.obsp[obsp_key]
+        np.testing.assert_allclose(np.asarray(t_mat.sum(axis=1)).ravel(), 1.0, atol=1e-6)
+
+    # Reversing velocity flips pseudotime and swaps root/terminal enrichment
+    adata.layers["rev_velocity"] = -adata.layers["true_velocity"]
+    rev = lvi.tl.pseudotime(adata, space="gene", velocity_key="rev_velocity", n_neighbors=15)
+    assert spearmanr(rev["lineagevi_pseudotime"], adata.obs["time"]).statistic < -0.9
+    assert (
+        rev.loc[adata.obs["stage"] == "end", "root_prob"].mean()
+        > rev.loc[adata.obs["stage"] == "early", "root_prob"].mean()
+    )
+
+    # Random incoherent velocities produce a much lower Hodge gradient fraction
+    rng = np.random.default_rng(42)
+    adata.layers["noise_velocity"] = rng.normal(size=adata.shape).astype(np.float32)
+    lvi.tl.pseudotime(adata, space="gene", velocity_key="noise_velocity", n_neighbors=15)
+    assert adata.uns["lineagevi_pseudotime"]["gradient_fraction"] < 0.35
+
+    # Default program-space call on trained model plugs directly into pl.program_trends
+    import matplotlib
+
+    matplotlib.use("Agg")
+    prog_res = lvi.tl.pseudotime(trained.adata, n_neighbors=15)
+    assert np.isfinite(prog_res["lineagevi_pseudotime"]).all()
+    axes = lvi.pl.program_trends(trained.adata, ["program_0"])
+    assert axes.shape == (2, 1)
+
+
+def test_pseudotime_handles_branching_disconnected_components_and_root_overrides():
+    """Handles a Y-branch + disconnected island, DPT mode, pinned roots, and bad arguments."""
+    import anndata as ad
+    from scipy.stats import spearmanr
+
+    rng = np.random.default_rng(7)
+    # Stem (t in [0, 1]) splitting into branch A (+y) and branch B (-y) for t in [1, 2], plus island
+    t_stem = np.linspace(0.0, 1.0, 50)
+    t_a = np.linspace(1.05, 2.0, 45)
+    t_b = np.linspace(1.05, 2.0, 45)
+    x_stem = np.column_stack([t_stem, np.zeros_like(t_stem)])
+    x_a = np.column_stack([t_a, t_a - 1.0])
+    x_b = np.column_stack([t_b, -(t_b - 1.0)])
+    x_isl = np.column_stack([np.full(15, 20.0), np.linspace(0.0, 0.5, 15)])
+    x = np.vstack([x_stem, x_a, x_b, x_isl]) + rng.normal(scale=0.015, size=(155, 2))
+    v = np.vstack(
+        [
+            np.tile([1.0, 0.0], (50, 1)),
+            np.tile([1.0, 1.0], (45, 1)),
+            np.tile([1.0, -1.0], (45, 1)),
+            np.tile([0.0, 1.0], (15, 1)),
+        ]
+    )
+    t_true = np.concatenate([t_stem, t_a, t_b])
+    groups = ["root"] * 10 + ["stem"] * 40 + ["branch_a"] * 45 + ["branch_b"] * 45 + ["island"] * 15
+    toy = ad.AnnData(
+        X=np.zeros((155, 4), dtype=np.float32),
+        obs=pd.DataFrame({"group": groups}, index=[f"c{i}" for i in range(155)]),
+    )
+    toy.obsm["X_lineagevi"] = x.astype(np.float32)
+    toy.obsm["velocity_gp"] = v.astype(np.float32)
+
+    hodge = lvi.tl.pseudotime(toy, n_neighbors=12)
+    assert toy.uns["lineagevi_pseudotime"]["n_components"] == 2
+    assert spearmanr(hodge["lineagevi_pseudotime"].to_numpy()[:140], t_true).statistic > 0.95
+
+    pinned_grp = lvi.tl.pseudotime(toy, n_neighbors=12, root_groupby="group", root_group="root")
+    assert spearmanr(pinned_grp["lineagevi_pseudotime"].to_numpy()[:140], t_true).statistic > 0.95
+
+    pinned_cells = lvi.tl.pseudotime(toy, n_neighbors=12, root_cells=["c0", "c1", "c2"])
+    assert spearmanr(pinned_cells["lineagevi_pseudotime"].to_numpy()[:140], t_true).statistic > 0.95
+
+    with pytest.raises(ValueError, match="space"):
+        lvi.tl.pseudotime(toy, space="bad")
+    with pytest.raises(ValueError, match="not both"):
+        lvi.tl.pseudotime(toy, root_cells=[0], root_groupby="group", root_group="root")
+    with pytest.raises(KeyError, match="Unknown root cell"):
+        lvi.tl.pseudotime(toy, root_cells=["missing_cell"])
+    with pytest.raises(IndexError, match="out of range"):
+        lvi.tl.pseudotime(toy, root_cells=[999])
