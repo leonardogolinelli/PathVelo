@@ -94,6 +94,7 @@ def program_trends(
     programs: Sequence[str] | str,
     time_key: str = "lineagevi_pseudotime",
     *,
+    color: str | None = None,
     n_bins: int = 20,
     activity: str = "X_lineagevi",
     velocity: str = "velocity_gp",
@@ -101,7 +102,7 @@ def program_trends(
     """Activity and velocity of gene programs along (pseudo)time.
 
     One column per program: the top panel shows program activity, the bottom
-    panel program velocity, both as single cells (grey) and as the mean within
+    panel program velocity, both as single cells and as the mean within
     ``n_bins`` equal-sized time bins (line). Where activity rises the velocity
     should be positive, and negative where it falls.
 
@@ -112,6 +113,10 @@ def program_trends(
     time_key
         Column of ``adata.obs`` with a (pseudo)time, defaulting to
         ``'lineagevi_pseudotime'`` produced by :func:`lineagevi.tl.pseudotime`.
+    color
+        Optional column of ``adata.obs`` to colour cells by (categorical labels
+        or continuous values). Especially helpful on branching trajectories to
+        separate diverging fates along shared pseudotime.
     activity, velocity
         Keys of the two matrices to plot. The defaults are the program-level
         outputs of :meth:`lineagevi.LineageVI.annotate`; pass ``'Ms'`` and
@@ -125,19 +130,70 @@ def program_trends(
     names = feature_names(adata, activity)
     if missing := [p for p in programs if p not in names]:
         raise KeyError(f"Unknown programs: {missing}")
+    if color is not None and color not in adata.obs:
+        raise KeyError(f"adata.obs[{color!r}] not found.")
     columns = [names.index(p) for p in programs]
 
     time = adata.obs[time_key].to_numpy(dtype=float)
     cells = [get_matrix(adata, key)[0] for key in (activity, velocity)]
     centres, means = binned_means(adata, time_key, (activity, velocity), n_bins)
 
+    is_categorical = False
+    cat_codes: np.ndarray | None = None
+    cat_names: list[str] = []
+    cat_colors: list = []
+    cont_values: np.ndarray | None = None
+    if color is not None:
+        col_series = adata.obs[color]
+        if pd.api.types.is_numeric_dtype(col_series) and not isinstance(
+            col_series.dtype, pd.CategoricalDtype
+        ):
+            cont_values = col_series.to_numpy(dtype=float)
+        else:
+            is_categorical = True
+            groups = col_series.astype("category")
+            cat_names = [str(c) for c in groups.cat.categories]
+            cat_codes = groups.cat.codes.to_numpy()
+            uns_colors = adata.uns.get(f"{color}_colors")
+            if uns_colors is not None and len(uns_colors) >= len(cat_names):
+                cat_colors = list(uns_colors[: len(cat_names)])
+            else:
+                cmap = plt.get_cmap("tab10" if len(cat_names) <= 10 else "tab20")
+                cat_colors = [cmap(i % cmap.N) for i in range(len(cat_names))]
+
     fig, axes = plt.subplots(
-        2, len(programs), figsize=(3.2 * len(programs), 4.6), sharex=True, squeeze=False
+        2, len(programs), figsize=(3.2 * len(programs), 4.8), sharex=True, squeeze=False
     )
     for col, (name, j) in enumerate(zip(programs, columns, strict=True)):
         for row, label in enumerate(("activity", "velocity")):
             ax = axes[row, col]
-            ax.scatter(time, cells[row][:, j], s=3, color="0.8", linewidths=0, rasterized=True)
+            if color is None:
+                ax.scatter(time, cells[row][:, j], s=3, color="0.8", linewidths=0, rasterized=True)
+            elif is_categorical and cat_codes is not None:
+                for code, (cname, cval) in enumerate(zip(cat_names, cat_colors, strict=True)):
+                    members = cat_codes == code
+                    ax.scatter(
+                        time[members],
+                        cells[row][members, j],
+                        s=4,
+                        color=cval,
+                        alpha=0.5,
+                        linewidths=0,
+                        rasterized=True,
+                        label=cname if (row == 0 and col == 0) else None,
+                    )
+            else:
+                ax.scatter(
+                    time,
+                    cells[row][:, j],
+                    s=4,
+                    c=cont_values,
+                    cmap="viridis",
+                    alpha=0.6,
+                    linewidths=0,
+                    rasterized=True,
+                )
+            ax.plot(centres, means[row][:, j], color="white", linewidth=3.0, alpha=0.8)
             ax.plot(centres, means[row][:, j], color="#1f4e9c", linewidth=2)
             ax.spines[["top", "right"]].set_visible(False)
             if col == 0:
@@ -145,5 +201,18 @@ def program_trends(
         axes[1, col].axhline(0, color="0.4", linewidth=0.8, linestyle=":")
         axes[0, col].set_title(name if len(name) <= 36 else name[:33] + "...", fontsize=9)
         axes[1, col].set_xlabel(time_key)
-    fig.tight_layout()
+    if is_categorical and cat_names:
+        handles, labels = axes[0, 0].get_legend_handles_labels()
+        fig.legend(
+            handles,
+            labels,
+            loc="lower center",
+            ncol=min(len(cat_names), 8),
+            frameon=False,
+            fontsize=8,
+            markerscale=2.5,
+        )
+        fig.tight_layout(rect=(0.0, 0.08, 1.0, 1.0))
+    else:
+        fig.tight_layout()
     return axes

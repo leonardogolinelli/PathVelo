@@ -163,8 +163,17 @@ def test_program_trends_plot(trained):
     matplotlib.use("Agg")
     axes = lvi.pl.program_trends(trained.adata, ["program_0", "program_3"], "time")
     assert axes.shape == (2, 2)
+    axes_cat = lvi.pl.program_trends(
+        trained.adata, ["program_0", "program_3"], "time", color="stage"
+    )
+    assert axes_cat.shape == (2, 2)
+    assert len(axes_cat[0, 0].figure.legends) == 1
+    axes_num = lvi.pl.program_trends(trained.adata, "program_0", "time", color="time")
+    assert axes_num.shape == (2, 1)
     with pytest.raises(KeyError, match="Unknown programs"):
         lvi.pl.program_trends(trained.adata, "nope", "time")
+    with pytest.raises(KeyError, match="not found"):
+        lvi.pl.program_trends(trained.adata, "program_0", "time", color="missing_col")
 
 
 def test_simulated_velocities_are_the_time_derivatives_of_the_abundances():
