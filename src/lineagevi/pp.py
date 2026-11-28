@@ -1,16 +1,19 @@
 """Preprocessing: gene programs, neighbour graph and a full pipeline.
 
-Which gene programs to use is a modelling decision. The helpers here are meant
-to make it an informed one: :func:`list_enrichr_libraries` shows what is
-available, :func:`program_summary` and :func:`program_overlap` describe a
-collection once it is matched to a dataset, :func:`remove_redundant_programs`
-thins out near-duplicates, and :func:`shuffle_gene_programs` builds the control
-against which any collection should be compared.
+Which gene programs to use is a modelling decision. LineageVI ships three
+offline, commercial-safe (CC0 / CC BY 4.0) built-in collections
+(:func:`list_builtin_gene_sets`: ``"reactome"`` [default], ``"hallmark"``,
+and ``"go_bp"``) so you can run :func:`preprocess` without hunting for GMT
+files or relying on web APIs. The helpers here also support custom GMT files
+and Enrichr downloads (:func:`list_enrichr_libraries`), plus diagnostics and
+controls (:func:`program_summary`, :func:`program_overlap`,
+:func:`remove_redundant_programs`, and :func:`shuffle_gene_programs`).
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from importlib import resources
 from pathlib import Path
 
 import numpy as np
@@ -22,6 +25,12 @@ from ._utils import to_dense
 
 ENRICHR_URL = "https://maayanlab.cloud/Enrichr"
 
+BUILTIN_GENE_SETS: dict[str, str] = {
+    "reactome": "Reactome_Pathways_2024.gmt",
+    "hallmark": "MSigDB_Hallmark_2020.gmt",
+    "go_bp": "GO_Biological_Process_2025.gmt",
+}
+
 
 def read_gmt(path: str | Path) -> dict[str, list[str]]:
     """Read a GMT file (``name <tab> description <tab> gene ...``) into a dict."""
@@ -32,6 +41,48 @@ def read_gmt(path: str | Path) -> dict[str, list[str]]:
             if len(fields) < 3 or not fields[0]:
                 continue
             gene_sets[fields[0]] = [g for g in fields[2:] if g]
+    return gene_sets
+
+
+def list_builtin_gene_sets() -> list[str]:
+    """Return the names of the bundled offline gene-set panels.
+
+    Any returned name (``"reactome"``, ``"hallmark"``, ``"go_bp"``) can be
+    passed directly to :func:`preprocess`, :func:`add_gene_programs`, or
+    :func:`load_builtin_gene_sets` without internet access.
+    """
+    return list(BUILTIN_GENE_SETS)
+
+
+def load_builtin_gene_sets(name: str = "reactome") -> dict[str, list[str]]:
+    """Load one of LineageVI's bundled offline gene-set collections.
+
+    Parameters
+    ----------
+    name
+        One of :func:`list_builtin_gene_sets` (``"reactome"`` [default, CC0 1.0],
+        ``"hallmark"`` [MSigDB Hallmarks, CC BY 4.0], or ``"go_bp"`` [Gene
+        Ontology Biological Process, CC BY 4.0]).
+    """
+    key = name.strip().lower()
+    if key not in BUILTIN_GENE_SETS:
+        avail = ", ".join(repr(k) for k in BUILTIN_GENE_SETS)
+        raise ValueError(f"Unknown built-in gene set {name!r}; choose from {avail}.")
+    res = resources.files("lineagevi").joinpath("data", "gene_sets", BUILTIN_GENE_SETS[key])
+    with resources.as_file(res) as path:
+        return read_gmt(path)
+
+
+def _resolve_gene_sets(
+    gene_sets: Mapping[str, Iterable[str]] | str | Path,
+) -> Mapping[str, Iterable[str]]:
+    if isinstance(gene_sets, str):
+        key = gene_sets.strip().lower()
+        if key in BUILTIN_GENE_SETS and not Path(gene_sets).exists():
+            return load_builtin_gene_sets(key)
+        return read_gmt(gene_sets)
+    if isinstance(gene_sets, Path):
+        return read_gmt(gene_sets)
     return gene_sets
 
 
@@ -69,7 +120,7 @@ def download_enrichr_library(name: str, path: str | Path) -> Path:
 
 def add_gene_programs(
     adata: AnnData,
-    gene_sets: Mapping[str, Iterable[str]] | str | Path,
+    gene_sets: Mapping[str, Iterable[str]] | str | Path = "reactome",
     *,
     min_genes: int = 12,
     max_genes: int | None = None,
@@ -85,7 +136,10 @@ def add_gene_programs(
     adata
         Annotated data; modified in place.
     gene_sets
-        Mapping from program name to genes, or the path of a GMT file.
+        Built-in panel name (``"reactome"`` [default, CC0 1.0],
+        ``"hallmark"`` [CC BY 4.0], or ``"go_bp"`` [CC BY 4.0]; see
+        :func:`list_builtin_gene_sets`), path to a local GMT file, or a
+        mapping from program name to genes.
     min_genes, max_genes
         Keep programs with at least ``min_genes`` (and at most ``max_genes``)
         genes present in ``adata``.
@@ -108,8 +162,7 @@ def add_gene_programs(
     """
     if n_unannotated < 0:
         raise ValueError("n_unannotated must be non-negative.")
-    if isinstance(gene_sets, (str, Path)):
-        gene_sets = read_gmt(gene_sets)
+    gene_sets = _resolve_gene_sets(gene_sets)
 
     def norm(gene: str) -> str:
         return gene if case_sensitive else gene.upper()
@@ -496,7 +549,7 @@ def splicing_signal_quality(
 
 def preprocess(
     adata: AnnData,
-    gene_sets: Mapping[str, Iterable[str]] | str | Path,
+    gene_sets: Mapping[str, Iterable[str]] | str | Path = "reactome",
     *,
     mode: str = "splicing",
     n_top_genes: int = 2000,
@@ -548,7 +601,10 @@ def preprocess(
     Parameters
     ----------
     gene_sets
-        Mapping from program name to genes, or the path of a GMT file.
+        Built-in panel name (``"reactome"`` [default, CC0 1.0],
+        ``"hallmark"`` [CC BY 4.0], or ``"go_bp"`` [CC BY 4.0]; see
+        :func:`list_builtin_gene_sets`), path to a local GMT file, or a
+        mapping from program name to genes.
     mode
         ``'splicing'`` (default, ``unspliced``/``spliced``) or ``'labeling'``
         (``new``/``total`` metabolic-labelling counts).

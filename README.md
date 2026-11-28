@@ -187,14 +187,35 @@ zero starting rates, zero flips, zero labels):
 ```bash
 git clone https://github.com/leonardogolinelli/LineageVI.git
 cd LineageVI
-pip install -e .              # core package
+pip install -e .              # core package (includes offline gene-set panels)
 pip install -e ".[examples]"  # + scVelo for the stream plots in the examples
+```
+
+Or build a reproducible container image (CUDA or lightweight CPU):
+
+```bash
+docker build --target cuda -t lineagevi:cuda .   # PyTorch 2.5 + CUDA 12.1
+docker build --target cpu  -t lineagevi:cpu  .   # lightweight CPU-only image
 ```
 
 ## Quick start
 
-The package ships a small simulator with known ground truth, so this runs in a
-few seconds on a laptop without downloading anything:
+For real single-cell data with raw `unspliced`/`spliced` count layers, no
+external GMT download or web API is required — `lvi.pp.preprocess` defaults to
+the bundled offline `"reactome"` panel (Reactome Pathways 2024, CC0 1.0):
+
+```python
+import lineagevi as lvi
+
+lvi.pp.preprocess(adata)  # uses bundled offline "reactome" panel by default
+model = lvi.LineageVI(adata)
+model.fit()
+model.annotate()  # adds layers["velocity"], obsm["X_lineagevi"], obsm["velocity_gp"]
+lvi.tl.pseudotime(adata)  # native Markov roots/terminals + Helmholtz-Hodge pseudotime
+```
+
+The package also ships a small simulator with known ground truth, so this runs
+in a few seconds on a laptop without downloading anything:
 
 ```python
 import lineagevi as lvi
@@ -223,7 +244,7 @@ lvi.pl.program_trends(adata, ["program_1", "program_2"], color="stage")
 For **metabolic-labelling data** (`new`/`total` RNA layers, e.g. scEU-seq, scNT-seq, sci-fate):
 
 ```python
-lvi.pp.preprocess(adata, "gene_sets.gmt", mode="labeling", batch_key="Condition_Id")
+lvi.pp.preprocess(adata, mode="labeling", batch_key="Condition_Id")
 model = lvi.LineageVI(adata, mode="labeling", batch_key="Condition_Id", labeling_time_key="time")
 model.fit()
 model.annotate()
@@ -248,7 +269,8 @@ python examples/pancreas.py --out outputs/pancreas
 | `uns["terms"]` | program names (optional) |
 | `obsm["knn_indices"]` | indices of each cell's nearest neighbours |
 
-`lvi.pp.preprocess(adata, "gene_sets.gmt")` produces all of these from raw
+`lvi.pp.preprocess(adata)` (default `gene_sets="reactome"`, or pass `"hallmark"`,
+`"go_bp"`, a custom GMT path, or a dict) produces all of these from raw
 spliced/unspliced counts using shared `(u + s)` library-size normalisation and
 `n_neighbors=30` local smoothing, and keeps normalised `layers["unspliced"]`
 and `layers["spliced"]` so `lvi.pp.splicing_signal_quality` can weight genes
@@ -260,7 +282,7 @@ or pulse/chase conditions with different intron-capture efficiencies), pass
 splicing calibration stay strictly within each batch:
 
 ```python
-lvi.pp.preprocess(adata, "gene_sets.gmt", batch_key="sample")
+lvi.pp.preprocess(adata, batch_key="sample")
 model = lvi.LineageVI(adata, batch_key="sample")
 ```
 
@@ -268,12 +290,25 @@ Do **not** pass confounded developmental timepoints as `batch_key`.
 
 ## Choosing gene programs
 
-```python
-lvi.pp.list_enrichr_libraries()
-gmt = lvi.pp.download_enrichr_library("MSigDB_Hallmark_2020", "gene_sets/hallmark.gmt")
+LineageVI ships three compact, commercial-safe (CC0 1.0 / CC BY 4.0) offline
+gene-set panels directly inside the package (zero internet access required;
+human symbols match mouse genes automatically):
 
-lvi.pp.preprocess(adata, gmt, max_genes_per_program=300, max_program_overlap=0.5)
+- **`"reactome"`** *(default)* — Reactome Pathways 2024 (broad mechanistic pathway coverage; CC0 1.0 Public Domain, ~867 KB).
+- **`"hallmark"`** — MSigDB Hallmarks 2020 (50 core signalling/metabolic/developmental pathways; CC BY 4.0, ~44 KB).
+- **`"go_bp"`** — Gene Ontology Biological Process 2025 (comprehensive biological processes; CC BY 4.0, ~1.3 MB).
+
+You can also pass any local `.gmt` file, Python `dict[str, list[str]]`, or
+optionally fetch additional libraries from Enrichr:
+
+```python
+lvi.pp.list_builtin_gene_sets()  # ['reactome', 'hallmark', 'go_bp']
+lvi.pp.preprocess(adata, "hallmark", max_genes_per_program=300, max_program_overlap=0.5)
 lvi.pp.program_summary(adata)
+
+# Optional: download any additional library from Enrichr (when online)
+# lvi.pp.list_enrichr_libraries()
+# gmt = lvi.pp.download_enrichr_library("GO_Biological_Process_2023", "gene_sets/go_bp.gmt")
 
 lvi.pp.shuffle_gene_programs(adata)  # control: same structure, random membership
 control = lvi.LineageVI(adata, mask_key="mask_shuffled")
@@ -297,7 +332,7 @@ control = lvi.LineageVI(adata, mask_key="mask_shuffled")
 | --- | --- |
 | `lvi.LineageVI` | build, `fit`, `get_outputs`, `annotate`, `to_program_adata`, `program_weights`, `program_contributions`, `perturb_genes`, `perturb_programs`, `velocity_uncertainty`, `diagnostics`, `save` / `load` |
 | `lvi.convex_program_signs` | strictly convex 1-step joint (`Convex1S`) deterministic decoder sign rule |
-| `lvi.pp` | `preprocess` (shared `u+s` norm), `splicing_signal_quality`, `add_gene_programs`, `moments`, `neighbor_graph`, `knn_indices`, `read_gmt`, Enrichr & redundancy/shuffle controls |
+| `lvi.pp` | `preprocess` (shared `u+s` norm, default offline `"reactome"` panel), `list_builtin_gene_sets`, `load_builtin_gene_sets`, `splicing_signal_quality`, `add_gene_programs`, `moments`, `neighbor_graph`, `knn_indices`, `read_gmt`, Enrichr & redundancy/shuffle controls |
 | `lvi.tl` | `pseudotime` (native Markov roots/terminals + Helmholtz–Hodge pseudotime + `gradient_fraction` diagnostic), `differential` (one-vs-rest test on any layer or program matrix) |
 | `lvi.metrics` | `cross_boundary_correctness` (`score`, `reverse`, `net`), `steady_state_agreement`, `in_cluster_coherence`, `trend_consistency`, `velocity_agreement` |
 | `lvi.pl` | `phase_plane`, `program_trends`, `loss_curves` |

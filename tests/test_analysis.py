@@ -681,3 +681,66 @@ def test_pseudotime_cycle_and_backflow_diagnostics():
     meta_cyc = ad_cyc.uns["lineagevi_pseudotime"]
     assert meta_cyc["wrap_fraction"] > meta_lin["wrap_fraction"] + 0.02
     assert meta_cyc["gradient_fraction"] < 0.5
+
+
+def test_builtin_gene_sets_load_offline_and_drive_default_preprocess(tmp_path):
+    """Bundled offline panels load without network and drive default pp.preprocess."""
+    import anndata as ad
+
+    names = lvi.pp.list_builtin_gene_sets()
+    assert names == ["reactome", "hallmark", "go_bp"]
+
+    reactome = lvi.pp.load_builtin_gene_sets("reactome")
+    hallmark = lvi.pp.load_builtin_gene_sets("hallmark")
+    go_bp = lvi.pp.load_builtin_gene_sets("go_bp")
+    assert len(hallmark) == 50
+    assert len(reactome) > 500
+    assert len(go_bp) > 1000
+    assert all(len(v) > 0 for v in hallmark.values())
+
+    with pytest.raises(ValueError, match="Unknown built-in gene set"):
+        lvi.pp.load_builtin_gene_sets("does_not_exist")
+
+    # End-to-end default `lvi.pp.preprocess(raw)` with zero GMT argument uses bundled "reactome".
+    picked_genes = sorted({g for genes in list(reactome.values())[:10] for g in genes})[:80]
+    rng = np.random.default_rng(11)
+    n_cells, n_genes = 160, len(picked_genes)
+    u = rng.poisson(6.0, size=(n_cells, n_genes)).astype(np.float32) + 1.0
+    s = rng.poisson(10.0, size=(n_cells, n_genes)).astype(np.float32) + 1.0
+    raw = ad.AnnData(
+        X=np.zeros((n_cells, n_genes), dtype=np.float32),
+        var=pd.DataFrame(index=picked_genes),
+        layers={"unspliced": sp.csr_matrix(u), "spliced": sp.csr_matrix(s)},
+    )
+    # Default gene_sets="reactome" works completely offline
+    lvi.pp.preprocess(
+        raw,
+        n_top_genes=n_genes,
+        min_shared_counts=1,
+        min_genes_per_program=5,
+        n_pcs=8,
+        n_neighbors=12,
+        k=8,
+    )
+    assert len(raw.uns["terms"]) >= 1
+    assert raw.varm["mask"].shape == (raw.n_vars, len(raw.uns["terms"]))
+    assert "Mu" in raw.layers and "Ms" in raw.layers
+
+    # Named built-in panel ("go_bp") also resolves cleanly on mouse-case symbols
+    raw_mouse = ad.AnnData(
+        X=np.zeros((n_cells, n_genes), dtype=np.float32),
+        var=pd.DataFrame(index=[g.capitalize() for g in picked_genes]),
+        layers={"unspliced": sp.csr_matrix(u), "spliced": sp.csr_matrix(s)},
+    )
+    lvi.pp.add_gene_programs(raw_mouse, "go_bp", min_genes=5)
+    assert len(raw_mouse.uns["terms"]) >= 1
+
+    # Passing a Path object always reads the local file rather than a built-in alias
+    local_gmt = tmp_path / "hallmark"
+    local_gmt.write_text("CUSTOM_PROG\t\t" + "\t".join(picked_genes[:15]) + "\n")
+    raw_local = ad.AnnData(
+        X=np.zeros((20, n_genes), dtype=np.float32),
+        var=pd.DataFrame(index=picked_genes),
+    )
+    lvi.pp.add_gene_programs(raw_local, local_gmt, min_genes=5)
+    assert raw_local.uns["terms"] == ["CUSTOM_PROG"]

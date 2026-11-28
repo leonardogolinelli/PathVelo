@@ -9,12 +9,13 @@ dist/
 .venv/
 
 # data, models and results are never committed
-data/
+/data/
 outputs/
 figures/
 *.h5ad
 *.pt
 *.gmt
+!src/lineagevi/data/gene_sets/*.gmt
 
 # private working notes
 notes/

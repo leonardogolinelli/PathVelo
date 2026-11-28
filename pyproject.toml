@@ -34,6 +34,9 @@ version = { attr = "lineagevi.__version__" }
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+lineagevi = ["data/gene_sets/*.gmt", "data/gene_sets/ATTRIBUTION.md"]
+
 [tool.ruff]
 line-length = 100
 src = ["src", "tests"]
