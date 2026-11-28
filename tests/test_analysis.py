@@ -528,3 +528,156 @@ def test_pseudotime_handles_branching_disconnected_components_and_root_overrides
         lvi.tl.pseudotime(toy, root_cells=["missing_cell"])
     with pytest.raises(IndexError, match="out of range"):
         lvi.tl.pseudotime(toy, root_cells=[999])
+
+
+def test_unannotated_orphan_factors_preserve_hvgs_and_block_diagonal_mask():
+    """n_unannotated > 0 keeps orphan HVGs with block-diagonal SVD-signed residual factors."""
+    import anndata as ad
+
+    source = lvi.datasets.simulate(n_cells=200, n_genes=80, n_programs=4, seed=3)
+    rng = np.random.default_rng(3)
+    raw = ad.AnnData(
+        X=np.zeros(source.shape, dtype=np.float32),
+        obs=source.obs.copy(),
+        var=source.var.copy(),
+        layers={
+            "unspliced": sp.csr_matrix(rng.poisson(10 * source.layers["Mu"]).astype(np.float32)),
+            "spliced": sp.csr_matrix(rng.poisson(10 * source.layers["Ms"]).astype(np.float32)),
+        },
+    )
+    # Sparse GMT covering only 2 of the 4 programs (40 of 80 genes)
+    sparse_sets = {
+        f"set_{p}": list(source.var_names[source.varm["mask"][:, p] == 1]) for p in range(2)
+    }
+    lvi.pp.preprocess(
+        raw,
+        sparse_sets,
+        n_top_genes=70,
+        min_shared_counts=1,
+        min_genes_per_program=10,
+        n_unannotated=4,
+        n_pcs=10,
+        n_neighbors=15,
+        k=10,
+    )
+    n_ann = raw.uns["n_annotated_programs"]
+    mask = np.asarray(raw.varm["mask"])
+    assert n_ann == 2
+    assert mask.shape[1] == 6  # 2 annotated + 4 unannotated
+    assert raw.uns["terms"][-4:] == [f"unannotated_{i}" for i in range(4)]
+    # Strictly block-diagonal: no gene belongs to both an annotated and an unannotated program
+    ann_genes = mask[:, :n_ann].sum(axis=1) > 0
+    unann_genes = mask[:, n_ann:].sum(axis=1) > 0
+    assert unann_genes.sum() > 0
+    assert not np.any(ann_genes & unann_genes)
+
+    model = lvi.LineageVI(raw, n_hidden=16, device="cpu", seed=0)
+    # Trailing SVD columns should carry distinct sign vectors rather than identical copies
+    unann_signs = model.decoder_signs[unann_genes, n_ann:]
+    assert not np.allclose(unann_signs[:, 0], unann_signs[:, 1])
+    model.fit(epochs_vae=5, epochs_velocity=5)
+    model.annotate()
+    assert np.isfinite(raw.obsm["velocity_gp"]).all()
+
+
+def test_metabolic_labeling_mode_end_to_end(tmp_path):
+    """Metabolic-labelling mode trains on Mn/Mt without double-counting, fits pulse ODE,
+    recovers velocity direction, preserves exact program contributions, and round-trips save/load.
+    """
+    import anndata as ad
+    from scipy.stats import spearmanr
+
+    sim = lvi.datasets.simulate_labeling(n_cells=320, n_genes=60, n_programs=4, noise=0.01, seed=1)
+    model = lvi.LineageVI(
+        sim,
+        mode="labeling",
+        labeling_time_key="labeling_time",
+        n_hidden=32,
+        device="cpu",
+        seed=0,
+    )
+    model.fit(epochs_vae=30, epochs_velocity=40, batch_size=64, seed=0)
+    model.annotate()
+
+    # Velocity direction should strongly agree with ground-truth dr/dt
+    v_pred = sim.layers["velocity"]
+    v_true = sim.layers["true_velocity"]
+    cos = (v_pred * v_true).sum(1) / (
+        np.linalg.norm(v_pred, axis=1) * np.linalg.norm(v_true, axis=1) + 1e-12
+    )
+    assert float(np.median(cos)) > 0.7
+    assert np.allclose(sim.layers["velocity_u"], 0.0)
+
+    # Exact additive gene contributions hold in both pinv and jvp modes
+    contrib = model.program_contributions("program_0")
+    assert np.isclose(
+        contrib["contribution"].sum(), sim.obsm["velocity_gp"][:, 0].mean(), atol=1e-4
+    )
+
+    # Native pseudotime auto-detects Mt in gene space and orders latent time
+    pt_gene = lvi.tl.pseudotime(sim, space="gene", n_neighbors=15)
+    assert sim.uns["lineagevi_pseudotime"]["state_key"] == "Mt"
+    assert spearmanr(pt_gene["lineagevi_pseudotime"], sim.obs["time"]).statistic > 0.85
+
+    # Save/load round-trip reproduces identical outputs
+    ckpt = tmp_path / "labeling_model.pt"
+    model.save(ckpt)
+    loaded = lvi.LineageVI.load(ckpt, sim, device="cpu")
+    assert np.allclose(loaded.get_outputs()["velocity"], v_pred, atol=1e-5)
+
+    # Also test raw-count labeling preprocessing pipeline (`new`/`total` -> `Mn`/`Mt`)
+    rng = np.random.default_rng(2)
+    raw = ad.AnnData(
+        X=np.zeros(sim.shape, dtype=np.float32),
+        obs=sim.obs.copy(),
+        var=sim.var.copy(),
+        layers={
+            "new": sp.csr_matrix(rng.poisson(12 * sim.layers["Mn"]).astype(np.float32)),
+            "total": sp.csr_matrix(rng.poisson(12 * sim.layers["Mt"]).astype(np.float32)),
+        },
+    )
+    gene_sets = {f"set_{p}": list(sim.var_names[sim.varm["mask"][:, p] == 1]) for p in range(4)}
+    lvi.pp.preprocess(
+        raw,
+        gene_sets,
+        mode="labeling",
+        n_top_genes=60,
+        min_shared_counts=1,
+        min_genes_per_program=8,
+        n_pcs=10,
+        n_neighbors=15,
+        k=10,
+    )
+    assert "Mn" in raw.layers and "Mt" in raw.layers
+    m2 = lvi.LineageVI(raw, mode="labeling", n_hidden=16, device="cpu")
+    m2.fit(epochs_vae=3, epochs_velocity=3)
+    assert np.isfinite(m2.get_outputs()["velocity"]).all()
+
+
+def test_pseudotime_cycle_and_backflow_diagnostics():
+    """wrap_fraction and backflow_fraction separate directed cycles from trees."""
+    import anndata as ad
+
+    # Linear trajectory (tree)
+    t = np.linspace(0.0, 2.0, 120)
+    x_lin = np.column_stack([t, np.zeros_like(t)])
+    v_lin = np.tile([1.0, 0.0], (120, 1))
+    ad_lin = ad.AnnData(X=np.zeros((120, 2), dtype=np.float32))
+    ad_lin.obsm["X_lineagevi"] = x_lin.astype(np.float32)
+    ad_lin.obsm["velocity_gp"] = v_lin.astype(np.float32)
+    lvi.tl.pseudotime(ad_lin, n_neighbors=12)
+    meta_lin = ad_lin.uns["lineagevi_pseudotime"]
+    assert meta_lin["wrap_fraction"] < 0.01
+    assert meta_lin["backflow_fraction"] < 0.05
+
+    # Closed 2D unit circle with tangential counterclockwise velocity
+    theta = np.linspace(0.0, 2.0 * np.pi, 160, endpoint=False)
+    x_cyc = np.column_stack([np.cos(theta), np.sin(theta)])
+    v_cyc = np.column_stack([-np.sin(theta), np.cos(theta)])
+    ad_cyc = ad.AnnData(X=np.zeros((160, 2), dtype=np.float32))
+    ad_cyc.obsm["X_lineagevi"] = x_cyc.astype(np.float32)
+    ad_cyc.obsm["velocity_gp"] = v_cyc.astype(np.float32)
+    lvi.tl.pseudotime(ad_cyc, n_neighbors=12)
+    meta_cyc = ad_cyc.uns["lineagevi_pseudotime"]
+    assert meta_cyc["wrap_fraction"] > meta_lin["wrap_fraction"] + 0.02
+    assert meta_cyc["gradient_fraction"] < 0.5

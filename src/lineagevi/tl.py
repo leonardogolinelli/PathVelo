@@ -406,7 +406,10 @@ def pseudotime(
         raise ValueError("self_weight must be non-negative.")
 
     if state_key is None:
-        state_key = "X_lineagevi" if space == "program" else "Ms"
+        if space == "program":
+            state_key = "X_lineagevi"
+        else:
+            state_key = "Ms" if "Ms" in adata.layers else "Mt"
     if velocity_key is None:
         velocity_key = "velocity_gp" if space == "program" else "velocity"
 
@@ -468,6 +471,14 @@ def pseudotime(
     top_roots = np.argsort(-root_prob)[:k_top]
     top_terms = np.argsort(-term_prob)[:k_top]
 
+    # Topological backflow & wrap-seam diagnostics (distinguish closed cycles & nulls from trees).
+    dphi = phi_free[dst] - phi_free[src]
+    pos_flow = float(np.sum(t_ij[dphi > 0] * dphi[dphi > 0]))
+    neg_flow = float(np.sum(t_ij[dphi < 0] * (-dphi[dphi < 0])))
+    backflow_frac = neg_flow / max(pos_flow + neg_flow, 1e-12)
+    span = max(float(np.percentile(phi_free, 99) - np.percentile(phi_free, 1)), 1e-12)
+    wrap_frac = float(np.mean((dphi / span) < -0.15))
+
     adata.obs[key_added] = pt
     adata.obs[root_key] = root_prob
     adata.obs[terminal_key] = term_prob
@@ -478,6 +489,8 @@ def pseudotime(
         "n_neighbors": int(n_neighbors),
         "n_components": int(n_comp),
         "gradient_fraction": float(grad_frac),
+        "backflow_fraction": float(backflow_frac),
+        "wrap_fraction": float(wrap_frac),
         "mean_alignment": float(np.mean(np.abs(c_ij))),
         "root_cells": [str(adata.obs_names[i]) for i in top_roots],
         "terminal_cells": [str(adata.obs_names[i]) for i in top_terms],

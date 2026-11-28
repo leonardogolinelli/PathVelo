@@ -20,6 +20,7 @@ import torch.nn.functional as F
 from .module import (
     LineageVIModule,
     kl_divergence,
+    labeling_directed_loss,
     splicing_directed_loss,
     splicing_directed_targets,
 )
@@ -29,13 +30,14 @@ from .module import (
 class TrainingData:
     """Tensors needed for training, all on the same device."""
 
-    unspliced: torch.Tensor  #: (n_cells, n_genes)
-    spliced: torch.Tensor  #: (n_cells, n_genes)
+    unspliced: torch.Tensor  #: (n_cells, n_genes) unspliced (splicing) or new RNA (labeling)
+    spliced: torch.Tensor  #: (n_cells, n_genes) spliced (splicing) or total RNA (labeling)
     neighbors: torch.Tensor  #: (n_cells, k) indices of nearest neighbours, self excluded
     cluster: torch.Tensor | None = None  #: (n_cells,) cluster index per cell
     gene_quality: torch.Tensor | None = None  #: (n_genes,) signal-to-noise weight in [0, 1]
     batch: torch.Tensor | None = None  #: (n_cells,) replicate batch index per cell
     connectivities: sp.spmatrix | None = None  #: (n_cells, n_cells) graph for diffused k_{ij,g}
+    labeling_time: torch.Tensor | None = None  #: (n_cells,) normalised pulse duration (labeling)
 
     @property
     def n_cells(self) -> int:
@@ -95,6 +97,8 @@ def train_vae(
     _set_trainable(module.decoder, True)
     _set_trainable(module.rate_decoder, False)
     _set_trainable(module.cluster_embedding, False)
+    if module.logit_capture is not None:
+        module.logit_capture.requires_grad_(False)
     params = [*module.encoder.parameters(), *module.decoder.parameters()]
     optimizer = torch.optim.Adam(params, lr=lr)
 
@@ -102,7 +106,8 @@ def train_vae(
         u, s = data.unspliced[idx], data.spliced[idx]
         mean, logvar = module.encode(u, s)
         z = module.sample(mean, logvar, noise_generator)
-        reconstruction = F.mse_loss(module.decode(z), (u + s) / module.gene_scale)
+        target = module.total_expression(u, s) / module.gene_scale
+        reconstruction = F.mse_loss(module.decode(z), target)
         kl = kl_divergence(mean, logvar)
         # Averaging the squared error over genes divides a unit-variance Gaussian log-likelihood
         # by n_genes / 2, so the KL term gets the same factor: kl_weight = 1 is a standard VAE.
@@ -177,6 +182,9 @@ def train_velocity(
     params = list(module.rate_decoder.parameters())
     if module.cluster_embedding is not None:
         params += list(module.cluster_embedding.parameters())
+    if module.logit_capture is not None:
+        module.logit_capture.requires_grad_(True)
+        params.append(module.logit_capture)
     optimizer = torch.optim.Adam(params, lr=lr)
 
     neighbors = data.neighbors[:, :k_use]
@@ -197,17 +205,37 @@ def train_velocity(
         with torch.no_grad():
             z = module.sample(*module.encode(u, s), noise_generator)
         v = module.velocity(u, s, z, data.cluster_of(idx))
-        loss, gene_loss, reg = splicing_directed_loss(
-            v.unspliced,
-            v.spliced,
-            du_target[idx],
-            ds_target[idx],
-            module.u_scale,
-            module.s_scale,
-            v.beta,
-            v.gamma,
-            rate_reg=rate_reg,
-        )
+        if module.mode == "labeling":
+            tl = None if data.labeling_time is None else data.labeling_time[idx]
+            valid = None if tl is None else (tl > 0)
+            n_hat = (
+                module.predicted_new(v.alpha, v.gamma, tl)
+                if tl is not None and valid is not None and bool(valid.any())
+                else None
+            )
+            loss, gene_loss, reg = labeling_directed_loss(
+                v.spliced,
+                ds_target[idx],
+                module.s_scale,
+                v.gamma,
+                n_obs=u,
+                n_hat=n_hat,
+                n_scale=module.u_scale,
+                valid_pulse=valid,
+                rate_reg=rate_reg,
+            )
+        else:
+            loss, gene_loss, reg = splicing_directed_loss(
+                v.unspliced,
+                v.spliced,
+                du_target[idx],
+                ds_target[idx],
+                module.u_scale,
+                module.s_scale,
+                v.beta,
+                v.gamma,
+                rate_reg=rate_reg,
+            )
         return loss, {
             "loss": loss.item(),
             "gene_loss": gene_loss.item(),

@@ -18,6 +18,7 @@ from .module import LineageVIModule
 
 _DECODER_SIGN_MODES = ("convex", "positive", "free")
 _PROGRAM_PROJECTIONS = ("pinv", "jvp", "dual")
+_KINETIC_MODES = ("splicing", "labeling")
 
 #: Model outputs that are averaged over posterior samples when ``n_samples > 0``.
 _SAMPLED_OUTPUTS = (
@@ -49,31 +50,35 @@ def steady_state_rates(
 
 
 def convex_program_signs(
-    expression: np.ndarray, mask: np.ndarray, ridge: float = 0.10
+    expression: np.ndarray,
+    mask: np.ndarray,
+    ridge: float = 0.10,
+    *,
+    n_annotated: int | None = None,
 ) -> np.ndarray:
     """Deterministic, globally unique ``+1 / -1`` decoder weight signs from expression.
 
-    Implements the Strictly Convex 1-Step Joint (``Convex1S``) sign rule:
+    Implements the Strictly Convex 1-Step Joint (``Convex1S``) sign rule on
+    annotated programs, plus orthogonal top-``r`` SVD signs on any trailing
+    block-diagonal unannotated residual factors (``n_annotated < n_programs``):
 
     1. Standardise every gene in ``expression`` to zero mean and unit variance.
-    2. For each program ``k``, compute the first principal component of its
-       member genes via exact eigendecomposition of the member covariance
+    2. For each annotated program ``k``, compute the first principal component
+       of its member genes via exact eigendecomposition of the member covariance
        matrix, oriented canonically so the loading sum is non-negative, and
        standardise the resulting program score ``A0[:, k]``.
     3. Holding ``A0`` fixed, solve one strictly convex ridge regression per
-       gene ``g`` over only the programs ``p(g)`` that contain ``g``:
+       gene ``g`` over only the annotated programs ``p(g)`` that contain ``g``:
 
        .. math::
            w_{g,p(g)} = \\left(A_{0,p(g)}^\\top A_{0,p(g)} + \\lambda N I\\right)^{-1}
                         A_{0,p(g)}^\\top Z_{:,g}
 
        and take ``sign(w_{g,k})`` (mapping exact zero to ``+1``).
-
-    Unlike iterated alternating least squares (which is non-convex and
-    sensitive to initialisation, ridge and smoothing), this two-step rule has a
-    unique closed-form global optimum and stays stable under cell subsampling
-    and smoothing while capturing both positively and negatively associated
-    member genes across overlapping programs.
+    4. If ``n_annotated`` is smaller than ``n_programs``, assign the signs of
+       the trailing ``r = n_programs - n_annotated`` unannotated factors from
+       the canonically oriented top-``r`` right singular vectors of the
+       standardised orphan-gene block.
 
     Returns
     -------
@@ -86,38 +91,56 @@ def convex_program_signs(
     binary = np.asarray(mask, dtype=bool)
     n_cells, n_genes = x.shape
     n_programs = binary.shape[1]
+    n_ann = n_programs if n_annotated is None else int(n_annotated)
+    if not (0 <= n_ann <= n_programs):
+        raise ValueError("n_annotated must lie in [0, n_programs].")
 
     std = x.std(axis=0)
     z = (x - x.mean(axis=0)) / np.where(std > 1e-9, std, 1.0)
-
-    activities = np.zeros((n_cells, n_programs), dtype=np.float64)
-    for k in range(n_programs):
-        members = np.flatnonzero(binary[:, k])
-        if len(members) == 0:
-            continue
-        if len(members) == 1:
-            score = z[:, members[0]].copy()
-        else:
-            sub = z[:, members]
-            _, vecs = np.linalg.eigh((sub.T @ sub) / n_cells)
-            v1 = vecs[:, -1]
-            if v1.sum() < 0:
-                v1 = -v1
-            score = sub @ v1
-        s_std = score.std()
-        activities[:, k] = (score - score.mean()) / (s_std if s_std > 1e-9 else 1.0)
-
-    ata = activities.T @ activities
-    atz = activities.T @ z
     signs = np.ones((n_genes, n_programs), dtype=np.float32)
-    penalty = ridge * n_cells
-    for g in range(n_genes):
-        progs = np.flatnonzero(binary[g])
-        if len(progs) == 0:
-            continue
-        gram = ata[np.ix_(progs, progs)] + penalty * np.eye(len(progs))
-        weights = np.linalg.solve(gram, atz[progs, g])
-        signs[g, progs] = np.where(weights >= 0, 1.0, -1.0).astype(np.float32)
+
+    if n_ann > 0:
+        bin_ann = binary[:, :n_ann]
+        activities = np.zeros((n_cells, n_ann), dtype=np.float64)
+        for k in range(n_ann):
+            members = np.flatnonzero(bin_ann[:, k])
+            if len(members) == 0:
+                continue
+            if len(members) == 1:
+                score = z[:, members[0]].copy()
+            else:
+                sub = z[:, members]
+                _, vecs = np.linalg.eigh((sub.T @ sub) / n_cells)
+                v1 = vecs[:, -1]
+                if v1.sum() < 0:
+                    v1 = -v1
+                score = sub @ v1
+            s_std = score.std()
+            activities[:, k] = (score - score.mean()) / (s_std if s_std > 1e-9 else 1.0)
+
+        ata = activities.T @ activities
+        atz = activities.T @ z
+        penalty = ridge * n_cells
+        for g in range(n_genes):
+            progs = np.flatnonzero(bin_ann[g])
+            if len(progs) == 0:
+                continue
+            gram = ata[np.ix_(progs, progs)] + penalty * np.eye(len(progs))
+            weights = np.linalg.solve(gram, atz[progs, g])
+            signs[g, progs] = np.where(weights >= 0, 1.0, -1.0).astype(np.float32)
+
+    r_unann = n_programs - n_ann
+    if r_unann > 0:
+        orphans = binary[:, n_ann:].any(axis=1)
+        if np.any(orphans):
+            zo = z[:, orphans]
+            _, _, vt = np.linalg.svd(zo, full_matrices=False)
+            n_svd = min(r_unann, vt.shape[0])
+            v = vt[:n_svd].T.copy()
+            for k in range(n_svd):
+                if v[:, k].sum() < 0:
+                    v[:, k] = -v[:, k]
+            signs[orphans, n_ann : n_ann + n_svd] = np.where(v >= 0, 1.0, -1.0).astype(np.float32)
     return signs
 
 
@@ -244,14 +267,16 @@ class LineageVI:
         self,
         adata: AnnData,
         *,
+        mode: str = "splicing",
         n_hidden: int = 128,
         n_layers: int = 1,
         dropout: float = 0.0,
         cluster_key: str | None = None,
         cluster_embedding_dim: int = 32,
         batch_key: str | None = None,
-        unspliced_layer: str = "Mu",
-        spliced_layer: str = "Ms",
+        labeling_time_key: str | None = None,
+        unspliced_layer: str | None = None,
+        spliced_layer: str | None = None,
         mask_key: str = "mask",
         program_names_key: str = "terms",
         neighbors_key: str = "knn_indices",
@@ -264,6 +289,8 @@ class LineageVI:
         seed: int = 0,
         device: str | torch.device | None = None,
     ):
+        if mode not in _KINETIC_MODES:
+            raise ValueError(f"mode must be one of {_KINETIC_MODES}.")
         if decoder_signs not in _DECODER_SIGN_MODES:
             raise ValueError(f"decoder_signs must be one of {_DECODER_SIGN_MODES}.")
         if program_projection not in _PROGRAM_PROJECTIONS:
@@ -272,6 +299,16 @@ class LineageVI:
             raise ValueError("degradation must be 'gene' or 'cell'.")
         if batch_key is not None and batch_key not in adata.obs:
             raise KeyError(f"adata.obs[{batch_key!r}] not found.")
+        if labeling_time_key is not None:
+            if mode != "labeling":
+                raise ValueError("labeling_time_key can only be used with mode='labeling'.")
+            if labeling_time_key not in adata.obs:
+                raise KeyError(f"adata.obs[{labeling_time_key!r}] not found.")
+
+        if unspliced_layer is None:
+            unspliced_layer = "Mu" if mode == "splicing" else "Mn"
+        if spliced_layer is None:
+            spliced_layer = "Ms" if mode == "splicing" else "Mt"
         for layer in (unspliced_layer, spliced_layer):
             if layer not in adata.layers:
                 raise KeyError(f"adata.layers[{layer!r}] not found.")
@@ -290,7 +327,7 @@ class LineageVI:
         if (n_orphans := int((mask.sum(axis=1) == 0).sum())) > 0:
             warnings.warn(
                 f"{n_orphans} genes belong to no program and can only be reconstructed by a "
-                "constant; consider removing them.",
+                "constant; consider removing them or passing n_unannotated > 0.",
                 stacklevel=2,
             )
 
@@ -305,15 +342,28 @@ class LineageVI:
         )
         u = to_dense(adata.layers[unspliced_layer])
         s = to_dense(adata.layers[spliced_layer])
-        total = u + s
+        total = u + s if mode == "splicing" else s
         scale = total.std(axis=0) if scale_genes else np.ones(adata.n_vars)
         scale = np.where(scale > 0, scale, 1.0).astype(np.float32)
         u_scale = np.where((u_std := u.std(axis=0)) > 0, u_std, 1.0).astype(np.float32)
         s_scale = np.where((s_std := s.std(axis=0)) > 0, s_std, 1.0).astype(np.float32)
 
+        time_scale = 1.0
+        if labeling_time_key is not None:
+            t_raw = pd.to_numeric(adata.obs[labeling_time_key], errors="coerce").to_numpy(float)
+            pos = t_raw[np.isfinite(t_raw) & (t_raw > 0)]
+            if len(pos) > 0:
+                time_scale = float(np.median(pos))
+
+        n_annotated = adata.uns.get("n_annotated_programs")
+        if n_annotated is not None:
+            n_annotated = int(n_annotated)
+            if not (0 <= n_annotated <= mask.shape[1]):
+                n_annotated = None
+
         if decoder_signs == "convex":
             sign_tensor: torch.Tensor | None = torch.from_numpy(
-                convex_program_signs(total, mask, ridge=sign_ridge)
+                convex_program_signs(total, mask, ridge=sign_ridge, n_annotated=n_annotated)
             )
             positive_decoder = True
         elif decoder_signs == "positive":
@@ -328,12 +378,14 @@ class LineageVI:
             self.cluster_categories = sorted(adata.obs[cluster_key].astype(str).unique())
 
         self._hparams = dict(
+            mode=mode,
             n_hidden=n_hidden,
             n_layers=n_layers,
             dropout=dropout,
             cluster_key=cluster_key,
             cluster_embedding_dim=cluster_embedding_dim,
             batch_key=batch_key,
+            labeling_time_key=labeling_time_key,
             unspliced_layer=unspliced_layer,
             spliced_layer=spliced_layer,
             mask_key=mask_key,
@@ -363,6 +415,8 @@ class LineageVI:
             program_projection=program_projection,
             projection_ridge=projection_ridge,
             degradation=degradation,
+            mode=mode,
+            time_scale=time_scale,
         ).to(self.device)
         self.module.eval()
         self.history = pd.DataFrame()
@@ -479,12 +533,23 @@ class LineageVI:
         if batch_key is not None:
             codes = pd.Categorical(self.adata.obs[batch_key].astype(str)).codes.astype(np.int64)
             batch_t = torch.from_numpy(codes).to(self.device)
+        raw_first = "unspliced" if self.module.mode == "splicing" else "new"
+        raw_second = "spliced" if self.module.mode == "splicing" else "total"
         quality = pp.splicing_signal_quality(
             self.adata,
+            raw_unspliced_layer=raw_first,
+            raw_spliced_layer=raw_second,
             unspliced_layer=self._hparams["unspliced_layer"],
             spliced_layer=self._hparams["spliced_layer"],
             batch_key=batch_key,
         )
+        labeling_time_t: torch.Tensor | None = None
+        if (lt_key := self._hparams["labeling_time_key"]) is not None:
+            t_raw = pd.to_numeric(self.adata.obs[lt_key], errors="coerce").to_numpy(float)
+            t_norm = np.where(np.isfinite(t_raw) & (t_raw > 0), t_raw, 0.0) / float(
+                self.module.time_scale.item()
+            )
+            labeling_time_t = torch.from_numpy(t_norm.astype(np.float32)).to(self.device)
         data = training.TrainingData(
             unspliced=torch.from_numpy(u).to(self.device),
             spliced=torch.from_numpy(s).to(self.device),
@@ -493,6 +558,7 @@ class LineageVI:
             gene_quality=torch.from_numpy(quality).to(self.device),
             batch=batch_t,
             connectivities=self.adata.obsp.get("connectivities"),
+            labeling_time=labeling_time_t,
         )
         history = training.fit(
             self.module,
@@ -679,10 +745,11 @@ class LineageVI:
 
         if self.module.program_projection == "jvp":
             u_np, s_np, _ = self._arrays(self.adata)
+            tot_np = u_np[cells] + s_np[cells] if self.module.mode == "splicing" else s_np[cells]
             with torch.enable_grad():
-                x_sc = torch.from_numpy(
-                    ((u_np[cells] + s_np[cells]) / self.gene_scale).astype(np.float32)
-                ).to(self.device)
+                x_sc = torch.from_numpy((tot_np / self.gene_scale).astype(np.float32)).to(
+                    self.device
+                )
                 x_sc.requires_grad_(True)
                 z_col = self.module.encoder(x_sc)[0][:, column].sum()
                 grad = torch.autograd.grad(z_col, x_sc)[0].detach().cpu().numpy()
@@ -819,7 +886,7 @@ class LineageVI:
 
         out = self.get_outputs()
         u, s, _ = self._arrays(self.adata)
-        total = u + s
+        total = u + s if self.module.mode == "splicing" else s
         r2 = 1 - ((out["reconstruction"] - total) ** 2).mean(0) / np.maximum(total.var(0), 1e-12)
         report: dict[str, float] = {
             "n_cells": self.adata.n_obs,
@@ -890,12 +957,16 @@ class LineageVI:
             raw_hparams.setdefault("decoder_signs", "positive" if pos else "free")
         raw_hparams.setdefault("degradation", "cell")
         raw_hparams.setdefault("program_projection", "dual")
+        raw_hparams.setdefault("mode", "splicing")
+        raw_hparams.setdefault("labeling_time_key", None)
         if "decoder.signs" not in state:
             state["decoder.signs"] = torch.ones_like(state["decoder.mask"])
         if "u_scale" not in state:
             state["u_scale"] = torch.ones_like(state["gene_scale"])
         if "s_scale" not in state:
             state["s_scale"] = torch.ones_like(state["gene_scale"])
+        if "time_scale" not in state:
+            state["time_scale"] = torch.tensor(1.0, dtype=torch.float32)
 
         model = cls(adata, device=device, **raw_hparams)
         model.module.load_state_dict(state)
@@ -948,14 +1019,18 @@ class LineageVI:
     ) -> dict[str, torch.Tensor]:
         """Everything downstream of a latent state ``z`` for cells with abundances ``u, s``."""
         v = self.module.velocity(u, s, z, cluster)
+        inv_t = 1.0 / self.module.time_scale
+        x_tot = self.module.total_expression(u, s)
+        vs = v.spliced * inv_t
+        vu = v.unspliced * inv_t
         return {
             "reconstruction": self.module.decode(z) * self.module.gene_scale,
-            "velocity": v.spliced,
-            "velocity_u": v.unspliced,
-            "velocity_gp": self.module.project_to_programs(v.unspliced + v.spliced, x=u + s),
-            "alpha": v.alpha,
-            "beta": v.beta,
-            "gamma": v.gamma,
+            "velocity": vs,
+            "velocity_u": vu,
+            "velocity_gp": self.module.project_to_programs(vu + vs, x=x_tot),
+            "alpha": v.alpha * inv_t,
+            "beta": v.beta * inv_t if self.module.mode == "splicing" else v.beta,
+            "gamma": v.gamma * inv_t,
         }
 
     def _arrays(self, adata: AnnData) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:

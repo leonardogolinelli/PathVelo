@@ -222,23 +222,31 @@ class LineageVIModule(nn.Module):
         program_projection: str = "pinv",
         projection_ridge: float = 0.1,
         degradation: str = "cell",
+        mode: str = "splicing",
+        time_scale: float = 1.0,
     ):
         super().__init__()
         if program_projection not in ("pinv", "jvp", "dual"):
             raise ValueError("program_projection must be 'pinv', 'jvp' or 'dual'.")
         if projection_ridge <= 0:
             raise ValueError("projection_ridge must be strictly positive.")
+        if mode not in ("splicing", "labeling"):
+            raise ValueError("mode must be 'splicing' or 'labeling'.")
+        if time_scale <= 0:
+            raise ValueError("time_scale must be strictly positive.")
         n_genes, n_latent = mask.shape
         self.n_genes = n_genes
         self.n_latent = n_latent
         self.program_projection = program_projection
         self.projection_ridge = projection_ridge
+        self.mode = mode
         scale = torch.ones(n_genes) if gene_scale is None else gene_scale.to(torch.float32)
         u_sc = torch.ones(n_genes) if u_scale is None else u_scale.to(torch.float32)
         s_sc = torch.ones(n_genes) if s_scale is None else s_scale.to(torch.float32)
         self.register_buffer("gene_scale", scale)
         self.register_buffer("u_scale", u_sc.clamp_min(1e-6))
         self.register_buffer("s_scale", s_sc.clamp_min(1e-6))
+        self.register_buffer("time_scale", torch.tensor(float(time_scale), dtype=torch.float32))
 
         self.encoder = Encoder(n_genes, n_latent, n_hidden, n_layers, dropout)
         self.decoder = MaskedLinearDecoder(mask, positive=positive_decoder, signs=decoder_signs)
@@ -252,17 +260,26 @@ class LineageVIModule(nn.Module):
         self.rate_decoder = RateDecoder(
             n_rate_input, n_genes, n_hidden, n_layers, dropout, degradation
         )
+        # Per-gene labeling capture efficiency c_g = sigmoid(logit_capture) in (0, 1)
+        # used in metabolic-labelling pulse-ODE supervision when labeling_time is provided.
+        self.logit_capture: nn.Parameter | None = (
+            nn.Parameter(torch.zeros(n_genes)) if mode == "labeling" else None
+        )
 
     @property
     def capture_ratio(self) -> torch.Tensor:
-        """Per-gene unspliced-to-spliced scale ratio ``c_g = u_scale / s_scale``."""
+        """Per-gene unspliced/spliced (or new/total) scale ratio ``c_g = u_scale / s_scale``."""
         return self.u_scale / self.s_scale
 
     # ------------------------------------------------------------------ VAE
 
+    def total_expression(self, u: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+        """Total abundance entering the VAE: ``u + s`` in splicing mode, ``s`` in labeling mode."""
+        return u + s if self.mode == "splicing" else s
+
     def encode(self, u: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Posterior mean and log-variance given unspliced and spliced abundance."""
-        return self.encoder((u + s) / self.gene_scale)
+        """Posterior mean and log-variance given the two input layers."""
+        return self.encoder(self.total_expression(u, s) / self.gene_scale)
 
     @staticmethod
     def sample(
@@ -301,20 +318,23 @@ class LineageVIModule(nn.Module):
         z: torch.Tensor,
         cluster: torch.Tensor | None = None,
     ) -> Velocity:
-        """Velocity from capture-calibrated splicing kinetics.
+        """Velocity from capture-calibrated splicing or metabolic-labelling kinetics.
 
-        With observed unspliced counts ``u = c_g * u_phys`` and capture scale
-        ratio ``c_g = u_scale / s_scale``, the kinetic equations are:
+        In ``mode='splicing'`` (default), with capture scale ratio
+        ``c_g = u_scale / s_scale``:
 
         .. math::
             \\dot u = c_g \\alpha - \\beta u, \\qquad
-            \\dot s = (\\beta / c_g) u - \\gamma s
+            \\dot s = (\\beta / c_g) u - \\gamma s.
 
-        where ``alpha = a_raw * s_scale`` is the transcription rate in spliced
-        units, and ``beta``, ``gamma`` are dimensionless :math:`O(1)` splicing
-        and degradation rates in inverse time. When ``u_scale == s_scale == 1``
-        (``c_g == 1``), this reduces identically to
-        ``du/dt = alpha - beta * u, ds/dt = beta * u - gamma * s``.
+        In ``mode='labeling'`` (``u = new``, ``s = total``), total RNA follows
+        one-step synthesis-degradation kinetics:
+
+        .. math::
+            \\dot r = \\alpha - \\gamma r
+
+        returned in ``Velocity.spliced`` (with ``Velocity.unspliced = 0`` so
+        ``unspliced + spliced == dr/dt`` with zero double-counting).
         """
         h = z
         if self.cluster_embedding is not None:
@@ -323,9 +343,30 @@ class LineageVIModule(nn.Module):
             h = torch.cat([z, self.cluster_embedding(cluster)], dim=-1)
         a_r, beta, gamma = self.rate_decoder(h)
         alpha = a_r * self.s_scale
+        if self.mode == "labeling":
+            vs = alpha - gamma * s
+            vu = torch.zeros_like(vs)
+            return Velocity(vu, vs, alpha, torch.ones_like(gamma), gamma)
         vu = a_r * self.u_scale - beta * u
         vs = (beta * (self.s_scale / self.u_scale)) * u - gamma * s
         return Velocity(vu, vs, alpha, beta, gamma)
+
+    def predicted_new(
+        self, alpha: torch.Tensor, gamma: torch.Tensor, labeling_time: torch.Tensor
+    ) -> torch.Tensor:
+        """Exact analytical labeled RNA after a pulse of duration ``labeling_time``:
+
+        .. math::
+            \\hat n_{ig} = c_g\\,\\alpha_{ig}\\,\\frac{1 - e^{-\\gamma_{ig} t_{L,i}}}{\\gamma_{ig}}.
+        """
+        if self.logit_capture is None:
+            raise RuntimeError("predicted_new is only available when mode='labeling'.")
+        c_g = torch.sigmoid(self.logit_capture)
+        tl = labeling_time.unsqueeze(-1) if labeling_time.ndim == 1 else labeling_time
+        g = gamma.clamp_min(1e-4)
+        gt = g * tl
+        factor = torch.where(gt > 1e-4, -torch.expm1(-gt) / g, tl * (1.0 - 0.5 * gt))
+        return c_g * alpha * factor
 
     def program_projection_matrix(
         self, *, method: str | None = None, ridge: float | None = None
@@ -666,6 +707,45 @@ def splicing_directed_loss(
     direction = ds_own + 0.5 * du_own + ds_raw
     if rate_reg > 0:
         reg = beta.clamp_min(1e-4).log().pow(2).mean() + gamma.clamp_min(1e-4).log().pow(2).mean()
+        total = direction + rate_reg * reg
+    else:
+        reg = torch.zeros_like(direction)
+        total = direction
+    return total, direction, reg
+
+
+def labeling_directed_loss(
+    vr: torch.Tensor,
+    dr_target: torch.Tensor,
+    r_scale: torch.Tensor,
+    gamma: torch.Tensor,
+    *,
+    n_obs: torch.Tensor | None = None,
+    n_hat: torch.Tensor | None = None,
+    n_scale: torch.Tensor | None = None,
+    valid_pulse: torch.Tensor | None = None,
+    pulse_ode_weight: float = 0.5,
+    rate_reg: float = 1e-2,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Directed cosine loss for metabolic-labelling kinetics (with optional pulse-ODE fit)."""
+    dr_own = (1.0 - F.cosine_similarity(vr / r_scale, dr_target / r_scale, dim=-1)).mean()
+    dr_raw = (1.0 - F.cosine_similarity(vr, dr_target, dim=-1)).mean()
+    direction = dr_own + dr_raw
+
+    if (
+        n_obs is not None
+        and n_hat is not None
+        and n_scale is not None
+        and valid_pulse is not None
+        and bool(valid_pulse.any())
+        and pulse_ode_weight > 0
+    ):
+        aux = ((n_hat[valid_pulse] - n_obs[valid_pulse]) / n_scale).pow(2).mean()
+        total = direction + pulse_ode_weight * aux
+        return total, direction, aux
+
+    if rate_reg > 0:
+        reg = gamma.clamp_min(1e-4).log().pow(2).mean()
         total = direction + rate_reg * reg
     else:
         reg = torch.zeros_like(direction)

@@ -93,3 +93,90 @@ def simulate(
     _, neighbors = cKDTree(adata.X).query(adata.X, k=k + 1)
     adata.obsm["knn_indices"] = neighbors[:, 1:].astype(np.int64)
     return adata
+
+
+def simulate_labeling(
+    n_cells: int = 600,
+    n_genes: int = 120,
+    n_programs: int = 8,
+    *,
+    induced_fraction: float = 0.5,
+    pulse_times: tuple[float, ...] = (0.5, 1.0, 2.0),
+    capture_efficiency: float = 0.6,
+    k: int = 20,
+    noise: float = 0.02,
+    seed: int = 0,
+) -> AnnData:
+    """Simulate cells along a trajectory with metabolic pulse-labelling kinetics.
+
+    Total RNA follows :math:`\\dot r = \\alpha(t) - \\gamma r`, while newly
+    synthesised RNA captured during a metabolic pulse of duration :math:`t_L`
+    follows the exact closed-form pulse solution
+
+    .. math::
+        n(t_L) = c_g\\,\\frac{\\alpha(t)}{\\gamma}\\,(1 - e^{-\\gamma t_L}).
+
+    Returns an :class:`anndata.AnnData` ready for
+    ``LineageVI(adata, mode='labeling', labeling_time_key='labeling_time')``
+    with ``layers['Mn']`` (new RNA), ``layers['Mt']`` (total RNA),
+    ``obs['labeling_time']``, ``obs['time']``, ``obs['stage']`` and
+    ``layers['true_velocity']``.
+    """
+    rng = np.random.default_rng(seed)
+    time = np.sort(rng.uniform(0, 10, n_cells))
+    t_lab = rng.choice(np.asarray(pulse_times, dtype=float), size=n_cells)
+
+    program_of_gene = np.arange(n_genes) % n_programs
+    onset = np.linspace(0.5, 7.5, n_programs)[program_of_gene] + rng.normal(0, 0.2, n_genes)
+    steps = np.floor(np.arange(n_programs + 1) * induced_fraction)
+    induced = (np.diff(steps) > 0)[program_of_gene][None, :]
+    alpha_on = rng.uniform(1.0, 3.0, n_genes)
+    gamma = rng.uniform(0.3, 0.8, n_genes)
+    c_eff = rng.uniform(0.7 * capture_efficiency, min(1.0, 1.3 * capture_efficiency), n_genes)
+
+    tau = np.clip(time[:, None] - onset[None, :], 0, None)
+    decay = np.exp(-gamma * tau)
+    r_steady = alpha_on / gamma
+    r_on = r_steady * (1.0 - decay)
+    r_off = r_steady * decay
+    r = np.where(induced, r_on, r_off)
+
+    active = np.where(induced, tau > 0, tau == 0)
+    alpha_cell = np.where(active, alpha_on[None, :], 0.0)
+    true_velocity = alpha_cell - gamma[None, :] * r
+    new_rna = (
+        c_eff[None, :]
+        * (alpha_cell / gamma[None, :])
+        * (1.0 - np.exp(-gamma[None, :] * t_lab[:, None]))
+    )
+
+    r_noisy = np.clip(r + rng.normal(0, noise, r.shape), 0, None)
+    n_noisy = np.clip(new_rna + rng.normal(0, noise * 0.5, new_rna.shape), 0, None)
+
+    mask = np.zeros((n_genes, n_programs), dtype=np.int8)
+    mask[np.arange(n_genes), program_of_gene] = 1
+    shared = rng.choice(n_genes, n_genes // 5, replace=False)
+    mask[shared, rng.integers(0, n_programs, len(shared))] = 1
+
+    stage = pd.Categorical.from_codes(
+        np.minimum((time / 2.5).astype(int), 3), categories=["early", "mid", "late", "end"]
+    )
+    adata = AnnData(
+        X=r_noisy.astype(np.float32),
+        obs=pd.DataFrame(
+            {"time": time, "stage": stage, "labeling_time": t_lab.astype(np.float32)},
+            index=[f"cell_{i}" for i in range(n_cells)],
+        ),
+        var=pd.DataFrame(index=[f"gene_{j}" for j in range(n_genes)]),
+        layers={
+            "Mn": n_noisy.astype(np.float32),
+            "Mt": r_noisy.astype(np.float32),
+            "true_velocity": true_velocity.astype(np.float32),
+            "true_alpha": alpha_cell.astype(np.float32),
+        },
+    )
+    adata.varm["mask"] = mask
+    adata.uns["terms"] = [f"program_{p}" for p in range(n_programs)]
+    _, neighbors = cKDTree(adata.X).query(adata.X, k=k + 1)
+    adata.obsm["knn_indices"] = neighbors[:, 1:].astype(np.int64)
+    return adata

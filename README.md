@@ -90,7 +90,7 @@ keeps the velocity objective from distorting the interpretable latent space.
 
 Evaluated with **3 full independent seeds** per dataset (independent Regime-1
 VAE and independent randomly initialised Regime-2 rate decoder per seed), with
-identical `v0.13.0` defaults (`n_neighbors=30`, `decoder_signs="convex"`,
+identical `v0.14.0` defaults (`n_neighbors=30`, `decoder_signs="convex"`,
 `program_projection="pinv"`, `k_diffusion_steps=50`, `consensus_gate=0.1`,
 zero starting rates, zero flips, zero labels):
 
@@ -151,11 +151,32 @@ zero starting rates, zero flips, zero labels):
   gastrulation atlas, native Hodge pseudotime runs in ~17 s, orders `27/30`
   canonical transitions (`mean AUC = 0.826`), and correlates at Spearman
   **`ρ = +0.65`** with true experimental embryonic stage (`E6.5→E8.5`) with zero
-  stage or root labels; on Pancreas (`7/7`, `AUC 0.936`), Erythroid (`4/4`,
-  `ρ = +0.91`), Retina (`4/4`, `AUC 0.927`), Bone Marrow (`98%` top-50 `HSC_1`
-  root purity), and Gastrulation E7.5 (`5/5`, `AUC 0.897`), it outperforms
-  diffusion pseudotime while flagging mature nulls via `gradient_fraction`
-  (`0.44` on PBMC 68k vs `0.78–0.98` on developmental trajectories).
+  stage or root labels; on Pancreas (`7/7`, `AUC 0.935`, 4/4 endocrine fates),
+  Erythroid (`4/4`, `ρ = +0.91`), Retina (`4/4`, `AUC 0.922`, 3/3 fates), Bone
+  Marrow (`13/14`, `100%` top-50 `HSC_1` root purity), and Gastrulation E7.5
+  (`5/5`, `AUC 0.901`), it outperforms diffusion pseudotime while flagging
+  mature nulls via `gradient_fraction` (`0.382` on PBMC 68k vs `0.66–0.92` on
+  developmental trajectories) and closed cycles via `wrap_fraction` /
+  `backflow_fraction`.
+- **Native metabolic-labelling mode (`mode="labeling"`, `v0.14.0`):** Supports
+  time-resolved `new`/`total` RNA assays (scEU-seq, scNT-seq, sci-fate,
+  scSLAM-seq) with one-step synthesis-degradation kinetics
+  ($\dot{r} = \alpha - \gamma r$), shared total-count normalisation without
+  double-counting `new + total`, and optional exact analytical pulse-ODE
+  supervision (`labeling_time_key`) for physical inverse-time rates. Across
+  three real metabolic-labelling datasets, native `mode="labeling"` outperforms
+  splicing on the exact same cells: **scEU-seq RPE1-FUCCI** (`4/4 +0.250` gene /
+  `+0.319` prog, `81.8%` circular FUCCI alignment vs `+0.203/+0.246` splicing),
+  **scNT-seq KCl neurons** (exact 3,066 cells: CBDir doubled `+0.111/+0.097`
+  $\to$ **`+0.221/+0.201`**, Hodge pseudotime `+0.310` $\to$ **`+0.556`**), and
+  **scEU-seq intestinal organoids** (Hodge vs Monocle pseudotime `+0.058/+0.484`
+  $\to$ **`+0.294/+0.684`**).
+- **Sparse/focused GMT support (`n_unannotated > 0`, `v0.14.0`):** When working
+  with narrow pathway collections (e.g. `WikiPathways`), passing
+  `n_unannotated=16` to `lvi.pp.preprocess` keeps all top HVGs via
+  block-diagonal SVD-signed orphan factors (zero overlap with annotated
+  programs), rescuing `Pancreas + WikiPathways` from `5/7 (2b) +0.130`
+  (`R² = 0.362`) to **`7/7 (0b) +0.403`** (`R² = 0.825`, `AnnOnly 7/7 +0.403`).
 - **Regime-1 sign robustness (`Convex1S`):** `98.1–99.4%` sign stability under
   50% cell subsampling (`0.0–0.3%` program flips), `97.7–100%` strong-weight
   stability between `k=30` and `k=200` smoothing, and `0.996–1.000` cross-seed
@@ -195,8 +216,18 @@ lvi.tl.pseudotime(adata)  # adds lineagevi_pseudotime, root_prob, terminal_prob 
 knockout = model.perturb_genes("gene_0", groupby="stage", group="mid")
 knockout.programs.head()
 
-# Program activity and program velocity along inferred pseudotime (default time_key="lineagevi_pseudotime")
-lvi.pl.program_trends(adata, ["program_1", "program_2"])
+# Program activity and program velocity along inferred pseudotime (optional color= for clusters)
+lvi.pl.program_trends(adata, ["program_1", "program_2"], color="stage")
+```
+
+For **metabolic-labelling data** (`new`/`total` RNA layers, e.g. scEU-seq, scNT-seq, sci-fate):
+
+```python
+lvi.pp.preprocess(adata, "gene_sets.gmt", mode="labeling", batch_key="Condition_Id")
+model = lvi.LineageVI(adata, mode="labeling", batch_key="Condition_Id", labeling_time_key="time")
+model.fit()
+model.annotate()
+lvi.tl.pseudotime(adata)
 ```
 
 For real data, [`examples/pancreas.py`](examples/pancreas.py) runs the whole
@@ -270,7 +301,7 @@ control = lvi.LineageVI(adata, mask_key="mask_shuffled")
 | `lvi.tl` | `pseudotime` (native Markov roots/terminals + Helmholtz–Hodge pseudotime + `gradient_fraction` diagnostic), `differential` (one-vs-rest test on any layer or program matrix) |
 | `lvi.metrics` | `cross_boundary_correctness` (`score`, `reverse`, `net`), `steady_state_agreement`, `in_cluster_coherence`, `trend_consistency`, `velocity_agreement` |
 | `lvi.pl` | `phase_plane`, `program_trends`, `loss_curves` |
-| `lvi.datasets` | `simulate`: toy trajectory with ground-truth velocity |
+| `lvi.datasets` | `simulate` (splicing) and `simulate_labeling` (pulse metabolic labelling) with ground-truth velocity |
 | `lvi.module`, `lvi.training` | PyTorch network, antisymmetric splicing-directed loss and two-regime training loop |
 
 ## Limitations

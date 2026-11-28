@@ -73,6 +73,7 @@ def add_gene_programs(
     *,
     min_genes: int = 12,
     max_genes: int | None = None,
+    n_unannotated: int = 0,
     case_sensitive: bool = False,
     mask_key: str = "mask",
     names_key: str = "terms",
@@ -88,6 +89,13 @@ def add_gene_programs(
     min_genes, max_genes
         Keep programs with at least ``min_genes`` (and at most ``max_genes``)
         genes present in ``adata``.
+    n_unannotated
+        Optional number of block-diagonal unannotated residual factors covering
+        genes absent from every annotated program (default ``0``). Useful when
+        working with small or sparse gene-set collections (e.g. WikiPathways or
+        a focused pathway panel) so high-variance unannotated genes still
+        inform Regime 2 velocity without stealing variance from annotated
+        programs.
     case_sensitive
         Match gene symbols exactly. The default ignores case, which lets human
         gene sets be used with mouse data.
@@ -98,6 +106,8 @@ def add_gene_programs(
     program names in ``adata.uns[names_key]``. Genes are not removed; use
     :func:`filter_genes_in_programs` for that.
     """
+    if n_unannotated < 0:
+        raise ValueError("n_unannotated must be non-negative.")
     if isinstance(gene_sets, (str, Path)):
         gene_sets = read_gmt(gene_sets)
 
@@ -117,6 +127,21 @@ def add_gene_programs(
     mask = np.zeros((adata.n_vars, len(names)), dtype=np.int8)
     for j, rows in enumerate(columns):
         mask[rows, j] = 1
+
+    n_annotated = len(names)
+    if n_unannotated > 0:
+        orphans = mask.sum(axis=1) == 0
+        n_orph = int(orphans.sum())
+        if n_orph > 0:
+            r = min(n_unannotated, n_orph)
+            extra = np.zeros((adata.n_vars, r), dtype=np.int8)
+            extra[orphans, :] = 1
+            mask = np.concatenate([mask, extra], axis=1)
+            names = names + [f"unannotated_{i}" for i in range(r)]
+        adata.uns["n_annotated_programs"] = n_annotated
+    elif "n_annotated_programs" in adata.uns:
+        del adata.uns["n_annotated_programs"]
+
     adata.varm[mask_key] = mask
     adata.uns[names_key] = names
 
@@ -345,28 +370,39 @@ def moments(
     unspliced_layer: str = "unspliced",
     spliced_layer: str = "spliced",
     connectivities_key: str = "connectivities",
+    unspliced_out: str = "Mu",
+    spliced_out: str = "Ms",
 ) -> None:
-    """Smooth unspliced and spliced abundances over the neighbour graph.
+    """Smooth two count layers over the neighbour graph.
 
     Every cell's abundance is replaced by the mean over itself and the cells it
     is connected to in ``adata.obsp[connectivities_key]`` (first-order moments,
-    as in scVelo). The results are stored in ``adata.layers['Mu']`` and
-    ``adata.layers['Ms']``.
+    as in scVelo). By default smooths ``unspliced``/``spliced`` into
+    ``adata.layers['Mu']`` and ``adata.layers['Ms']``; metabolic-labelling
+    preprocessing uses ``unspliced_out='Mn'`` and ``spliced_out='Mt'``.
     """
     graph = sp.csr_matrix(adata.obsp[connectivities_key] > 0, dtype=np.float32)
     graph = ((graph + sp.identity(adata.n_obs, dtype=np.float32, format="csr")) > 0).astype(
         np.float32
     )
     graph = sp.diags(1.0 / np.asarray(graph.sum(axis=1)).ravel()) @ graph
-    adata.layers["Mu"] = to_dense(graph @ adata.layers[unspliced_layer])
-    adata.layers["Ms"] = to_dense(graph @ adata.layers[spliced_layer])
+    adata.layers[unspliced_out] = to_dense(graph @ adata.layers[unspliced_layer])
+    adata.layers[spliced_out] = to_dense(graph @ adata.layers[spliced_layer])
 
 
-def _shared_counts(adata: AnnData) -> np.ndarray:
-    """Per gene, total counts in cells where the gene has both unspliced and spliced reads."""
-    u, s = sp.csr_matrix(adata.layers["unspliced"]), sp.csr_matrix(adata.layers["spliced"])
-    both = (u > 0).multiply(s > 0)
-    return np.asarray((both.multiply(u) + both.multiply(s)).sum(axis=0)).ravel()
+def _shared_counts(
+    adata: AnnData,
+    first_layer: str = "unspliced",
+    second_layer: str = "spliced",
+    *,
+    sum_layers: bool = True,
+) -> np.ndarray:
+    """Per gene, total counts in cells where both layers have positive reads."""
+    a, b = sp.csr_matrix(adata.layers[first_layer]), sp.csr_matrix(adata.layers[second_layer])
+    both = (a > 0).multiply(b > 0)
+    if sum_layers:
+        return np.asarray((both.multiply(a) + both.multiply(b)).sum(axis=0)).ravel()
+    return np.asarray(both.multiply(b).sum(axis=0)).ravel()
 
 
 def _scale_rows(matrix, factors: np.ndarray):
@@ -462,42 +498,49 @@ def preprocess(
     adata: AnnData,
     gene_sets: Mapping[str, Iterable[str]] | str | Path,
     *,
+    mode: str = "splicing",
     n_top_genes: int = 2000,
     min_shared_counts: int = 20,
     min_genes_per_program: int = 12,
     max_genes_per_program: int | None = None,
     max_program_overlap: float | None = None,
+    n_unannotated: int = 0,
     n_pcs: int = 100,
     n_neighbors: int = 30,
     k: int = 20,
     shared_normalization: bool = True,
     batch_key: str | None = None,
+    new_layer: str = "new",
+    total_layer: str = "total",
 ) -> AnnData:
-    """Standard pipeline from raw spliced/unspliced counts to model-ready data.
+    """Standard pipeline from raw counts to model-ready data.
 
-    Expects raw counts in ``adata.layers['unspliced']`` and
-    ``adata.layers['spliced']`` and performs the following steps in place:
+    Supports both classical splicing RNA velocity (``mode='splicing'``, default,
+    using ``unspliced``/``spliced`` -> ``Mu``/``Ms``) and metabolic-labelling
+    RNA velocity (``mode='labeling'``, using ``new``/``total`` -> ``Mn``/``Mt``
+    such as scEU-seq, scNT-seq, sci-fate or scSLAM-seq).
 
-    1. annotate genes with programs and keep genes that belong to at least one;
+    Steps performed in place:
+
+    1. annotate genes with programs. When ``n_unannotated == 0`` (default), drop
+       genes outside all programs before HVG selection; when ``n_unannotated > 0``
+       (recommended for sparse or focused GMT collections such as WikiPathways),
+       retain all top highly variable genes and represent unannotated HVGs with
+       ``n_unannotated`` block-diagonal residual factors (zero overlap with
+       annotated programs);
     2. keep genes with at least ``min_shared_counts`` counts in cells where
-       both unspliced and spliced reads were detected;
-    3. normalise each cell to the median total (``unspliced + spliced``)
-       library size, applying the same per-cell factor to total, unspliced and
-       spliced counts when ``shared_normalization=True`` (default). Scaling
-       unspliced and spliced counts separately distorts ``u / s`` ratios
-       whenever the cellular unspliced fraction changes during differentiation
-       (e.g. enucleation or haematopoiesis);
+       both layers have positive reads;
+    3. normalise each cell to the median total library size, applying the same
+       per-cell factor to both layers when ``shared_normalization=True``
+       (default), preserving biological shifts in ``u / (u + s)`` or
+       ``new / total``;
     4. log-transform total expression and keep the ``n_top_genes`` most
        variable genes;
-    5. drop programs left with fewer than ``min_genes_per_program`` genes and,
-       if ``max_program_overlap`` is given, programs that nearly duplicate a
-       larger one (:func:`remove_redundant_programs`);
+    5. drop annotated programs left with fewer than ``min_genes_per_program``
+       genes (and near-duplicates if ``max_program_overlap`` is set);
     6. build an exact neighbour graph (:func:`neighbor_graph`) on ``n_pcs``
-       principal components (default ``n_neighbors=30`` to avoid smearing rare
-       progenitor clusters) and smooth unspliced and spliced abundances over
-       those neighbours (:func:`moments`). When ``batch_key`` is given for
-       technical replicate batches, both smoothing and stored neighbours stay
-       strictly within each batch;
+       principal components (within-batch when ``batch_key`` is set) and smooth
+       into ``Mu``/``Ms`` (splicing) or ``Mn``/``Mt`` (labeling);
     7. store the ``k`` nearest neighbours of every cell (:func:`knn_indices`).
 
     Only scanpy and scikit-learn are required.
@@ -506,29 +549,36 @@ def preprocess(
     ----------
     gene_sets
         Mapping from program name to genes, or the path of a GMT file.
+    mode
+        ``'splicing'`` (default, ``unspliced``/``spliced``) or ``'labeling'``
+        (``new``/``total`` metabolic-labelling counts).
     n_top_genes
         Number of highly variable genes to keep.
     min_shared_counts
-        Minimum counts of a gene in cells with both unspliced and spliced reads.
+        Minimum counts of a gene in cells where both layers are detected.
     min_genes_per_program, max_genes_per_program
         Size limits of a program, counted on the genes present in the data.
-        Very large programs say little about any particular process.
     max_program_overlap
         Highest Jaccard overlap allowed between two programs; ``None`` keeps all.
+    n_unannotated
+        Optional number of block-diagonal unannotated residual factors covering
+        highly variable genes absent from ``gene_sets`` (default ``0``). Use
+        ``8``–``16`` with sparse or narrow pathway libraries so Regime 2 retains
+        all ``n_top_genes`` dynamic HVGs without distorting annotated programs.
     n_pcs, n_neighbors
         Principal components and neighbours used for the graph and the smoothing.
-        Defaults to ``n_neighbors=30`` (standard scVelo smoothing scale).
     k
         Nearest neighbours stored for training.
     shared_normalization
-        If ``True`` (default), normalise ``unspliced``, ``spliced`` and total
-        expression by the same total-count (``u + s``) library-size factor per
-        cell so that biological changes in cellular ``u / (u + s)`` are
-        preserved. Set ``False`` to reproduce legacy separate-layer
-        normalisation.
+        If ``True`` (default), normalise both layers by the same total-count
+        library-size factor per cell.
     batch_key
         Optional column of ``adata.obs`` identifying technical replicate
-        batches. Do **not** pass confounded biological timepoints here.
+        batches (or pulse/chase conditions). Do **not** pass confounded
+        biological timepoints here.
+    new_layer, total_layer
+        Raw count layer names used when ``mode='labeling'`` (default
+        ``'new'`` and ``'total'``).
 
     Returns
     -------
@@ -536,28 +586,49 @@ def preprocess(
     """
     import scanpy as sc
 
-    for layer in ("unspliced", "spliced"):
+    if mode not in ("splicing", "labeling"):
+        raise ValueError("mode must be 'splicing' or 'labeling'.")
+    if n_unannotated < 0:
+        raise ValueError("n_unannotated must be non-negative.")
+
+    first_layer = "unspliced" if mode == "splicing" else new_layer
+    second_layer = "spliced" if mode == "splicing" else total_layer
+    for layer in (first_layer, second_layer):
         if layer not in adata.layers:
             raise KeyError(f"adata.layers[{layer!r}] with raw counts is required.")
     if batch_key is not None and batch_key not in adata.obs:
         raise KeyError(f"adata.obs[{batch_key!r}] not found.")
 
-    # The encoder sees total expression, so gene selection is done on u + s as well.
-    adata.X = adata.layers["unspliced"] + adata.layers["spliced"]
+    if mode == "splicing":
+        # The encoder sees total expression (u + s), so gene selection is done on u + s.
+        adata.X = adata.layers[first_layer] + adata.layers[second_layer]
+    else:
+        # In metabolic labelling, total RNA already equals new + old (do not double-count new).
+        adata.X = adata.layers[second_layer].copy()
+
     if shared_normalization:
         total_size = np.asarray(adata.X.sum(axis=1)).ravel()
-        library_size = {"X": total_size, "unspliced": total_size, "spliced": total_size}
+        library_size = {"X": total_size, first_layer: total_size, second_layer: total_size}
     else:
         library_size = {
             key: np.asarray((adata.X if key == "X" else adata.layers[key]).sum(axis=1)).ravel()
-            for key in ("X", "unspliced", "spliced")
+            for key in ("X", first_layer, second_layer)
         }
 
     add_gene_programs(
         adata, gene_sets, min_genes=min_genes_per_program, max_genes=max_genes_per_program
     )
-    adata._inplace_subset_var(adata.varm["mask"].sum(axis=1) > 0)
-    adata._inplace_subset_var(_shared_counts(adata) >= min_shared_counts)
+    if n_unannotated == 0:
+        adata._inplace_subset_var(adata.varm["mask"].sum(axis=1) > 0)
+    adata._inplace_subset_var(
+        _shared_counts(
+            adata,
+            first_layer,
+            second_layer,
+            sum_layers=(mode == "splicing"),
+        )
+        >= min_shared_counts
+    )
 
     for key, size in library_size.items():
         factors = np.median(size) / np.where(size > 0, size, 1.0)
@@ -569,14 +640,46 @@ def preprocess(
     sc.pp.log1p(adata)
     sc.pp.highly_variable_genes(adata, n_top_genes=min(n_top_genes, adata.n_vars))
     adata._inplace_subset_var(adata.var["highly_variable"].to_numpy())
-    filter_genes_in_programs(adata, min_genes=min_genes_per_program)
-    if max_program_overlap is not None:
-        remove_redundant_programs(adata, max_program_overlap)
+
+    if n_unannotated == 0:
         filter_genes_in_programs(adata, min_genes=min_genes_per_program)
+        if max_program_overlap is not None:
+            remove_redundant_programs(adata, max_program_overlap)
+            filter_genes_in_programs(adata, min_genes=min_genes_per_program)
+    else:
+        # Keep all selected HVGs; prune only under-populated annotated programs, then add
+        # block-diagonal orphan-only residual factors covering genes outside all programs.
+        mask = np.asarray(adata.varm["mask"], dtype=np.int8)
+        keep = mask.sum(axis=0) >= min_genes_per_program
+        if not np.any(keep):
+            raise ValueError(
+                "No annotated program remained after HVG selection; relax min_genes_per_program."
+            )
+        adata.uns["terms"] = [n for n, k_ in zip(adata.uns["terms"], keep, strict=True) if k_]
+        adata.varm["mask"] = mask[:, keep]
+        if max_program_overlap is not None:
+            remove_redundant_programs(adata, max_program_overlap)
+        mask = np.asarray(adata.varm["mask"], dtype=np.int8)
+        n_annotated = int(mask.shape[1])
+        orphans = mask.sum(axis=1) == 0
+        n_orph = int(orphans.sum())
+        if n_orph > 0:
+            r = min(n_unannotated, n_orph)
+            extra = np.zeros((adata.n_vars, r), dtype=np.int8)
+            extra[orphans, :] = 1
+            adata.varm["mask"] = np.concatenate([mask, extra], axis=1)
+            adata.uns["terms"] = list(adata.uns["terms"]) + [f"unannotated_{i}" for i in range(r)]
+        adata.uns["n_annotated_programs"] = n_annotated
 
     n_pcs = min(n_pcs, adata.n_vars - 1, adata.n_obs - 1)
     sc.pp.pca(adata, n_comps=n_pcs)
     neighbor_graph(adata, n_neighbors=n_neighbors, n_pcs=n_pcs, batch_key=batch_key)
-    moments(adata)
+    moments(
+        adata,
+        unspliced_layer=first_layer,
+        spliced_layer=second_layer,
+        unspliced_out="Mu" if mode == "splicing" else "Mn",
+        spliced_out="Ms" if mode == "splicing" else "Mt",
+    )
     knn_indices(adata, k=k, allow_pad=(batch_key is not None))
     return adata
