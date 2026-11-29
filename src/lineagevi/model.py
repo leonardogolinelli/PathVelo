@@ -778,24 +778,89 @@ class LineageVI:
     def perturb_programs(
         self,
         programs: Sequence[str] | str,
-        value: float = 0.0,
+        value: float | None = None,
         *,
+        mode: str | None = None,
+        quantile: float = 0.01,
         groupby: str | None = None,
         group: str | None = None,
     ) -> PerturbationResult:
-        """Clamp the activity of some gene programs to ``value`` and recompute velocities.
+        """Perturb latent activities of one or more gene programs and recompute velocities.
 
-        The edit is made directly in latent space; the observed abundances
-        entering the kinetic equations are left untouched.
+        Because ``Convex1S`` VAE latents are roughly zero-centered, setting a
+        program to ``0.0`` pulls active cells to the population mean while
+        inadvertently activating negative-activity cells. By default
+        (``value=None``), ``mode='clamp_low'`` clamps each program downward to
+        its dataset ``quantile`` floor (default 1st percentile), leaving
+        already-inactive cells untouched.
+
+        Parameters
+        ----------
+        programs
+            Program name or sequence of program names to perturb.
+        value
+            Explicit target or shift value. When ``value`` is given and
+            ``mode`` is ``None``, ``mode`` defaults to ``'set'`` for backward
+            compatibility; when ``value`` is ``None``, ``mode`` defaults to
+            ``'clamp_low'`` using ``quantile``.
+        mode
+            One of ``'clamp_low'`` (in-silico knock-out floor),
+            ``'clamp_high'`` (overexpression ceiling), ``'set'`` (exact
+            override), or ``'shift'`` (additive delta ``latent + value``).
+        quantile
+            Dataset quantile in ``(0, 0.5)`` used to compute the floor/ceiling
+            for ``'clamp_low'`` / ``'clamp_high'`` when ``value`` is ``None``.
+        groupby, group
+            Optional cell subset to evaluate.
+
+        Notes
+        -----
+        The edit is made directly in latent space while observed abundances
+        entering the kinetic equations remain untouched. Because transcription
+        rate ``alpha(z)`` enters unspliced velocity ``du/dt`` rather than
+        instantaneous ``ds/dt``, inspect ``result.after['velocity_gp']`` or
+        ``result.after['velocity_total']`` (``du/dt + ds/dt``) when evaluating
+        transcription-factor or pathway knock-outs.
         """
+        resolved_mode = mode if mode is not None else ("clamp_low" if value is None else "set")
+        if resolved_mode not in ("clamp_low", "clamp_high", "set", "shift"):
+            raise ValueError("mode must be 'clamp_low', 'clamp_high', 'set', or 'shift'.")
+        if not (0.0 < quantile < 0.5):
+            raise ValueError("quantile must lie in (0, 0.5).")
+        if resolved_mode in ("set", "shift") and value is None:
+            raise ValueError(f"mode={resolved_mode!r} requires an explicit `value`.")
+
         cells = self._select_cells(groupby, group)
         columns = positions(self.program_names, programs, "programs")
+        before = self._run(cells)
+
+        if value is None:
+            # Compute quantile reference across the full dataset so subset KOs use the true floor.
+            ref_latent = (
+                before["latent"]
+                if groupby is None
+                else self._run(np.arange(self.adata.n_obs))["latent"]
+            )
+            q = quantile if resolved_mode == "clamp_low" else 1.0 - quantile
+            target_np = np.quantile(ref_latent[:, columns], q, axis=0).astype(np.float32)
+            target = torch.from_numpy(target_np).to(self.device)
+        else:
+            target = torch.full(
+                (len(columns),), float(value), dtype=torch.float32, device=self.device
+            )
 
         def edit(latent: torch.Tensor) -> torch.Tensor:
-            latent[:, columns] = value
+            if resolved_mode == "clamp_low":
+                latent[:, columns] = torch.minimum(latent[:, columns], target)
+            elif resolved_mode == "clamp_high":
+                latent[:, columns] = torch.maximum(latent[:, columns], target)
+            elif resolved_mode == "shift":
+                latent[:, columns] = latent[:, columns] + target
+            else:
+                latent[:, columns] = target
             return latent
 
-        return self._compare(cells, self._run(cells), self._run(cells, edit_latent=edit))
+        return self._compare(cells, before, self._run(cells, edit_latent=edit))
 
     @torch.no_grad()
     def velocity_uncertainty(
@@ -1000,6 +1065,7 @@ class LineageVI:
             "reconstruction": self.module.decode(z) * self.module.gene_scale,
             "velocity": vs,
             "velocity_u": vu,
+            "velocity_total": vu + vs,
             "velocity_gp": self.module.project_to_programs(vu + vs, x=x_tot),
             "alpha": v.alpha * inv_t,
             "beta": v.beta * inv_t if self.module.mode == "splicing" else v.beta,

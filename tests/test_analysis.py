@@ -83,6 +83,29 @@ def test_program_perturbation_only_edits_latent_state(trained):
         np.delete(result.after["latent"], 2, axis=1), np.delete(result.before["latent"], 2, axis=1)
     )
     assert np.abs(result.programs["difference"]).max() > 0
+    np.testing.assert_allclose(
+        result.after["velocity_total"],
+        result.after["velocity"] + result.after["velocity_u"],
+        rtol=1e-5,
+    )
+
+
+def test_program_perturbation_clamp_and_shift_modes(trained):
+    ko = trained.perturb_programs("program_2")
+    z_before = ko.before["latent"][:, 2]
+    z_after = ko.after["latent"][:, 2]
+    floor = float(np.quantile(z_before, 0.01))
+    assert (z_after <= z_before + 1e-6).all()
+    assert np.isclose(z_after.max(), floor, atol=1e-5)
+
+    hi = trained.perturb_programs("program_2", mode="clamp_high", quantile=0.05)
+    assert (hi.after["latent"][:, 2] >= hi.before["latent"][:, 2] - 1e-6).all()
+
+    sh = trained.perturb_programs("program_2", value=-1.5, mode="shift")
+    np.testing.assert_allclose(sh.after["latent"][:, 2], sh.before["latent"][:, 2] - 1.5, atol=1e-5)
+
+    with pytest.raises(ValueError, match="mode"):
+        trained.perturb_programs("program_2", mode="invalid")
 
 
 def test_velocity_uncertainty(trained):
