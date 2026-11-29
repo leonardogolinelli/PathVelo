@@ -1,11 +1,11 @@
-# LineageVI
+# PathVelo
 
-[![CI](https://github.com/leonardogolinelli/LineageVI/actions/workflows/ci.yml/badge.svg)](https://github.com/leonardogolinelli/LineageVI/actions/workflows/ci.yml)
+[![CI](https://github.com/leonardogolinelli/PathVelo/actions/workflows/ci.yml/badge.svg)](https://github.com/leonardogolinelli/PathVelo/actions/workflows/ci.yml)
 
 RNA velocity resolved at the level of **gene programs**.
 
 Most RNA velocity methods return one number per gene and cell, which is hard to
-read biologically. LineageVI learns a latent space in which every dimension is
+read biologically. PathVelo learns a latent space in which every dimension is
 a known gene set (a GO term, a pathway, ...) and estimates velocity both per
 gene and per program, so that a question like *"which pathways are being
 switched on as progenitors become beta cells?"* has a direct answer.
@@ -80,7 +80,7 @@ Gene-program velocity is projected into the **primal latent tangent space** via
 the ridge pseudoinverse of the linear masked decoder,
 $\dot{z} = (\dot{x}/\sigma) W (W^\top W + \lambda I)^{-1}$
 (`program_projection="pinv"`, default, $\lambda = 0.1$), matching the primal
-basis of `X_lineagevi` and deconvolving overlapping programs while preserving
+basis of `X_pathvelo` and deconvolving overlapping programs while preserving
 exact additive gene-level `program_contributions`. Exact encoder Jacobian
 pushforward (`program_projection="jvp"`) and legacy covariant transpose
 (`program_projection="dual"`) are also available. Freezing the VAE in Regime 2
@@ -143,8 +143,8 @@ zero starting rates, zero flips, zero labels):
   `0.296`, `+0.103`), and primal `pinv` / `jvp` outperform both legacy
   covariant `dual` (`+0.170`) and unweighted gene-set velocity averaging
   `AVG_BASE` (`+0.169`).
-- **Native root/terminal states & Helmholtz–Hodge pseudotime (`lvi.tl.pseudotime`):**
-  Computes `root_prob`, `terminal_prob`, and global `lineagevi_pseudotime`
+- **Native root/terminal states & Helmholtz–Hodge pseudotime (`pv.tl.pseudotime`):**
+  Computes `root_prob`, `terminal_prob`, and global `pathvelo_pseudotime`
   directly in program space (or gene space) via a one-sided velocity-tilted
   Markov kernel with self-loop absorption and a weighted Helmholtz–Hodge graph
   potential — no scVelo or CellRank required. On the full 89,267-cell mouse
@@ -171,9 +171,20 @@ zero starting rates, zero flips, zero labels):
   $\to$ **`+0.221/+0.201`**, Hodge pseudotime `+0.310` $\to$ **`+0.556`**), and
   **scEU-seq intestinal organoids** (Hodge vs Monocle pseudotime `+0.058/+0.484`
   $\to$ **`+0.294/+0.684`**).
+- **Orthogonal de novo residual gene programs (`fit_residual_programs`, `v0.15.0`):**
+  With the annotated VAE frozen, `model.fit_residual_programs(n_residual="auto", max_residual=12)`
+  learns a small set of sparse de novo gene programs constrained strictly
+  orthogonal to the annotated decoder subspace ($W_{\text{ann}}^\top W_{\text{res}} = 0$,
+  with Horn's parallel analysis + $\ge 1\%$ variance-share auto-selection) to
+  capture unannotated biology without perturbing annotated coordinates or
+  weights. Across 13 directional datasets, it lifts median reconstruction $R^2$
+  from `0.360` to **`0.618`** (`+72%` relative) in `+1.7 s` median while
+  retaining `13/13` positive velocity (`+0.201`), lifting the 89k atlas from
+  `23/29` to **`24/29`** (`R² 0.40 → 0.62`, `+11.0 s`), collapsing to `r_auto=1`
+  on PBMC 68k null, and recovering held-out modules (`z = 0.84–0.97`).
 - **Sparse/focused GMT support (`n_unannotated > 0`, `v0.14.0`):** When working
   with narrow pathway collections (e.g. `WikiPathways`), passing
-  `n_unannotated=16` to `lvi.pp.preprocess` keeps all top HVGs via
+  `n_unannotated=16` to `pv.pp.preprocess` keeps all top HVGs via
   block-diagonal SVD-signed orphan factors (zero overlap with annotated
   programs), rescuing `Pancreas + WikiPathways` from `5/7 (2b) +0.130`
   (`R² = 0.362`) to **`7/7 (0b) +0.403`** (`R² = 0.825`, `AnnOnly 7/7 +0.403`).
@@ -185,8 +196,8 @@ zero starting rates, zero flips, zero labels):
 ## Installation
 
 ```bash
-git clone https://github.com/leonardogolinelli/LineageVI.git
-cd LineageVI
+git clone https://github.com/leonardogolinelli/PathVelo.git
+cd PathVelo
 pip install -e .              # core package (includes offline gene-set panels)
 pip install -e ".[examples]"  # + scVelo for the stream plots in the examples
 ```
@@ -194,61 +205,61 @@ pip install -e ".[examples]"  # + scVelo for the stream plots in the examples
 Or build a reproducible container image (CUDA or lightweight CPU):
 
 ```bash
-docker build --target cuda -t lineagevi:cuda .   # PyTorch 2.5 + CUDA 12.1
-docker build --target cpu  -t lineagevi:cpu  .   # lightweight CPU-only image
+docker build --target cuda -t pathvelo:cuda .   # PyTorch 2.5 + CUDA 12.1
+docker build --target cpu  -t pathvelo:cpu  .   # lightweight CPU-only image
 ```
 
 ## Quick start
 
 For real single-cell data with raw `unspliced`/`spliced` count layers, no
-external GMT download or web API is required — `lvi.pp.preprocess` defaults to
+external GMT download or web API is required — `pv.pp.preprocess` defaults to
 the bundled offline `"reactome"` panel (Reactome Pathways 2024, CC0 1.0):
 
 ```python
-import lineagevi as lvi
+import pathvelo as pv
 
-lvi.pp.preprocess(adata)  # uses bundled offline "reactome" panel by default
-model = lvi.LineageVI(adata)
+pv.pp.preprocess(adata)  # uses bundled offline "reactome" panel by default
+model = pv.PathVelo(adata)
 model.fit()
-model.annotate()  # adds layers["velocity"], obsm["X_lineagevi"], obsm["velocity_gp"]
-lvi.tl.pseudotime(adata)  # native Markov roots/terminals + Helmholtz-Hodge pseudotime
+model.annotate()  # adds layers["velocity"], obsm["X_pathvelo"], obsm["velocity_gp"]
+pv.tl.pseudotime(adata)  # native Markov roots/terminals + Helmholtz-Hodge pseudotime
 ```
 
 The package also ships a small simulator with known ground truth, so this runs
 in a few seconds on a laptop without downloading anything:
 
 ```python
-import lineagevi as lvi
+import pathvelo as pv
 
-adata = lvi.datasets.simulate()
-model = lvi.LineageVI(adata)
+adata = pv.datasets.simulate()
+model = pv.PathVelo(adata)
 model.fit(epochs_vae=100, epochs_velocity=100)
-model.annotate()  # adds layers["velocity"], obsm["X_lineagevi"], obsm["velocity_gp"], ...
+model.annotate()  # adds layers["velocity"], obsm["X_pathvelo"], obsm["velocity_gp"], ...
 
 # Does the velocity cross known boundaries in the right direction? (+1 forward, -1 backward)
-lvi.metrics.cross_boundary_correctness(
+pv.metrics.cross_boundary_correctness(
     adata, "stage", [("early", "mid"), ("mid", "late"), ("late", "end")]
 )
 
 # Native root/terminal state detection and Helmholtz-Hodge velocity pseudotime
-lvi.tl.pseudotime(adata)  # adds lineagevi_pseudotime, root_prob, terminal_prob to adata.obs
+pv.tl.pseudotime(adata)  # adds pathvelo_pseudotime, root_prob, terminal_prob to adata.obs
 
 # In-silico knock-out of one gene in one group of cells
 knockout = model.perturb_genes("gene_0", groupby="stage", group="mid")
 knockout.programs.head()
 
 # Program activity and program velocity along inferred pseudotime (optional color= for clusters)
-lvi.pl.program_trends(adata, ["program_1", "program_2"], color="stage")
+pv.pl.program_trends(adata, ["program_1", "program_2"], color="stage")
 ```
 
 For **metabolic-labelling data** (`new`/`total` RNA layers, e.g. scEU-seq, scNT-seq, sci-fate):
 
 ```python
-lvi.pp.preprocess(adata, mode="labeling", batch_key="Condition_Id")
-model = lvi.LineageVI(adata, mode="labeling", batch_key="Condition_Id", labeling_time_key="time")
+pv.pp.preprocess(adata, mode="labeling", batch_key="Condition_Id")
+model = pv.PathVelo(adata, mode="labeling", batch_key="Condition_Id", labeling_time_key="time")
 model.fit()
 model.annotate()
-lvi.tl.pseudotime(adata)
+pv.tl.pseudotime(adata)
 ```
 
 For real data, [`examples/pancreas.py`](examples/pancreas.py) runs the whole
@@ -260,7 +271,7 @@ python examples/pancreas.py --out outputs/pancreas
 
 ### Input
 
-`LineageVI` expects an `AnnData` with
+`PathVelo` expects an `AnnData` with
 
 | where | what |
 | --- | --- |
@@ -269,11 +280,11 @@ python examples/pancreas.py --out outputs/pancreas
 | `uns["terms"]` | program names (optional) |
 | `obsm["knn_indices"]` | indices of each cell's nearest neighbours |
 
-`lvi.pp.preprocess(adata)` (default `gene_sets="reactome"`, or pass `"hallmark"`,
+`pv.pp.preprocess(adata)` (default `gene_sets="reactome"`, or pass `"hallmark"`,
 `"go_bp"`, a custom GMT path, or a dict) produces all of these from raw
 spliced/unspliced counts using shared `(u + s)` library-size normalisation and
 `n_neighbors=30` local smoothing, and keeps normalised `layers["unspliced"]`
-and `layers["spliced"]` so `lvi.pp.splicing_signal_quality` can weight genes
+and `layers["spliced"]` so `pv.pp.splicing_signal_quality` can weight genes
 by signal-to-noise during velocity training.
 
 For datasets spanning multiple **technical replicate batches** (plates, lanes,
@@ -282,15 +293,15 @@ or pulse/chase conditions with different intron-capture efficiencies), pass
 splicing calibration stay strictly within each batch:
 
 ```python
-lvi.pp.preprocess(adata, batch_key="sample")
-model = lvi.LineageVI(adata, batch_key="sample")
+pv.pp.preprocess(adata, batch_key="sample")
+model = pv.PathVelo(adata, batch_key="sample")
 ```
 
 Do **not** pass confounded developmental timepoints as `batch_key`.
 
 ## Choosing gene programs
 
-LineageVI ships three compact, commercial-safe (CC0 1.0 / CC BY 4.0) offline
+PathVelo ships three compact, commercial-safe (CC0 1.0 / CC BY 4.0) offline
 gene-set panels directly inside the package (zero internet access required;
 human symbols match mouse genes automatically):
 
@@ -302,21 +313,21 @@ You can also pass any local `.gmt` file, Python `dict[str, list[str]]`, or
 optionally fetch additional libraries from Enrichr:
 
 ```python
-lvi.pp.list_builtin_gene_sets()  # ['reactome', 'hallmark', 'go_bp']
-lvi.pp.preprocess(adata, "hallmark", max_genes_per_program=300, max_program_overlap=0.5)
-lvi.pp.program_summary(adata)
+pv.pp.list_builtin_gene_sets()  # ['reactome', 'hallmark', 'go_bp']
+pv.pp.preprocess(adata, "hallmark", max_genes_per_program=300, max_program_overlap=0.5)
+pv.pp.program_summary(adata)
 
 # Optional: download any additional library from Enrichr (when online)
-# lvi.pp.list_enrichr_libraries()
-# gmt = lvi.pp.download_enrichr_library("GO_Biological_Process_2023", "gene_sets/go_bp.gmt")
+# pv.pp.list_enrichr_libraries()
+# gmt = pv.pp.download_enrichr_library("GO_Biological_Process_2023", "gene_sets/go_bp.gmt")
 
-lvi.pp.shuffle_gene_programs(adata)  # control: same structure, random membership
-control = lvi.LineageVI(adata, mask_key="mask_shuffled")
+pv.pp.shuffle_gene_programs(adata)  # control: same structure, random membership
+control = pv.PathVelo(adata, mask_key="mask_shuffled")
 ```
 
 - **Deterministic decoder weight signs (`Convex1S`).** Every membership's
   `+1 / -1` sign is determined deterministically before training via
-  `lvi.convex_program_signs` so repressed/opposing genes stay active without
+  `pv.convex_program_signs` so repressed/opposing genes stay active without
   losing cross-seed sign reproducibility.
 - **Always run the shuffled control.** Whatever an annotated collection gains
   in reconstruction and program trend consistency beyond `mask_shuffled` is
@@ -329,14 +340,14 @@ control = lvi.LineageVI(adata, mask_key="mask_shuffled")
 
 | module | contents |
 | --- | --- |
-| `lvi.LineageVI` | build, `fit`, `get_outputs`, `annotate`, `to_program_adata`, `program_weights`, `program_contributions`, `perturb_genes`, `perturb_programs`, `velocity_uncertainty`, `diagnostics`, `save` / `load` |
-| `lvi.convex_program_signs` | strictly convex 1-step joint (`Convex1S`) deterministic decoder sign rule |
-| `lvi.pp` | `preprocess` (shared `u+s` norm, default offline `"reactome"` panel), `list_builtin_gene_sets`, `load_builtin_gene_sets`, `splicing_signal_quality`, `add_gene_programs`, `moments`, `neighbor_graph`, `knn_indices`, `read_gmt`, Enrichr & redundancy/shuffle controls |
-| `lvi.tl` | `pseudotime` (native Markov roots/terminals + Helmholtz–Hodge pseudotime + `gradient_fraction` diagnostic), `differential` (one-vs-rest test on any layer or program matrix) |
-| `lvi.metrics` | `cross_boundary_correctness` (`score`, `reverse`, `net`), `steady_state_agreement`, `in_cluster_coherence`, `trend_consistency`, `velocity_agreement` |
-| `lvi.pl` | `phase_plane`, `program_trends`, `loss_curves` |
-| `lvi.datasets` | `simulate` (splicing) and `simulate_labeling` (pulse metabolic labelling) with ground-truth velocity |
-| `lvi.module`, `lvi.training` | PyTorch network, antisymmetric splicing-directed loss and two-regime training loop |
+| `pv.PathVelo` | build, `fit`, `fit_residual_programs`, `get_outputs`, `annotate`, `to_program_adata`, `program_weights`, `residual_weights`, `residual_summary`, `program_contributions`, `perturb_genes`, `perturb_programs`, `velocity_uncertainty`, `diagnostics`, `save` / `load` |
+| `pv.convex_program_signs` | strictly convex 1-step joint (`Convex1S`) deterministic decoder sign rule |
+| `pv.pp` | `preprocess` (shared `u+s` norm, default offline `"reactome"` panel), `list_builtin_gene_sets`, `load_builtin_gene_sets`, `splicing_signal_quality`, `add_gene_programs`, `moments`, `neighbor_graph`, `knn_indices`, `read_gmt`, Enrichr & redundancy/shuffle controls |
+| `pv.tl` | `pseudotime` (native Markov roots/terminals + Helmholtz–Hodge pseudotime + `gradient_fraction` diagnostic), `differential` (one-vs-rest test on any layer or program matrix) |
+| `pv.metrics` | `cross_boundary_correctness` (`score`, `reverse`, `net`), `steady_state_agreement`, `in_cluster_coherence`, `trend_consistency`, `velocity_agreement` |
+| `pv.pl` | `phase_plane`, `program_trends`, `loss_curves` |
+| `pv.datasets` | `simulate` (splicing) and `simulate_labeling` (pulse metabolic labelling) with ground-truth velocity |
+| `pv.module`, `pv.training` | PyTorch network, antisymmetric splicing-directed loss and two-regime training loop |
 
 ## Limitations
 
@@ -346,7 +357,7 @@ control = lvi.LineageVI(adata, mask_key="mask_shuffled")
   transcriptional boosts or cell-type-specific intron-length shifts (e.g.
   `Mono_2→DCs` on human CD34+ bone marrow, mature granule neurons on dentate
   gyrus, and `Paraxial→Somitic mesoderm` on the whole-embryo gastrulation
-  atlas). Always inspect both `net` in `lvi.metrics.cross_boundary_correctness`
+  atlas). Always inspect both `net` in `pv.metrics.cross_boundary_correctness`
   and interior cluster flow, not one-way scores alone.
 - **Technical batches vs biological timepoints.** `batch_key` removes cross-batch
   intron-capture artefacts across technical replicates without altering raw
@@ -373,7 +384,7 @@ The exact package versions of the development environment are pinned in
 
 ## Related work
 
-LineageVI combines ideas from VEGA (Seninge et al., 2021) and expiMap
+PathVelo combines ideas from VEGA (Seninge et al., 2021) and expiMap
 (Lotfollahi et al., 2023) for masked gene-program autoencoders, cell-specific
 kinetics as in cellDancer (Li et al., 2023), posterior-sampling uncertainty as
 in veloVI (Gayoso et al., 2024), and preprocessing/visualisation conventions

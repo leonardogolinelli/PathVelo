@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "lineagevi"
+name = "pathvelo"
 description = "RNA velocity resolved at the level of gene programs"
 readme = "README.md"
 authors = [{ name = "Leonardo Golinelli" }]
@@ -26,16 +26,16 @@ examples = ["scvelo>=0.3.3", "igraph", "leidenalg"]
 dev = ["pytest>=7", "ruff"]
 
 [project.urls]
-Homepage = "https://github.com/leonardogolinelli/LineageVI"
+Homepage = "https://github.com/leonardogolinelli/PathVelo"
 
 [tool.setuptools.dynamic]
-version = { attr = "lineagevi.__version__" }
+version = { attr = "pathvelo.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-lineagevi = ["data/gene_sets/*.gmt", "data/gene_sets/ATTRIBUTION.md"]
+pathvelo = ["data/gene_sets/*.gmt", "data/gene_sets/ATTRIBUTION.md"]
 
 [tool.ruff]
 line-length = 100

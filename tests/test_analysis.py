@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-import lineagevi as lvi
+import pathvelo as pv
 
 
 def test_gmt_and_gene_program_mask(adata, tmp_path):
@@ -12,16 +12,16 @@ def test_gmt_and_gene_program_mask(adata, tmp_path):
         "small\t\tGENE_0\tGENE_1\n"
         "big\tdescription\t" + "\t".join(f"GENE_{i}" for i in range(20)) + "\tNOT_A_GENE\n"
     )
-    assert list(lvi.pp.read_gmt(gmt)) == ["small", "big"]
+    assert list(pv.pp.read_gmt(gmt)) == ["small", "big"]
 
-    lvi.pp.add_gene_programs(adata, gmt, min_genes=5)  # upper-case symbols still match
+    pv.pp.add_gene_programs(adata, gmt, min_genes=5)  # upper-case symbols still match
     assert adata.uns["terms"] == ["big"]
     assert adata.varm["mask"][:, 0].tolist() == [1] * 20 + [0] * 40
 
-    lvi.pp.filter_genes_in_programs(adata, min_genes=5)
+    pv.pp.filter_genes_in_programs(adata, min_genes=5)
     assert adata.n_vars == 20
     with pytest.raises(ValueError, match="No gene set"):
-        lvi.pp.add_gene_programs(adata, gmt, min_genes=500)
+        pv.pp.add_gene_programs(adata, gmt, min_genes=500)
 
 
 def test_knn_indices_are_nearest_first_and_exclude_self(adata):
@@ -29,17 +29,17 @@ def test_knn_indices_are_nearest_first_and_exclude_self(adata):
     distances = np.abs(points - points.T)
     small = adata[:4].copy()
     small.obsp["distances"] = sp.csr_matrix(distances)
-    lvi.pp.knn_indices(small, k=2)
+    pv.pp.knn_indices(small, k=2)
     assert small.obsm["knn_indices"].tolist() == [[1, 2], [0, 2], [1, 0], [2, 1]]
     with pytest.raises(ValueError, match="neighbours"):
-        lvi.pp.knn_indices(small, k=4)
+        pv.pp.knn_indices(small, k=4)
 
 
 def test_differential_finds_a_planted_shift(adata):
     adata.layers["signal"] = np.random.default_rng(0).normal(size=adata.shape)
     late = (adata.obs["stage"] == "late").to_numpy()
     adata.layers["signal"][late, 3] += 5
-    table = lvi.tl.differential(adata, "stage", key="signal")
+    table = pv.tl.differential(adata, "stage", key="signal")
     top = table.query("group == 'late'").iloc[0]
     assert top["feature"] == "gene_3" and top["difference"] > 3 and top["padj"] < 1e-6
     assert set(table["group"]) == set(adata.obs["stage"].astype(str))
@@ -69,7 +69,7 @@ def test_perturbing_to_the_observed_value_changes_nothing(trained):
     adata = trained.adata.copy()
     adata.layers["Mu"][:, 0] = 0.0
     adata.layers["Ms"][:, 0] = 0.0
-    model = lvi.LineageVI(adata, n_hidden=32, cluster_key="stage", device="cpu")
+    model = pv.PathVelo(adata, n_hidden=32, cluster_key="stage", device="cpu")
     model.module.load_state_dict(trained.module.state_dict())
     result = model.perturb_genes("gene_0", value=0.0)
     assert (result.genes["difference"] == 0).all()
@@ -121,10 +121,10 @@ def test_velocity_uncertainty(trained):
 def test_cross_boundary_correctness_on_ground_truth(adata):
     """With the true velocity, flow must cross stage boundaries forwards, not backwards."""
     transitions = [("early", "mid"), ("mid", "late"), ("late", "end")]
-    forward = lvi.metrics.cross_boundary_correctness(
+    forward = pv.metrics.cross_boundary_correctness(
         adata, "stage", transitions, velocity="true_velocity"
     )
-    backward = lvi.metrics.cross_boundary_correctness(
+    backward = pv.metrics.cross_boundary_correctness(
         adata, "stage", [(b, a) for a, b in transitions], velocity="true_velocity"
     )
     assert (forward["n_cells"] > 0).all()
@@ -148,7 +148,7 @@ def test_cross_boundary_net_is_not_fooled_by_pointing_at_neighbours(adata):
             if len(across):
                 fake[i] = (x[across] - x[i]).mean(0)
     adata.layers["fake"] = fake
-    row = lvi.metrics.cross_boundary_correctness(
+    row = pv.metrics.cross_boundary_correctness(
         adata, "stage", [("early", "mid")], velocity="fake"
     ).iloc[0]
     assert row["score"] > 0.5 and row["reverse"] > 0.5
@@ -156,7 +156,7 @@ def test_cross_boundary_net_is_not_fooled_by_pointing_at_neighbours(adata):
 
 
 def test_in_cluster_coherence(adata):
-    coherence = lvi.metrics.in_cluster_coherence(adata, "stage", velocity="true_velocity")
+    coherence = pv.metrics.in_cluster_coherence(adata, "stage", velocity="true_velocity")
     assert set(coherence.index) == {"early", "mid", "late", "end"}
     assert (coherence > 0.5).all()
 
@@ -165,18 +165,18 @@ def test_plots_run(trained):
     import matplotlib
 
     matplotlib.use("Agg")
-    assert len(lvi.pl.loss_curves(trained.history)) == 2
-    ax = lvi.pl.phase_plane(trained.adata, "gene_0", color="stage")
+    assert len(pv.pl.loss_curves(trained.history)) == 2
+    ax = pv.pl.phase_plane(trained.adata, "gene_0", color="stage")
     assert ax.get_xlabel() == "spliced"
 
 
 def test_trend_consistency_on_ground_truth(adata):
     """The true velocity is the time derivative of spliced abundance, so it must agree."""
-    scores = lvi.metrics.trend_consistency(adata, "time", activity="Ms", velocity="true_velocity")
+    scores = pv.metrics.trend_consistency(adata, "time", activity="Ms", velocity="true_velocity")
     assert list(scores.index) == list(adata.var_names)
     assert scores.median() > 0.9
     adata.layers["backwards"] = -adata.layers["true_velocity"]
-    flipped = lvi.metrics.trend_consistency(adata, "time", activity="Ms", velocity="backwards")
+    flipped = pv.metrics.trend_consistency(adata, "time", activity="Ms", velocity="backwards")
     assert flipped.median() < -0.9
 
 
@@ -184,23 +184,23 @@ def test_program_trends_plot(trained):
     import matplotlib
 
     matplotlib.use("Agg")
-    axes = lvi.pl.program_trends(trained.adata, ["program_0", "program_3"], "time")
+    axes = pv.pl.program_trends(trained.adata, ["program_0", "program_3"], "time")
     assert axes.shape == (2, 2)
-    axes_cat = lvi.pl.program_trends(
+    axes_cat = pv.pl.program_trends(
         trained.adata, ["program_0", "program_3"], "time", color="stage"
     )
     assert axes_cat.shape == (2, 2)
     assert len(axes_cat[0, 0].figure.legends) == 1
-    axes_num = lvi.pl.program_trends(trained.adata, "program_0", "time", color="time")
+    axes_num = pv.pl.program_trends(trained.adata, "program_0", "time", color="time")
     assert axes_num.shape == (2, 1)
     with pytest.raises(KeyError, match="Unknown programs"):
-        lvi.pl.program_trends(trained.adata, "nope", "time")
+        pv.pl.program_trends(trained.adata, "nope", "time")
     with pytest.raises(KeyError, match="not found"):
-        lvi.pl.program_trends(trained.adata, "program_0", "time", color="missing_col")
+        pv.pl.program_trends(trained.adata, "program_0", "time", color="missing_col")
 
 
 def test_simulated_velocities_are_the_time_derivatives_of_the_abundances():
-    adata = lvi.datasets.simulate(n_cells=4000, n_genes=40, n_programs=4, noise=0.0)
+    adata = pv.datasets.simulate(n_cells=4000, n_genes=40, n_programs=4, noise=0.0)
     time = adata.obs["time"].to_numpy()
     for abundance, velocity in [("Ms", "true_velocity"), ("Mu", "true_velocity_u")]:
         slope = np.gradient(adata.layers[abundance].astype(float), time, axis=0)
@@ -212,7 +212,7 @@ def test_preprocess_from_raw_counts():
     """The full pipeline runs on raw counts with scanpy only and yields a trainable AnnData."""
     import anndata as ad
 
-    source = lvi.datasets.simulate(n_cells=300, n_genes=80, n_programs=4)
+    source = pv.datasets.simulate(n_cells=300, n_genes=80, n_programs=4)
     rng = np.random.default_rng(0)
     raw = ad.AnnData(
         X=np.zeros(source.shape, dtype=np.float32),
@@ -228,7 +228,7 @@ def test_preprocess_from_raw_counts():
     }
     gene_sets["tiny"] = ["gene_0", "gene_1"]
 
-    out = lvi.pp.preprocess(raw, gene_sets, n_top_genes=60, n_pcs=10, n_neighbors=15, k=10)
+    out = pv.pp.preprocess(raw, gene_sets, n_top_genes=60, n_pcs=10, n_neighbors=15, k=10)
     assert out is raw
     assert raw.n_vars <= 60 and "tiny" not in raw.uns["terms"]
     assert raw.varm["mask"].shape == (raw.n_vars, len(raw.uns["terms"]))
@@ -238,7 +238,7 @@ def test_preprocess_from_raw_counts():
     # smoothing averages over neighbours, so it must reduce cell-to-cell variance
     assert raw.layers["Ms"].var(0).mean() < raw.layers["spliced"].toarray().var(0).mean()
 
-    model = lvi.LineageVI(raw, n_hidden=16, device="cpu")
+    model = pv.PathVelo(raw, n_hidden=16, device="cpu")
     model.fit(epochs_vae=2, epochs_velocity=2)
     assert np.isfinite(model.get_outputs()["velocity"]).all()
 
@@ -268,12 +268,12 @@ def test_shared_normalization_preserves_cellular_unspliced_fraction():
 
     shared = build()
     shared.var_names = gene_names
-    lvi.pp.preprocess(
+    pv.pp.preprocess(
         shared, gene_sets, n_top_genes=40, n_pcs=5, n_neighbors=15, k=10, shared_normalization=True
     )
     sep = build()
     sep.var_names = gene_names
-    lvi.pp.preprocess(
+    pv.pp.preprocess(
         sep, gene_sets, n_top_genes=40, n_pcs=5, n_neighbors=15, k=10, shared_normalization=False
     )
 
@@ -288,7 +288,7 @@ def test_shared_normalization_preserves_cellular_unspliced_fraction():
     # Separate normalisation forces every cell to the same unspliced and spliced totals.
     assert abs(ratio_sp[:100].mean() - ratio_sp[100:].mean()) < 0.05
 
-    q = lvi.pp.splicing_signal_quality(shared)
+    q = pv.pp.splicing_signal_quality(shared)
     assert q.shape == (shared.n_vars,) and (q >= 0).all() and (q <= 1).all()
 
 
@@ -297,7 +297,7 @@ def test_moments_average_over_graph_neighbours(adata):
     small.layers["unspliced"] = np.array([[3.0], [6.0], [9.0]]) * np.ones((3, small.n_vars))
     small.layers["spliced"] = small.layers["unspliced"] * 2
     small.obsp["connectivities"] = sp.csr_matrix(np.array([[0, 1, 0], [1, 0, 0], [0, 0, 0.0]]))
-    lvi.pp.moments(small)
+    pv.pp.moments(small)
     assert small.layers["Mu"][:, 0].tolist() == [4.5, 4.5, 9.0]  # cells 0, 1 pooled; cell 2 alone
     assert small.layers["Ms"][:, 0].tolist() == [9.0, 9.0, 18.0]
 
@@ -316,12 +316,12 @@ def _toy_programs(adata):
 
 def test_program_overlap_and_summary(adata):
     _toy_programs(adata)
-    overlap = lvi.pp.program_overlap(adata)
+    overlap = pv.pp.program_overlap(adata)
     assert overlap.loc["A", "B"] == pytest.approx(19 / 20)
     assert overlap.loc["C", "D"] == pytest.approx(5 / 20)
     assert overlap.loc["A", "C"] == 0 and (np.diag(overlap) == 1).all()
 
-    summary = lvi.pp.program_summary(adata)
+    summary = pv.pp.program_summary(adata)
     assert summary["n_programs"] == 4 and summary["n_genes"] == 60
     assert summary["genes_without_program"] == 20  # genes 20-29 and 50-59
     assert summary["max_genes_per_program"] == 20
@@ -331,29 +331,29 @@ def test_program_overlap_and_summary(adata):
 
 def test_remove_redundant_programs_keeps_the_larger_one(adata):
     _toy_programs(adata)
-    removed = lvi.pp.remove_redundant_programs(adata, max_overlap=0.5)
+    removed = pv.pp.remove_redundant_programs(adata, max_overlap=0.5)
     assert removed == ["B"]
     assert adata.uns["terms"] == ["A", "C", "D"]
     assert adata.varm["mask"].shape == (60, 3)
-    assert lvi.pp.remove_redundant_programs(adata, max_overlap=0.2) == ["D"]
+    assert pv.pp.remove_redundant_programs(adata, max_overlap=0.2) == ["D"]
 
 
 def test_shuffled_programs_keep_structure_but_not_membership(adata):
-    lvi.pp.shuffle_gene_programs(adata, seed=1)
+    pv.pp.shuffle_gene_programs(adata, seed=1)
     original, shuffled = adata.varm["mask"], adata.varm["mask_shuffled"]
     assert not np.array_equal(original, shuffled)
     np.testing.assert_array_equal(original.sum(0), shuffled.sum(0))  # program sizes
     np.testing.assert_array_equal(np.sort(original.sum(1)), np.sort(shuffled.sum(1)))
     np.testing.assert_array_equal(original.T @ original, shuffled.T @ shuffled)  # overlaps
-    model = lvi.LineageVI(adata, mask_key="mask_shuffled", n_hidden=16, device="cpu")
+    model = pv.PathVelo(adata, mask_key="mask_shuffled", n_hidden=16, device="cpu")
     assert model.module.decoder.mask.sum().item() == original.sum()
 
 
 def test_velocity_agreement(adata):
     other = adata[:, ::2].copy()  # half of the genes, to check the alignment
     other.layers["true_velocity"] = -other.layers["true_velocity"]
-    same = lvi.metrics.velocity_agreement(adata, adata, velocity="true_velocity")
-    flipped = lvi.metrics.velocity_agreement(adata, other, velocity="true_velocity")
+    same = pv.metrics.velocity_agreement(adata, adata, velocity="true_velocity")
+    flipped = pv.metrics.velocity_agreement(adata, other, velocity="true_velocity")
     assert len(same) == adata.n_obs
     moving = np.linalg.norm(adata.layers["true_velocity"], axis=1) > 0
     assert 0 < moving.sum() and same[~moving].isna().all()  # cells at rest have no direction
@@ -376,15 +376,15 @@ def test_enrichr_helpers_parse_the_service_responses(monkeypatch, tmp_path):
         return io.BytesIO(b"set_1\t\tGENE_0\tGENE_1\n")
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
-    assert list(lvi.pp.list_enrichr_libraries()["libraryName"]) == ["A_lib", "B_lib"]
-    path = lvi.pp.download_enrichr_library("A_lib", tmp_path / "sets" / "a.gmt")
-    assert lvi.pp.read_gmt(path) == {"set_1": ["GENE_0", "GENE_1"]}
+    assert list(pv.pp.list_enrichr_libraries()["libraryName"]) == ["A_lib", "B_lib"]
+    path = pv.pp.download_enrichr_library("A_lib", tmp_path / "sets" / "a.gmt")
+    assert pv.pp.read_gmt(path) == {"set_1": ["GENE_0", "GENE_1"]}
 
 
 def test_steady_state_agreement_separates_forward_from_reversed(adata):
     adata.layers["backwards"] = -adata.layers["true_velocity"]
-    forward = lvi.metrics.steady_state_agreement(adata, velocity="true_velocity")
-    backward = lvi.metrics.steady_state_agreement(adata, velocity="backwards")
+    forward = pv.metrics.steady_state_agreement(adata, velocity="true_velocity")
+    backward = pv.metrics.steady_state_agreement(adata, velocity="backwards")
     assert list(forward.index) == list(adata.obs_names)
     assert forward.median() > 0.7 and backward.median() < -0.7
 
@@ -392,11 +392,11 @@ def test_steady_state_agreement_separates_forward_from_reversed(adata):
 def test_neighbor_graph_is_exact_and_usable_by_knn_indices(adata):
     rng = np.random.default_rng(0)
     adata.obsm["X_pca"] = rng.normal(size=(adata.n_obs, 5)).astype(np.float32)
-    lvi.pp.neighbor_graph(adata, n_neighbors=16)
+    pv.pp.neighbor_graph(adata, n_neighbors=16)
     distances, linked = adata.obsp["distances"], adata.obsp["connectivities"]
     assert (np.diff(distances.indptr) == 15).all()  # 15 neighbours each, the cell itself excluded
     assert (linked != linked.T).nnz == 0 and linked.diagonal().sum() == 0
-    lvi.pp.knn_indices(adata, k=10)
+    pv.pp.knn_indices(adata, k=10)
     x = adata.obsm["X_pca"]
     brute = np.argsort(((x[:, None, :] - x[None, :, :]) ** 2).sum(-1), axis=1)[:, 1:11]
     np.testing.assert_array_equal(adata.obsm["knn_indices"], brute)
@@ -405,7 +405,7 @@ def test_neighbor_graph_is_exact_and_usable_by_knn_indices(adata):
 def test_preprocess_with_batch_key_keeps_graph_and_training_within_batch():
     import anndata as ad
 
-    source = lvi.datasets.simulate(n_cells=120, n_genes=60, n_programs=4)
+    source = pv.datasets.simulate(n_cells=120, n_genes=60, n_programs=4)
     rng = np.random.default_rng(3)
     raw = ad.AnnData(
         X=np.zeros(source.shape, dtype=np.float32),
@@ -423,7 +423,7 @@ def test_preprocess_with_batch_key_keeps_graph_and_training_within_batch():
         f"set_{p}": list(source.var_names[source.varm["mask"][:, p] == 1]) for p in range(4)
     }
 
-    lvi.pp.preprocess(
+    pv.pp.preprocess(
         raw, gene_sets, n_top_genes=60, n_pcs=8, n_neighbors=15, k=10, batch_key="batch"
     )
     # Zero cross-batch edges in connectivities, distances, and knn_indices.
@@ -435,14 +435,14 @@ def test_preprocess_with_batch_key_keeps_graph_and_training_within_batch():
     assert nb.shape == (120, 10)
     assert (batches[nb] == batches[:, None]).all()
 
-    q = lvi.pp.splicing_signal_quality(raw, batch_key="batch")
+    q = pv.pp.splicing_signal_quality(raw, batch_key="batch")
     assert q.shape == (raw.n_vars,) and (q >= 0).all() and (q <= 1).all()
 
-    model = lvi.LineageVI(raw, n_hidden=16, batch_key="batch", device="cpu")
+    model = pv.PathVelo(raw, n_hidden=16, batch_key="batch", device="cpu")
     model.fit(epochs_vae=2, epochs_velocity=2)
     assert np.isfinite(model.get_outputs()["velocity"]).all()
     with pytest.raises(KeyError, match="missing_batch"):
-        lvi.LineageVI(raw, batch_key="missing_batch")
+        pv.PathVelo(raw, batch_key="missing_batch")
 
 
 def test_pseudotime_recovers_roots_terminals_and_ordering(adata, trained):
@@ -450,14 +450,14 @@ def test_pseudotime_recovers_roots_terminals_and_ordering(adata, trained):
     from scipy.stats import spearmanr
 
     # Gene space with known analytic velocity
-    res = lvi.tl.pseudotime(
+    res = pv.tl.pseudotime(
         adata, space="gene", velocity_key="true_velocity", n_neighbors=15, copy_transitions=True
     )
-    assert list(res.columns) == ["lineagevi_pseudotime", "root_prob", "terminal_prob"]
-    assert res["lineagevi_pseudotime"].between(0.0, 1.0).all()
+    assert list(res.columns) == ["pathvelo_pseudotime", "root_prob", "terminal_prob"]
+    assert res["pathvelo_pseudotime"].between(0.0, 1.0).all()
     assert res["root_prob"].between(0.0, 1.0).all()
     assert res["terminal_prob"].between(0.0, 1.0).all()
-    assert spearmanr(res["lineagevi_pseudotime"], adata.obs["time"]).statistic > 0.9
+    assert spearmanr(res["pathvelo_pseudotime"], adata.obs["time"]).statistic > 0.9
     assert (
         res.loc[adata.obs["stage"] == "early", "root_prob"].mean()
         > res.loc[adata.obs["stage"] == "end", "root_prob"].mean()
@@ -466,7 +466,7 @@ def test_pseudotime_recovers_roots_terminals_and_ordering(adata, trained):
         res.loc[adata.obs["stage"] == "end", "terminal_prob"].mean()
         > res.loc[adata.obs["stage"] == "early", "terminal_prob"].mean()
     )
-    meta = adata.uns["lineagevi_pseudotime"]
+    meta = adata.uns["pathvelo_pseudotime"]
     assert meta["gradient_fraction"] > 0.7
     assert meta["n_components"] == 1
     assert len(meta["root_cells"]) > 0 and len(meta["terminal_cells"]) > 0
@@ -478,8 +478,8 @@ def test_pseudotime_recovers_roots_terminals_and_ordering(adata, trained):
 
     # Reversing velocity flips pseudotime and swaps root/terminal enrichment
     adata.layers["rev_velocity"] = -adata.layers["true_velocity"]
-    rev = lvi.tl.pseudotime(adata, space="gene", velocity_key="rev_velocity", n_neighbors=15)
-    assert spearmanr(rev["lineagevi_pseudotime"], adata.obs["time"]).statistic < -0.9
+    rev = pv.tl.pseudotime(adata, space="gene", velocity_key="rev_velocity", n_neighbors=15)
+    assert spearmanr(rev["pathvelo_pseudotime"], adata.obs["time"]).statistic < -0.9
     assert (
         rev.loc[adata.obs["stage"] == "end", "root_prob"].mean()
         > rev.loc[adata.obs["stage"] == "early", "root_prob"].mean()
@@ -488,16 +488,16 @@ def test_pseudotime_recovers_roots_terminals_and_ordering(adata, trained):
     # Random incoherent velocities produce a much lower Hodge gradient fraction
     rng = np.random.default_rng(42)
     adata.layers["noise_velocity"] = rng.normal(size=adata.shape).astype(np.float32)
-    lvi.tl.pseudotime(adata, space="gene", velocity_key="noise_velocity", n_neighbors=15)
-    assert adata.uns["lineagevi_pseudotime"]["gradient_fraction"] < 0.35
+    pv.tl.pseudotime(adata, space="gene", velocity_key="noise_velocity", n_neighbors=15)
+    assert adata.uns["pathvelo_pseudotime"]["gradient_fraction"] < 0.35
 
     # Default program-space call on trained model plugs directly into pl.program_trends
     import matplotlib
 
     matplotlib.use("Agg")
-    prog_res = lvi.tl.pseudotime(trained.adata, n_neighbors=15)
-    assert np.isfinite(prog_res["lineagevi_pseudotime"]).all()
-    axes = lvi.pl.program_trends(trained.adata, ["program_0"])
+    prog_res = pv.tl.pseudotime(trained.adata, n_neighbors=15)
+    assert np.isfinite(prog_res["pathvelo_pseudotime"]).all()
+    axes = pv.pl.program_trends(trained.adata, ["program_0"])
     assert axes.shape == (2, 1)
 
 
@@ -530,34 +530,34 @@ def test_pseudotime_handles_branching_disconnected_components_and_root_overrides
         X=np.zeros((155, 4), dtype=np.float32),
         obs=pd.DataFrame({"group": groups}, index=[f"c{i}" for i in range(155)]),
     )
-    toy.obsm["X_lineagevi"] = x.astype(np.float32)
+    toy.obsm["X_pathvelo"] = x.astype(np.float32)
     toy.obsm["velocity_gp"] = v.astype(np.float32)
 
-    hodge = lvi.tl.pseudotime(toy, n_neighbors=12)
-    assert toy.uns["lineagevi_pseudotime"]["n_components"] == 2
-    assert spearmanr(hodge["lineagevi_pseudotime"].to_numpy()[:140], t_true).statistic > 0.95
+    hodge = pv.tl.pseudotime(toy, n_neighbors=12)
+    assert toy.uns["pathvelo_pseudotime"]["n_components"] == 2
+    assert spearmanr(hodge["pathvelo_pseudotime"].to_numpy()[:140], t_true).statistic > 0.95
 
-    pinned_grp = lvi.tl.pseudotime(toy, n_neighbors=12, root_groupby="group", root_group="root")
-    assert spearmanr(pinned_grp["lineagevi_pseudotime"].to_numpy()[:140], t_true).statistic > 0.95
+    pinned_grp = pv.tl.pseudotime(toy, n_neighbors=12, root_groupby="group", root_group="root")
+    assert spearmanr(pinned_grp["pathvelo_pseudotime"].to_numpy()[:140], t_true).statistic > 0.95
 
-    pinned_cells = lvi.tl.pseudotime(toy, n_neighbors=12, root_cells=["c0", "c1", "c2"])
-    assert spearmanr(pinned_cells["lineagevi_pseudotime"].to_numpy()[:140], t_true).statistic > 0.95
+    pinned_cells = pv.tl.pseudotime(toy, n_neighbors=12, root_cells=["c0", "c1", "c2"])
+    assert spearmanr(pinned_cells["pathvelo_pseudotime"].to_numpy()[:140], t_true).statistic > 0.95
 
     with pytest.raises(ValueError, match="space"):
-        lvi.tl.pseudotime(toy, space="bad")
+        pv.tl.pseudotime(toy, space="bad")
     with pytest.raises(ValueError, match="not both"):
-        lvi.tl.pseudotime(toy, root_cells=[0], root_groupby="group", root_group="root")
+        pv.tl.pseudotime(toy, root_cells=[0], root_groupby="group", root_group="root")
     with pytest.raises(KeyError, match="Unknown root cell"):
-        lvi.tl.pseudotime(toy, root_cells=["missing_cell"])
+        pv.tl.pseudotime(toy, root_cells=["missing_cell"])
     with pytest.raises(IndexError, match="out of range"):
-        lvi.tl.pseudotime(toy, root_cells=[999])
+        pv.tl.pseudotime(toy, root_cells=[999])
 
 
 def test_unannotated_orphan_factors_preserve_hvgs_and_block_diagonal_mask():
     """n_unannotated > 0 keeps orphan HVGs with block-diagonal SVD-signed residual factors."""
     import anndata as ad
 
-    source = lvi.datasets.simulate(n_cells=200, n_genes=80, n_programs=4, seed=3)
+    source = pv.datasets.simulate(n_cells=200, n_genes=80, n_programs=4, seed=3)
     rng = np.random.default_rng(3)
     raw = ad.AnnData(
         X=np.zeros(source.shape, dtype=np.float32),
@@ -572,7 +572,7 @@ def test_unannotated_orphan_factors_preserve_hvgs_and_block_diagonal_mask():
     sparse_sets = {
         f"set_{p}": list(source.var_names[source.varm["mask"][:, p] == 1]) for p in range(2)
     }
-    lvi.pp.preprocess(
+    pv.pp.preprocess(
         raw,
         sparse_sets,
         n_top_genes=70,
@@ -594,7 +594,7 @@ def test_unannotated_orphan_factors_preserve_hvgs_and_block_diagonal_mask():
     assert unann_genes.sum() > 0
     assert not np.any(ann_genes & unann_genes)
 
-    model = lvi.LineageVI(raw, n_hidden=16, device="cpu", seed=0)
+    model = pv.PathVelo(raw, n_hidden=16, device="cpu", seed=0)
     # Trailing SVD columns should carry distinct sign vectors rather than identical copies
     unann_signs = model.decoder_signs[unann_genes, n_ann:]
     assert not np.allclose(unann_signs[:, 0], unann_signs[:, 1])
@@ -610,8 +610,8 @@ def test_metabolic_labeling_mode_end_to_end(tmp_path):
     import anndata as ad
     from scipy.stats import spearmanr
 
-    sim = lvi.datasets.simulate_labeling(n_cells=320, n_genes=60, n_programs=4, noise=0.01, seed=1)
-    model = lvi.LineageVI(
+    sim = pv.datasets.simulate_labeling(n_cells=320, n_genes=60, n_programs=4, noise=0.01, seed=1)
+    model = pv.PathVelo(
         sim,
         mode="labeling",
         labeling_time_key="labeling_time",
@@ -638,14 +638,14 @@ def test_metabolic_labeling_mode_end_to_end(tmp_path):
     )
 
     # Native pseudotime auto-detects Mt in gene space and orders latent time
-    pt_gene = lvi.tl.pseudotime(sim, space="gene", n_neighbors=15)
-    assert sim.uns["lineagevi_pseudotime"]["state_key"] == "Mt"
-    assert spearmanr(pt_gene["lineagevi_pseudotime"], sim.obs["time"]).statistic > 0.85
+    pt_gene = pv.tl.pseudotime(sim, space="gene", n_neighbors=15)
+    assert sim.uns["pathvelo_pseudotime"]["state_key"] == "Mt"
+    assert spearmanr(pt_gene["pathvelo_pseudotime"], sim.obs["time"]).statistic > 0.85
 
     # Save/load round-trip reproduces identical outputs
     ckpt = tmp_path / "labeling_model.pt"
     model.save(ckpt)
-    loaded = lvi.LineageVI.load(ckpt, sim, device="cpu")
+    loaded = pv.PathVelo.load(ckpt, sim, device="cpu")
     assert np.allclose(loaded.get_outputs()["velocity"], v_pred, atol=1e-5)
 
     # Also test raw-count labeling preprocessing pipeline (`new`/`total` -> `Mn`/`Mt`)
@@ -660,7 +660,7 @@ def test_metabolic_labeling_mode_end_to_end(tmp_path):
         },
     )
     gene_sets = {f"set_{p}": list(sim.var_names[sim.varm["mask"][:, p] == 1]) for p in range(4)}
-    lvi.pp.preprocess(
+    pv.pp.preprocess(
         raw,
         gene_sets,
         mode="labeling",
@@ -672,7 +672,7 @@ def test_metabolic_labeling_mode_end_to_end(tmp_path):
         k=10,
     )
     assert "Mn" in raw.layers and "Mt" in raw.layers
-    m2 = lvi.LineageVI(raw, mode="labeling", n_hidden=16, device="cpu")
+    m2 = pv.PathVelo(raw, mode="labeling", n_hidden=16, device="cpu")
     m2.fit(epochs_vae=3, epochs_velocity=3)
     assert np.isfinite(m2.get_outputs()["velocity"]).all()
 
@@ -686,10 +686,10 @@ def test_pseudotime_cycle_and_backflow_diagnostics():
     x_lin = np.column_stack([t, np.zeros_like(t)])
     v_lin = np.tile([1.0, 0.0], (120, 1))
     ad_lin = ad.AnnData(X=np.zeros((120, 2), dtype=np.float32))
-    ad_lin.obsm["X_lineagevi"] = x_lin.astype(np.float32)
+    ad_lin.obsm["X_pathvelo"] = x_lin.astype(np.float32)
     ad_lin.obsm["velocity_gp"] = v_lin.astype(np.float32)
-    lvi.tl.pseudotime(ad_lin, n_neighbors=12)
-    meta_lin = ad_lin.uns["lineagevi_pseudotime"]
+    pv.tl.pseudotime(ad_lin, n_neighbors=12)
+    meta_lin = ad_lin.uns["pathvelo_pseudotime"]
     assert meta_lin["wrap_fraction"] < 0.01
     assert meta_lin["backflow_fraction"] < 0.05
 
@@ -698,10 +698,10 @@ def test_pseudotime_cycle_and_backflow_diagnostics():
     x_cyc = np.column_stack([np.cos(theta), np.sin(theta)])
     v_cyc = np.column_stack([-np.sin(theta), np.cos(theta)])
     ad_cyc = ad.AnnData(X=np.zeros((160, 2), dtype=np.float32))
-    ad_cyc.obsm["X_lineagevi"] = x_cyc.astype(np.float32)
+    ad_cyc.obsm["X_pathvelo"] = x_cyc.astype(np.float32)
     ad_cyc.obsm["velocity_gp"] = v_cyc.astype(np.float32)
-    lvi.tl.pseudotime(ad_cyc, n_neighbors=12)
-    meta_cyc = ad_cyc.uns["lineagevi_pseudotime"]
+    pv.tl.pseudotime(ad_cyc, n_neighbors=12)
+    meta_cyc = ad_cyc.uns["pathvelo_pseudotime"]
     assert meta_cyc["wrap_fraction"] > meta_lin["wrap_fraction"] + 0.02
     assert meta_cyc["gradient_fraction"] < 0.5
 
@@ -710,21 +710,21 @@ def test_builtin_gene_sets_load_offline_and_drive_default_preprocess(tmp_path):
     """Bundled offline panels load without network and drive default pp.preprocess."""
     import anndata as ad
 
-    names = lvi.pp.list_builtin_gene_sets()
+    names = pv.pp.list_builtin_gene_sets()
     assert names == ["reactome", "hallmark", "go_bp"]
 
-    reactome = lvi.pp.load_builtin_gene_sets("reactome")
-    hallmark = lvi.pp.load_builtin_gene_sets("hallmark")
-    go_bp = lvi.pp.load_builtin_gene_sets("go_bp")
+    reactome = pv.pp.load_builtin_gene_sets("reactome")
+    hallmark = pv.pp.load_builtin_gene_sets("hallmark")
+    go_bp = pv.pp.load_builtin_gene_sets("go_bp")
     assert len(hallmark) == 50
     assert len(reactome) > 500
     assert len(go_bp) > 1000
     assert all(len(v) > 0 for v in hallmark.values())
 
     with pytest.raises(ValueError, match="Unknown built-in gene set"):
-        lvi.pp.load_builtin_gene_sets("does_not_exist")
+        pv.pp.load_builtin_gene_sets("does_not_exist")
 
-    # End-to-end default `lvi.pp.preprocess(raw)` with zero GMT argument uses bundled "reactome".
+    # End-to-end default `pv.pp.preprocess(raw)` with zero GMT argument uses bundled "reactome".
     picked_genes = sorted({g for genes in list(reactome.values())[:10] for g in genes})[:80]
     rng = np.random.default_rng(11)
     n_cells, n_genes = 160, len(picked_genes)
@@ -736,7 +736,7 @@ def test_builtin_gene_sets_load_offline_and_drive_default_preprocess(tmp_path):
         layers={"unspliced": sp.csr_matrix(u), "spliced": sp.csr_matrix(s)},
     )
     # Default gene_sets="reactome" works completely offline
-    lvi.pp.preprocess(
+    pv.pp.preprocess(
         raw,
         n_top_genes=n_genes,
         min_shared_counts=1,
@@ -755,7 +755,7 @@ def test_builtin_gene_sets_load_offline_and_drive_default_preprocess(tmp_path):
         var=pd.DataFrame(index=[g.capitalize() for g in picked_genes]),
         layers={"unspliced": sp.csr_matrix(u), "spliced": sp.csr_matrix(s)},
     )
-    lvi.pp.add_gene_programs(raw_mouse, "go_bp", min_genes=5)
+    pv.pp.add_gene_programs(raw_mouse, "go_bp", min_genes=5)
     assert len(raw_mouse.uns["terms"]) >= 1
 
     # Passing a Path object always reads the local file rather than a built-in alias
@@ -765,20 +765,20 @@ def test_builtin_gene_sets_load_offline_and_drive_default_preprocess(tmp_path):
         X=np.zeros((20, n_genes), dtype=np.float32),
         var=pd.DataFrame(index=picked_genes),
     )
-    lvi.pp.add_gene_programs(raw_local, local_gmt, min_genes=5)
+    pv.pp.add_gene_programs(raw_local, local_gmt, min_genes=5)
     assert raw_local.uns["terms"] == ["CUSTOM_PROG"]
 
 
 def test_fit_residual_programs_orthogonality_scale_and_auto():
     """Two-stage orthogonal residual GPs have zero leakage, matched scale, and auto-r."""
-    ad = lvi.datasets.simulate(n_cells=320, n_genes=80, n_programs=6, seed=0)
+    ad = pv.datasets.simulate(n_cells=320, n_genes=80, n_programs=6, seed=0)
     # Drop the last 2 programs from the mask so real structured residual variance exists
     ad.varm["mask"] = ad.varm["mask"][:, :4].copy()
     ad.uns["terms"] = list(ad.uns["terms"][:4])
-    model = lvi.LineageVI(ad, n_hidden=24, seed=0, device="cpu")
+    model = pv.PathVelo(ad, n_hidden=24, seed=0, device="cpu")
     model.fit(epochs_vae=15, epochs_velocity=15, seed=0)
     model.annotate()
-    x_ann_before = ad.obsm["X_lineagevi"].copy()
+    x_ann_before = ad.obsm["X_pathvelo"].copy()
     v_ann_before = ad.obsm["velocity_gp"].copy()
 
     with pytest.raises(RuntimeError, match="fit_residual_programs"):
@@ -796,9 +796,9 @@ def test_fit_residual_programs_orthogonality_scale_and_auto():
     assert res1["velocity_gp"].shape == (320, 3)
     assert res1["loadings"].shape == (80, 3)
     # Annotated outputs must remain untouched
-    np.testing.assert_array_equal(ad.obsm["X_lineagevi"], x_ann_before)
+    np.testing.assert_array_equal(ad.obsm["X_pathvelo"], x_ann_before)
     np.testing.assert_array_equal(ad.obsm["velocity_gp"], v_ann_before)
-    assert ad.obsm["X_lineagevi_full"].shape == (320, 7)
+    assert ad.obsm["X_pathvelo_full"].shape == (320, 7)
     assert ad.obsm["velocity_gp_full"].shape == (320, 7)
     assert ad.varm["residual_loadings"].shape == (80, 3)
     assert "residual_programs" in ad.uns
@@ -834,12 +834,12 @@ def test_fit_residual_programs_orthogonality_scale_and_auto():
 
 def test_fit_residual_programs_labeling_mode():
     """fit_residual_programs works seamlessly with mode='labeling' (Mn/Mt)."""
-    ad = lvi.datasets.simulate(n_cells=200, n_genes=60, n_programs=4, seed=2)
+    ad = pv.datasets.simulate(n_cells=200, n_genes=60, n_programs=4, seed=2)
     ad.layers["Mn"] = ad.layers["Mu"].copy()
     ad.layers["Mt"] = (ad.layers["Mu"] + ad.layers["Ms"]).copy()
     ad.varm["mask"] = ad.varm["mask"][:, :2].copy()
     ad.uns["terms"] = list(ad.uns["terms"][:2])
-    model = lvi.LineageVI(ad, mode="labeling", n_hidden=16, seed=0, device="cpu")
+    model = pv.PathVelo(ad, mode="labeling", n_hidden=16, seed=0, device="cpu")
     model.fit(epochs_vae=10, epochs_velocity=10, seed=0)
     res = model.fit_residual_programs(n_residual=2, steps=80, seed=0)
     assert res["n_residual"] == 2

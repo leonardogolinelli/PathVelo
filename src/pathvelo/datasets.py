@@ -32,7 +32,7 @@ def simulate(
 
     Returns
     -------
-    AnnData that can be passed straight to :class:`lineagevi.LineageVI`:
+    AnnData that can be passed straight to :class:`pathvelo.PathVelo`:
     ``layers['Mu']``/``['Ms']``, the program mask in ``varm['mask']``, program
     names in ``uns['terms']`` and neighbours in ``obsm['knn_indices']``. The
     ground truth is kept in ``obs['time']``, ``obs['stage']`` (four consecutive
@@ -117,7 +117,7 @@ def simulate_labeling(
         n(t_L) = c_g\\,\\frac{\\alpha(t)}{\\gamma}\\,(1 - e^{-\\gamma t_L}).
 
     Returns an :class:`anndata.AnnData` ready for
-    ``LineageVI(adata, mode='labeling', labeling_time_key='labeling_time')``
+    ``PathVelo(adata, mode='labeling', labeling_time_key='labeling_time')``
     with ``layers['Mn']`` (new RNA), ``layers['Mt']`` (total RNA),
     ``obs['labeling_time']``, ``obs['time']``, ``obs['stage']`` and
     ``layers['true_velocity']``.

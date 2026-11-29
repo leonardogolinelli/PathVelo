@@ -1,8 +1,8 @@
-# Multi-target Dockerfile for LineageVI (CPU and CUDA)
+# Multi-target Dockerfile for PathVelo (CPU and CUDA)
 # Build CUDA image (default):
-#   docker build --target cuda -t lineagevi:cuda .
+#   docker build --target cuda -t pathvelo:cuda .
 # Build lightweight CPU image:
-#   docker build --target cpu -t lineagevi:cpu .
+#   docker build --target cpu -t pathvelo:cpu .
 
 FROM python:3.11-slim AS cpu
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -21,7 +21,7 @@ RUN pip install --upgrade pip && \
     pip install --index-url https://download.pytorch.org/whl/cpu torch>=2.1 && \
     pip install .
 
-CMD ["python", "-c", "import lineagevi as lvi, torch; print('LineageVI', lvi.__version__, '| PyTorch', torch.__version__, '| CUDA:', torch.cuda.is_available())"]
+CMD ["python", "-c", "import pathvelo as pv, torch; print('PathVelo', pv.__version__, '| PyTorch', torch.__version__, '| CUDA:', torch.cuda.is_available())"]
 
 
 FROM pytorch/pytorch:2.5.1-cuda12.1-cudnn9-runtime AS cuda
@@ -38,4 +38,4 @@ RUN pip install --upgrade pip && \
     pip install "anndata>=0.10" "numpy>=1.24" "scipy>=1.11" "pandas>=2.0" \
                 "matplotlib>=3.7" "scanpy>=1.10" "scikit-learn>=1.3"
 
-CMD ["python", "-c", "import lineagevi as lvi, torch; print('LineageVI', lvi.__version__, '| PyTorch', torch.__version__, '| CUDA:', torch.cuda.is_available())"]
+CMD ["python", "-c", "import pathvelo as pv, torch; print('PathVelo', pv.__version__, '| PyTorch', torch.__version__, '| CUDA:', torch.cuda.is_available())"]

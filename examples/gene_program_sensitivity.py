@@ -1,6 +1,6 @@
 """How much do the results depend on the choice of gene programs?
 
-Trains LineageVI on the pancreas dataset once per gene-set collection and, for
+Trains PathVelo on the pancreas dataset once per gene-set collection and, for
 each collection, once more with a shuffled mask (same structure, random gene
 membership). It then reports
 
@@ -13,7 +13,7 @@ membership). It then reports
     python examples/gene_program_sensitivity.py \\
         --libraries MSigDB_Hallmark_2020 Reactome_Pathways_2024 GO_Biological_Process_2025
 
-Use ``lineagevi.pp.list_enrichr_libraries()`` to see the available libraries, or
+Use ``pathvelo.pp.list_enrichr_libraries()`` to see the available libraries, or
 pass your own files with ``--gmt``.
 """
 
@@ -27,7 +27,7 @@ import anndata as ad
 import pandas as pd
 import scvelo as scv
 
-import lineagevi as lvi
+import pathvelo as pv
 
 TRANSITIONS = [
     ("Ductal", "Ngn3 low EP"),
@@ -45,14 +45,14 @@ def train_and_score(
 ) -> tuple[dict, ad.AnnData]:
     """Train one model and return its scores and a slim AnnData holding its gene velocity."""
     data = adata.copy()
-    model = lvi.LineageVI(data, mask_key=mask_key, seed=args.seed)
+    model = pv.PathVelo(data, mask_key=mask_key, seed=args.seed)
     history = model.fit(
         epochs_vae=args.epochs_vae, epochs_velocity=args.epochs_velocity, seed=args.seed
     )
     model.annotate()
 
     def direction(**keys) -> float:
-        table = lvi.metrics.cross_boundary_correctness(data, "clusters", TRANSITIONS, **keys)
+        table = pv.metrics.cross_boundary_correctness(data, "clusters", TRANSITIONS, **keys)
         return float(table["net"].mean())
 
     last = history.groupby("regime").last()
@@ -60,7 +60,7 @@ def train_and_score(
         "validation_reconstruction": float(last.loc["vae", "val_reconstruction"]),
         "validation_velocity_loss": float(last.loc["velocity", "val_loss"]),
         "direction_genes": direction(),
-        "direction_programs": direction(state="X_lineagevi", velocity="velocity_gp"),
+        "direction_programs": direction(state="X_pathvelo", velocity="velocity_gp"),
     }
     velocity = ad.AnnData(
         obs=data.obs[[]], var=data.var[[]], layers={"velocity": data.layers["velocity"]}
@@ -84,16 +84,16 @@ def main() -> None:
     for name in args.libraries:
         collections[name] = args.out / f"{name}.gmt"
         if not collections[name].exists():
-            lvi.pp.download_enrichr_library(name, collections[name])
+            pv.pp.download_enrichr_library(name, collections[name])
     if not collections:
         parser.error("give at least one collection with --libraries or --gmt")
 
     raw = scv.datasets.pancreas()
     rows, velocities = [], {}
     for name, gmt in collections.items():
-        adata = lvi.pp.preprocess(raw.copy(), gmt, max_program_overlap=args.max_program_overlap)
-        lvi.pp.shuffle_gene_programs(adata, seed=args.seed)
-        summary = lvi.pp.program_summary(adata)
+        adata = pv.pp.preprocess(raw.copy(), gmt, max_program_overlap=args.max_program_overlap)
+        pv.pp.shuffle_gene_programs(adata, seed=args.seed)
+        summary = pv.pp.program_summary(adata)
         print(f"\n{name}: {summary['n_genes']:.0f} genes, {summary['n_programs']:.0f} programs")
         for label, mask_key in [("annotated", "mask"), ("shuffled", "mask_shuffled")]:
             scores, velocities[f"{name} ({label})"] = train_and_score(adata, mask_key, args)
@@ -105,7 +105,7 @@ def main() -> None:
 
     agreement = pd.DataFrame(1.0, index=list(velocities), columns=list(velocities))
     for a, b in itertools.combinations(velocities, 2):
-        value = lvi.metrics.velocity_agreement(velocities[a], velocities[b]).median()
+        value = pv.metrics.velocity_agreement(velocities[a], velocities[b]).median()
         agreement.loc[a, b] = agreement.loc[b, a] = value
     agreement.to_csv(args.out / "velocity_agreement.csv")
 

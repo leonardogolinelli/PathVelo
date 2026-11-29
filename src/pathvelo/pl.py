@@ -44,7 +44,7 @@ def phase_plane(
 
     Arrows show ``(velocity, velocity_u)`` for a random subset of cells, with the
     two components scaled by their own maximum so that direction is readable.
-    Requires :meth:`lineagevi.LineageVI.annotate` to have been run.
+    Requires :meth:`pathvelo.PathVelo.annotate` to have been run.
 
     Parameters
     ----------
@@ -92,11 +92,11 @@ def phase_plane(
 def program_trends(
     adata: AnnData,
     programs: Sequence[str] | str,
-    time_key: str = "lineagevi_pseudotime",
+    time_key: str = "pathvelo_pseudotime",
     *,
     color: str | None = None,
     n_bins: int = 20,
-    activity: str = "X_lineagevi",
+    activity: str = "X_pathvelo",
     velocity: str = "velocity_gp",
 ) -> np.ndarray:
     """Activity and velocity of gene programs along (pseudo)time.
@@ -112,14 +112,14 @@ def program_trends(
         Names of the programs to show.
     time_key
         Column of ``adata.obs`` with a (pseudo)time, defaulting to
-        ``'lineagevi_pseudotime'`` produced by :func:`lineagevi.tl.pseudotime`.
+        ``'pathvelo_pseudotime'`` produced by :func:`pathvelo.tl.pseudotime`.
     color
         Optional column of ``adata.obs`` to colour cells by (categorical labels
         or continuous values). Especially helpful on branching trajectories to
         separate diverging fates along shared pseudotime.
     activity, velocity
         Keys of the two matrices to plot. The defaults are the program-level
-        outputs of :meth:`lineagevi.LineageVI.annotate`; pass ``'Ms'`` and
+        outputs of :meth:`pathvelo.PathVelo.annotate`; pass ``'Ms'`` and
         ``'velocity'`` (with gene names as ``programs``) for gene-level trends.
 
     Returns

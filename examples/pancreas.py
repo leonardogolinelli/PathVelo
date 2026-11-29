@@ -1,4 +1,4 @@
-"""End-to-end LineageVI analysis of mouse pancreatic endocrinogenesis.
+"""End-to-end PathVelo analysis of mouse pancreatic endocrinogenesis.
 
 Downloads the scVelo pancreas dataset and a GO gene-set library, trains the
 model and writes the trained model, a few tables and figures to ``--out``.
@@ -20,7 +20,7 @@ import scanpy as sc  # noqa: E402
 import scvelo as scv  # noqa: E402
 from matplotlib import pyplot as plt  # noqa: E402
 
-import lineagevi as lvi  # noqa: E402
+import pathvelo as pv  # noqa: E402
 
 #: Lineage relationships established for this dataset (Bastidas-Ponce et al., 2019).
 TRANSITIONS = [
@@ -48,13 +48,13 @@ def main() -> None:
     # ------------------------------------------------------------------ data
     gmt = args.gmt or args.out / f"{args.library}.gmt"
     if not gmt.exists():
-        lvi.pp.download_enrichr_library(args.library, gmt)
+        pv.pp.download_enrichr_library(args.library, gmt)
     adata = scv.datasets.pancreas()
-    lvi.pp.preprocess(adata, gmt, n_top_genes=2000)
+    pv.pp.preprocess(adata, gmt, n_top_genes=2000)
     print(f"{adata.n_obs} cells, {adata.n_vars} genes, {adata.varm['mask'].shape[1]} programs")
 
     # ----------------------------------------------------------------- model
-    model = lvi.LineageVI(adata, seed=args.seed)
+    model = pv.PathVelo(adata, seed=args.seed)
     history = model.fit(
         epochs_vae=args.epochs_vae,
         epochs_velocity=args.epochs_velocity,
@@ -64,15 +64,15 @@ def main() -> None:
     model.annotate()
     model.save(args.out / "model.pt")
     history.to_csv(args.out / "history.csv", index=False)
-    lvi.pl.loss_curves(history)
+    pv.pl.loss_curves(history)
     plt.savefig(args.out / "loss_curves.png", dpi=150)
 
     # ------------------------------------------- does the flow make sense?
     for space, state, velocity in [
         ("genes", "Ms", "velocity"),
-        ("programs", "X_lineagevi", "velocity_gp"),
+        ("programs", "X_pathvelo", "velocity_gp"),
     ]:
-        scores = lvi.metrics.cross_boundary_correctness(
+        scores = pv.metrics.cross_boundary_correctness(
             adata, "clusters", TRANSITIONS, state=state, velocity=velocity
         )
         scores.to_csv(args.out / f"cross_boundary_{space}.csv", index=False)
@@ -94,15 +94,15 @@ def main() -> None:
     )
 
     # ----------------------------------------------------- program analysis
-    differential = lvi.tl.differential(adata, "clusters", key="velocity_gp")
+    differential = pv.tl.differential(adata, "clusters", key="velocity_gp")
     differential.to_csv(args.out / "differential_program_velocity.csv", index=False)
 
     # Programs with the most distinctive velocity in beta cells, along velocity pseudotime.
     scv.tl.velocity_pseudotime(adata)
     top = differential.query("group == 'Beta'")["feature"].head(4).tolist()
-    lvi.pl.program_trends(adata, top, time_key="velocity_pseudotime")
+    pv.pl.program_trends(adata, top, time_key="velocity_pseudotime")
     plt.savefig(args.out / "program_trends_beta.png", dpi=150)
-    lvi.metrics.trend_consistency(adata, "velocity_pseudotime").to_csv(
+    pv.metrics.trend_consistency(adata, "velocity_pseudotime").to_csv(
         args.out / "trend_consistency.csv"
     )
 

@@ -123,7 +123,7 @@ def trend_consistency(
     adata: AnnData,
     time_key: str,
     *,
-    activity: str = "X_lineagevi",
+    activity: str = "X_pathvelo",
     velocity: str = "velocity_gp",
     n_bins: int = 20,
 ) -> pd.Series:

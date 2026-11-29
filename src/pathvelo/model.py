@@ -1,4 +1,4 @@
-"""High-level, AnnData-facing interface to LineageVI."""
+"""High-level, AnnData-facing interface to PathVelo."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from anndata import AnnData
 
 from . import pp, training
 from ._utils import bh_adjust, positions, signed_rank_pvalues, to_dense
-from .module import LineageVIModule
+from .module import PathVeloModule
 
 _PROGRAM_PROJECTIONS = ("pinv", "jvp", "dual")
 _KINETIC_MODES = ("splicing", "labeling")
@@ -40,7 +40,7 @@ def steady_state_rates(
     slope of unspliced on spliced abundance among the cells in the extreme
     quantiles of spliced abundance, which are assumed to be close to steady
     state (La Manno et al., 2018). Used as a label-free diagnostic reference
-    in :func:`lineagevi.metrics.steady_state_agreement`.
+    in :func:`pathvelo.metrics.steady_state_agreement`.
     """
     low, high = np.quantile(s, [quantile, 1 - quantile], axis=0)
     extreme = (s <= low) | (s >= high)
@@ -177,7 +177,7 @@ def _effect_table(before: np.ndarray, after: np.ndarray, names: Sequence[str]) -
     return table.iloc[np.lexsort((-np.abs(table["difference"]), table["padj"]))]
 
 
-class LineageVI:
+class PathVelo:
     """RNA velocity resolved at the level of gene programs.
 
     Parameters
@@ -186,7 +186,7 @@ class LineageVI:
         Annotated data with smoothed unspliced and spliced abundances in
         ``adata.layers``, a binary gene x program mask in ``adata.varm`` and
         nearest-neighbour indices in ``adata.obsm``. See
-        :func:`lineagevi.pp.preprocess` for a pipeline that produces all three.
+        :func:`pathvelo.pp.preprocess` for a pipeline that produces all three.
     n_hidden, n_layers, dropout
         Size of the encoder and rate-decoder MLPs.
     cluster_key
@@ -243,9 +243,9 @@ class LineageVI:
 
     Examples
     --------
-    >>> import lineagevi as lvi
-    >>> adata = lvi.datasets.simulate()
-    >>> model = lvi.LineageVI(adata)
+    >>> import pathvelo as pv
+    >>> adata = pv.datasets.simulate()
+    >>> model = pv.PathVelo(adata)
     >>> history = model.fit(epochs_vae=50, epochs_velocity=50)
     >>> model.annotate()  # adds velocity layers and gene-program velocity to adata
     """
@@ -298,12 +298,10 @@ class LineageVI:
                 raise KeyError(f"adata.layers[{layer!r}] not found.")
         if mask_key not in adata.varm:
             raise KeyError(
-                f"adata.varm[{mask_key!r}] not found; see lineagevi.pp.add_gene_programs."
+                f"adata.varm[{mask_key!r}] not found; see pathvelo.pp.add_gene_programs."
             )
         if neighbors_key not in adata.obsm:
-            raise KeyError(
-                f"adata.obsm[{neighbors_key!r}] not found; see lineagevi.pp.knn_indices."
-            )
+            raise KeyError(f"adata.obsm[{neighbors_key!r}] not found; see pathvelo.pp.knn_indices.")
 
         mask = np.asarray(adata.varm[mask_key])
         if not np.isin(mask, (0, 1)).all():
@@ -375,7 +373,7 @@ class LineageVI:
             seed=seed,
         )
         torch.manual_seed(seed)
-        self.module = LineageVIModule(
+        self.module = PathVeloModule(
             torch.from_numpy(mask.astype(np.float32)),
             n_hidden=n_hidden,
             n_layers=n_layers,
@@ -414,7 +412,7 @@ class LineageVI:
     def __repr__(self) -> str:
         clusters = len(self.cluster_categories or ())
         return (
-            f"LineageVI(n_genes={self.module.n_genes}, n_programs={self.module.n_latent}, "
+            f"PathVelo(n_genes={self.module.n_genes}, n_programs={self.module.n_latent}, "
             f"n_clusters={clusters}, trained_epochs={len(self.history)})"
         )
 
@@ -621,7 +619,7 @@ class LineageVI:
         """Write model outputs into ``adata`` and return it.
 
         Adds ``layers['velocity']``, ``layers['velocity_u']``, the rate layers
-        ``alpha``/``beta``/``gamma``, ``obsm['X_lineagevi']`` (program
+        ``alpha``/``beta``/``gamma``, ``obsm['X_pathvelo']`` (program
         activities) and ``obsm['velocity_gp']`` (program velocities).
         ``n_samples`` and ``seed`` have the same meaning as in :meth:`get_outputs`.
         """
@@ -629,7 +627,7 @@ class LineageVI:
         out = self.get_outputs(adata, n_samples=n_samples, seed=seed)
         for key in ("velocity", "velocity_u", "alpha", "beta", "gamma"):
             adata.layers[key] = out[key]
-        adata.obsm["X_lineagevi"] = out["latent"]
+        adata.obsm["X_pathvelo"] = out["latent"]
         adata.obsm["velocity_gp"] = out["velocity_gp"]
         return adata
 
@@ -734,8 +732,8 @@ class LineageVI:
         annotate
             If ``True`` (default), store residual activities, velocities,
             loadings and metadata non-destructively in ``self.adata`` under
-            ``obsm['X_lineagevi_residual']``, ``obsm['velocity_gp_residual']``,
-            ``obsm['X_lineagevi_full']``, ``obsm['velocity_gp_full']``,
+            ``obsm['X_pathvelo_residual']``, ``obsm['velocity_gp_residual']``,
+            ``obsm['X_pathvelo_full']``, ``obsm['velocity_gp_full']``,
             ``varm['residual_loadings']`` and ``uns['residual_programs']``.
         key_prefix
             Prefix used for discovered program names (default ``'residual'`` ->
@@ -765,13 +763,13 @@ class LineageVI:
 
         # Extract only the arrays needed (avoid duplicating atlas-sized tensors in RAM).
         have_annotated = (
-            "X_lineagevi" in self.adata.obsm
+            "X_pathvelo" in self.adata.obsm
             and "velocity_gp" in self.adata.obsm
             and "velocity" in self.adata.layers
             and (self.module.mode == "labeling" or "velocity_u" in self.adata.layers)
         )
         if have_annotated:
-            z_ann = np.asarray(self.adata.obsm["X_lineagevi"], dtype=np.float32)
+            z_ann = np.asarray(self.adata.obsm["X_pathvelo"], dtype=np.float32)
             v_ann = np.asarray(self.adata.obsm["velocity_gp"], dtype=np.float32)
             v_s = to_dense(self.adata.layers["velocity"])
             v_u = (
@@ -1042,9 +1040,9 @@ class LineageVI:
         z_res = np.asarray(result["latent"], dtype=np.float32)
         v_res = np.asarray(result["velocity_gp"], dtype=np.float32)
         w_res = np.asarray(result["loadings"], dtype=np.float32)
-        self.adata.obsm["X_lineagevi_residual"] = z_res
+        self.adata.obsm["X_pathvelo_residual"] = z_res
         self.adata.obsm["velocity_gp_residual"] = v_res
-        self.adata.obsm["X_lineagevi_full"] = np.concatenate([z_ann, z_res], axis=1)
+        self.adata.obsm["X_pathvelo_full"] = np.concatenate([z_ann, z_res], axis=1)
         self.adata.obsm["velocity_gp_full"] = np.concatenate([v_ann, v_res], axis=1)
         self.adata.varm["residual_loadings"] = w_res
         self.adata.uns["residual_programs"] = {
@@ -1417,7 +1415,7 @@ class LineageVI:
     @classmethod
     def load(
         cls, path: str | Path, adata: AnnData, device: str | torch.device | None = None
-    ) -> LineageVI:
+    ) -> PathVelo:
         """Rebuild a saved model around ``adata`` (which must match the saved genes)."""
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
         if list(adata.var_names) != checkpoint["var_names"]:

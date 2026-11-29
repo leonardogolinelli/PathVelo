@@ -1,4 +1,4 @@
-"""Does LineageVI recover the direction of time without steady-state starting rates?
+"""Does PathVelo recover the direction of time without steady-state starting rates?
 
 Trains small models from PyTorch random initialisation across three simulated
 trajectories (half induced, all induced, all repressed) with both cell-specific
@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-import lineagevi as lvi
+import pathvelo as pv
 
 TRANSITIONS = [("early", "mid"), ("mid", "late"), ("late", "end")]
 TRAJECTORIES = {"half induced": 0.5, "all induced": 1.0, "all repressed": 0.0}
@@ -20,11 +20,11 @@ TRAJECTORIES = {"half induced": 0.5, "all induced": 1.0, "all repressed": 0.0}
 
 def direction_score(induced_fraction: float, degradation: str, seed: int) -> float:
     """Net cross-boundary direction of a model trained from random rate initialisation."""
-    adata = lvi.datasets.simulate(induced_fraction=induced_fraction)
-    model = lvi.LineageVI(adata, degradation=degradation, seed=seed, device="cpu")
+    adata = pv.datasets.simulate(induced_fraction=induced_fraction)
+    model = pv.PathVelo(adata, degradation=degradation, seed=seed, device="cpu")
     model.fit(epochs_vae=100, epochs_velocity=100, seed=seed)
     model.annotate()
-    return lvi.metrics.cross_boundary_correctness(adata, "stage", TRANSITIONS)["net"].mean()
+    return pv.metrics.cross_boundary_correctness(adata, "stage", TRANSITIONS)["net"].mean()
 
 
 def main() -> None:
@@ -51,8 +51,8 @@ def main() -> None:
         )
         print(f"\n{name}\n{table.round(2).to_string()}")
 
-    adata = lvi.datasets.simulate()
-    reference = lvi.metrics.cross_boundary_correctness(
+    adata = pv.datasets.simulate()
+    reference = pv.metrics.cross_boundary_correctness(
         adata, "stage", TRANSITIONS, velocity="true_velocity"
     )
     print(f"\nTrue velocity scores {reference['net'].mean():.2f} on the same metric.")

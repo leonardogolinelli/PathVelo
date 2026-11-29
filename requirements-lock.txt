@@ -1,6 +1,6 @@
 # Exact package versions of the environment the code was developed and tested in
 # (Python 3.11.18, 2026-11-23). Recreate it with:
-#   conda create -n lineagevi python=3.11 && conda activate lineagevi
+#   conda create -n pathvelo python=3.11 && conda activate pathvelo
 #   pip install -r requirements-lock.txt --extra-index-url https://download.pytorch.org/whl/cpu
 #   pip install -e . --no-deps
 anndata==0.12.19

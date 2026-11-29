@@ -15,7 +15,7 @@ figures/
 *.h5ad
 *.pt
 *.gmt
-!src/lineagevi/data/gene_sets/*.gmt
+!src/pathvelo/data/gene_sets/*.gmt
 
 # private working notes
 notes/

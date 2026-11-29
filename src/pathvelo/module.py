@@ -1,4 +1,4 @@
-"""Neural network components and losses of LineageVI.
+"""Neural network components and losses of PathVelo.
 
 The network has three parts:
 
@@ -65,7 +65,7 @@ class MaskedLinearDecoder(nn.Module):
 
     Each active membership's magnitude is parameterised through a softplus and
     multiplied by a fixed ``+1`` / ``-1`` sign buffer ``signs[g, p]`` (computed
-    deterministically via :func:`lineagevi.convex_program_signs`). This breaks
+    deterministically via :func:`pathvelo.convex_program_signs`). This breaks
     per-program sign symmetry across seeds while allowing both positively and
     negatively associated member genes.
 
@@ -149,7 +149,7 @@ class Velocity(NamedTuple):
     gamma: torch.Tensor
 
 
-class LineageVIModule(nn.Module):
+class PathVeloModule(nn.Module):
     """Gene-program VAE with a capture-calibrated kinetic velocity head.
 
     Parameters
@@ -167,7 +167,7 @@ class LineageVIModule(nn.Module):
     decoder_signs
         Optional ``(n_genes, n_programs)`` tensor of ``+1`` / ``-1`` signs for
         the masked decoder (typically computed by
-        :func:`lineagevi.convex_program_signs`). Defaults to all ``+1``.
+        :func:`pathvelo.convex_program_signs`). Defaults to all ``+1``.
     gene_scale
         Per-gene factor by which total expression is divided before it enters
         the encoder and before it is compared with the reconstruction.

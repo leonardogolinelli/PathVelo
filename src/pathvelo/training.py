@@ -18,7 +18,7 @@ import torch
 import torch.nn.functional as F
 
 from .module import (
-    LineageVIModule,
+    PathVeloModule,
     kl_divergence,
     labeling_directed_loss,
     splicing_directed_loss,
@@ -78,7 +78,7 @@ def _weighted_mean(rows: list[tuple[int, dict[str, float]]]) -> dict[str, float]
 
 
 def train_vae(
-    module: LineageVIModule,
+    module: PathVeloModule,
     data: TrainingData,
     train_idx: torch.Tensor,
     val_idx: torch.Tensor,
@@ -144,7 +144,7 @@ def train_vae(
 
 
 def train_velocity(
-    module: LineageVIModule,
+    module: PathVeloModule,
     data: TrainingData,
     train_idx: torch.Tensor,
     val_idx: torch.Tensor,
@@ -267,7 +267,7 @@ def train_velocity(
 
 
 def fit(
-    module: LineageVIModule,
+    module: PathVeloModule,
     data: TrainingData,
     *,
     epochs_vae: int = 400,

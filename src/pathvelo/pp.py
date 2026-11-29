@@ -1,6 +1,6 @@
 """Preprocessing: gene programs, neighbour graph and a full pipeline.
 
-Which gene programs to use is a modelling decision. LineageVI ships three
+Which gene programs to use is a modelling decision. PathVelo ships three
 offline, commercial-safe (CC0 / CC BY 4.0) built-in collections
 (:func:`list_builtin_gene_sets`: ``"reactome"`` [default], ``"hallmark"``,
 and ``"go_bp"``) so you can run :func:`preprocess` without hunting for GMT
@@ -55,7 +55,7 @@ def list_builtin_gene_sets() -> list[str]:
 
 
 def load_builtin_gene_sets(name: str = "reactome") -> dict[str, list[str]]:
-    """Load one of LineageVI's bundled offline gene-set collections.
+    """Load one of PathVelo's bundled offline gene-set collections.
 
     Parameters
     ----------
@@ -68,7 +68,7 @@ def load_builtin_gene_sets(name: str = "reactome") -> dict[str, list[str]]:
     if key not in BUILTIN_GENE_SETS:
         avail = ", ".join(repr(k) for k in BUILTIN_GENE_SETS)
         raise ValueError(f"Unknown built-in gene set {name!r}; choose from {avail}.")
-    res = resources.files("lineagevi").joinpath("data", "gene_sets", BUILTIN_GENE_SETS[key])
+    res = resources.files("pathvelo").joinpath("data", "gene_sets", BUILTIN_GENE_SETS[key])
     with resources.as_file(res) as path:
         return read_gmt(path)
 
@@ -301,7 +301,7 @@ def shuffle_gene_programs(
     The rows (genes) of the mask are permuted. Every program keeps its size,
     every pair of programs keeps its overlap and the number of programs per
     gene keeps its distribution; only *which* genes belong together is random.
-    Train a second model with ``LineageVI(adata, mask_key=key_added)``: whatever
+    Train a second model with ``PathVelo(adata, mask_key=key_added)``: whatever
     the annotated programs achieve beyond this control is what the annotation
     itself contributes.
     """

@@ -1,7 +1,7 @@
 """Analyses that need only an annotated AnnData.
 
 Analyses that need the trained network (perturbation, uncertainty) are methods
-of :class:`lineagevi.LineageVI`.
+of :class:`pathvelo.PathVelo`.
 """
 
 from __future__ import annotations
@@ -317,14 +317,14 @@ def pseudotime(
     root_cells: Sequence[int | str] | np.ndarray | None = None,
     root_groupby: str | None = None,
     root_group: str | Sequence[str] | None = None,
-    key_added: str = "lineagevi_pseudotime",
+    key_added: str = "pathvelo_pseudotime",
     root_key: str = "root_prob",
     terminal_key: str = "terminal_prob",
     copy_transitions: bool = False,
 ) -> pd.DataFrame:
     """Native root/terminal state detection and Helmholtz-Hodge velocity pseudotime.
 
-    Combines expression/program manifold geometry with LineageVI's predicted
+    Combines expression/program manifold geometry with PathVelo's predicted
     velocities without requiring scVelo or CellRank:
 
     1. Builds a symmetrised local-scaling kNN graph across all cells (bridging
@@ -353,9 +353,9 @@ def pseudotime(
     Parameters
     ----------
     adata
-        Annotated data after :meth:`lineagevi.LineageVI.annotate`.
+        Annotated data after :meth:`pathvelo.PathVelo.annotate`.
     space
-        ``'program'`` (default: ``X_lineagevi`` and ``velocity_gp``) or
+        ``'program'`` (default: ``X_pathvelo`` and ``velocity_gp``) or
         ``'gene'`` (standardised ``Ms`` and ``velocity``). Ignored when both
         ``state_key`` and ``velocity_key`` are given explicitly.
     state_key, velocity_key
@@ -363,7 +363,7 @@ def pseudotime(
         ``obsm`` keys).
     knn_rep
         Optional ``adata.obsm`` representation used to build the kNN graph.
-        Defaults to ``X_lineagevi`` in program space, and ``X_pca`` (first 50
+        Defaults to ``X_pathvelo`` in program space, and ``X_pca`` (first 50
         PCs, when present) in gene space.
     n_neighbors
         Number of nearest neighbours (including self) for the manifold graph.
@@ -407,7 +407,7 @@ def pseudotime(
 
     if state_key is None:
         if space == "program":
-            state_key = "X_lineagevi"
+            state_key = "X_pathvelo"
         else:
             state_key = "Ms" if "Ms" in adata.layers else "Mt"
     if velocity_key is None:

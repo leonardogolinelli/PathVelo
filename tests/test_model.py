@@ -2,8 +2,8 @@ import numpy as np
 import pytest
 import torch
 
-import lineagevi as lvi
-from lineagevi.module import (
+import pathvelo as pv
+from pathvelo.module import (
     MaskedLinearDecoder,
     splicing_directed_loss,
     splicing_directed_targets,
@@ -82,7 +82,7 @@ def test_program_projection_modes_and_overlapping_contributions(adata, projectio
     mask = ov.varm["mask"].copy()
     mask[:15, 1] = 1  # program 1 overlaps program 0 on genes 0..14
     ov.varm["mask"] = mask
-    model = lvi.LineageVI(ov, n_hidden=32, program_projection=projection, device="cpu")
+    model = pv.PathVelo(ov, n_hidden=32, program_projection=projection, device="cpu")
     model.fit(**FAST)
     out = model.get_outputs()
     total = (out["velocity_u"] + out["velocity"]) / model.gene_scale
@@ -114,11 +114,11 @@ def test_program_projection_modes_and_overlapping_contributions(adata, projectio
         assert table["member"].all()
 
     model.save(tmp_path / f"{projection}.pt")
-    loaded = lvi.LineageVI.load(tmp_path / f"{projection}.pt", ov, device="cpu")
+    loaded = pv.PathVelo.load(tmp_path / f"{projection}.pt", ov, device="cpu")
     np.testing.assert_allclose(loaded.get_outputs()["velocity_gp"], out["velocity_gp"], atol=1e-5)
 
     with pytest.raises(ValueError, match="program_projection"):
-        lvi.LineageVI(ov, program_projection="diag")
+        pv.PathVelo(ov, program_projection="diag")
 
 
 def test_batch_key_absorbs_intron_capture_shift_between_replicates():
@@ -270,7 +270,7 @@ def test_training_reduces_both_losses(trained):
 
 
 def test_velocity_regime_leaves_the_vae_untouched(adata):
-    model = lvi.LineageVI(adata, n_hidden=32, device="cpu")
+    model = pv.PathVelo(adata, n_hidden=32, device="cpu")
     model.fit(**FAST | {"epochs_velocity": 0})
     latent = model.get_outputs()["latent"]
     model.fit(**FAST | {"epochs_vae": 0})
@@ -280,7 +280,7 @@ def test_velocity_regime_leaves_the_vae_untouched(adata):
 
 def test_training_is_reproducible(adata):
     def run():
-        model = lvi.LineageVI(adata, n_hidden=32, seed=1, device="cpu")
+        model = pv.PathVelo(adata, n_hidden=32, seed=1, device="cpu")
         model.fit(**FAST, seed=1)
         return model.get_outputs()["velocity"]
 
@@ -299,7 +299,7 @@ def test_outputs_are_deterministic_unless_sampled(trained):
 def test_annotate_and_program_adata(trained):
     adata = trained.adata
     assert adata.layers["velocity"].shape == adata.shape
-    assert adata.obsm["X_lineagevi"].shape == (adata.n_obs, 6)
+    assert adata.obsm["X_pathvelo"].shape == (adata.n_obs, 6)
     programs = trained.to_program_adata()
     assert programs.shape == (adata.n_obs, 6)
     assert list(programs.var_names) == adata.uns["terms"]
@@ -312,35 +312,35 @@ def test_annotate_and_program_adata(trained):
 
 def test_save_and_load_roundtrip(trained, tmp_path):
     trained.save(tmp_path / "model.pt")
-    loaded = lvi.LineageVI.load(tmp_path / "model.pt", trained.adata, device="cpu")
+    loaded = pv.PathVelo.load(tmp_path / "model.pt", trained.adata, device="cpu")
     np.testing.assert_array_equal(
         loaded.get_outputs()["velocity"], trained.get_outputs()["velocity"]
     )
     np.testing.assert_array_equal(loaded.decoder_signs, trained.decoder_signs)
     assert len(loaded.history) == len(trained.history)
     with pytest.raises(ValueError, match="var_names"):
-        lvi.LineageVI.load(tmp_path / "model.pt", trained.adata[:, ::-1].copy())
+        pv.PathVelo.load(tmp_path / "model.pt", trained.adata[:, ::-1].copy())
 
 
 def test_missing_inputs_give_clear_errors(adata):
     del adata.obsm["knn_indices"]
     with pytest.raises(KeyError, match="knn_indices"):
-        lvi.LineageVI(adata)
+        pv.PathVelo(adata)
 
 
 def test_too_many_neighbors_requested(adata):
-    model = lvi.LineageVI(adata, n_hidden=32, device="cpu")
+    model = pv.PathVelo(adata, n_hidden=32, device="cpu")
     with pytest.raises(ValueError, match="n_neighbors"):
         model.fit(**FAST, n_neighbors=50)
 
 
 def test_degradation_is_cell_specific_by_default_and_can_be_shared(adata, tmp_path):
-    cell_model = lvi.LineageVI(adata, n_hidden=32, device="cpu")
+    cell_model = pv.PathVelo(adata, n_hidden=32, device="cpu")
     cell_model.fit(**FAST)
     cell_out = cell_model.get_outputs()
     assert cell_out["gamma"].std(axis=0).max() > 0
 
-    gene_model = lvi.LineageVI(adata, n_hidden=32, degradation="gene", device="cpu")
+    gene_model = pv.PathVelo(adata, n_hidden=32, degradation="gene", device="cpu")
     before = gene_model.get_outputs()["gamma"]
     gene_model.fit(**FAST)
     gene_out = gene_model.get_outputs()
@@ -352,15 +352,15 @@ def test_degradation_is_cell_specific_by_default_and_can_be_shared(adata, tmp_pa
     assert gene_out["beta"].std(axis=0).max() > 0
 
     gene_model.save(tmp_path / "gene.pt")
-    loaded = lvi.LineageVI.load(tmp_path / "gene.pt", adata, device="cpu")
+    loaded = pv.PathVelo.load(tmp_path / "gene.pt", adata, device="cpu")
     np.testing.assert_array_equal(loaded.get_outputs()["velocity"], gene_out["velocity"])
     with pytest.raises(ValueError, match="degradation"):
-        lvi.LineageVI(adata, degradation="program")
+        pv.PathVelo(adata, degradation="program")
 
 
 def test_legacy_pre_v010_checkpoints_still_load(adata, tmp_path):
     """Checkpoints saved before v0.10.0 lacked decoder.signs, u_scale, and s_scale."""
-    model = lvi.LineageVI(adata, n_hidden=32, device="cpu")
+    model = pv.PathVelo(adata, n_hidden=32, device="cpu")
     model.save(tmp_path / "legacy.pt")
     checkpoint = torch.load(tmp_path / "legacy.pt", weights_only=True)
     del checkpoint["hparams"]["sign_ridge"]
@@ -374,7 +374,7 @@ def test_legacy_pre_v010_checkpoints_still_load(adata, tmp_path):
     del checkpoint["state_dict"]["u_scale"]
     del checkpoint["state_dict"]["s_scale"]
     torch.save(checkpoint, tmp_path / "legacy.pt")
-    loaded = lvi.LineageVI.load(tmp_path / "legacy.pt", adata, device="cpu")
+    loaded = pv.PathVelo.load(tmp_path / "legacy.pt", adata, device="cpu")
     assert loaded._hparams["program_projection"] == "dual"
     assert (loaded.decoder_signs == 1).all()
 
@@ -382,19 +382,19 @@ def test_legacy_pre_v010_checkpoints_still_load(adata, tmp_path):
 @pytest.mark.parametrize("induced_fraction", [1.0, 0.5, 0.0])
 def test_direction_is_right_from_random_init_across_regimes(induced_fraction):
     """Zero starting rates: forward flow on induced, mixed and repressed trajectories."""
-    adata = lvi.datasets.simulate(n_cells=400, induced_fraction=induced_fraction)
-    model = lvi.LineageVI(adata, n_hidden=32, device="cpu")
+    adata = pv.datasets.simulate(n_cells=400, induced_fraction=induced_fraction)
+    model = pv.PathVelo(adata, n_hidden=32, device="cpu")
     model.fit(epochs_vae=60, epochs_velocity=60)
     model.annotate()
     transitions = [("early", "mid"), ("mid", "late"), ("late", "end")]
-    scores = lvi.metrics.cross_boundary_correctness(adata, "stage", transitions)
+    scores = pv.metrics.cross_boundary_correctness(adata, "stage", transitions)
     assert (scores["net"] > 0.3).all()
 
 
 def test_fit_documents_the_same_defaults_as_the_training_loop():
     import inspect
 
-    from lineagevi import training
+    from pathvelo import training
 
     def defaults(function):
         signature = inspect.signature(function)
@@ -402,7 +402,7 @@ def test_fit_documents_the_same_defaults_as_the_training_loop():
             name: p.default for name, p in signature.parameters.items() if p.default is not p.empty
         }
 
-    assert defaults(lvi.LineageVI.fit) == defaults(training.fit)
+    assert defaults(pv.PathVelo.fit) == defaults(training.fit)
 
 
 def test_convex_program_signs_recovers_opposing_members_deterministically():
@@ -423,19 +423,19 @@ def test_convex_program_signs_recovers_opposing_members_deterministically():
         ]
     )
     mask = np.array([[1, 0], [1, 0], [1, 0], [1, 1], [0, 1], [0, 1], [0, 1]])
-    signs = lvi.convex_program_signs(x, mask, ridge=0.10)
+    signs = pv.convex_program_signs(x, mask, ridge=0.10)
     # Deterministic and invariant to cell ordering.
     perm = rng.permutation(n_cells)
-    np.testing.assert_array_equal(signs, lvi.convex_program_signs(x[perm], mask, ridge=0.10))
+    np.testing.assert_array_equal(signs, pv.convex_program_signs(x[perm], mask, ridge=0.10))
     assert signs[0, 0] == 1 and signs[1, 0] == 1 and signs[2, 0] == 1
     assert signs[3, 0] == -1 and signs[3, 1] == 1
     assert signs[4, 1] == 1 and signs[5, 1] == 1 and signs[6, 1] == 1
     with pytest.raises(ValueError, match="ridge"):
-        lvi.convex_program_signs(x, mask, ridge=0.0)
+        pv.convex_program_signs(x, mask, ridge=0.0)
 
 
 def test_convex_decoder_signs_are_enforced_in_weights(adata):
-    conv = lvi.LineageVI(adata, n_hidden=32, device="cpu")
+    conv = pv.PathVelo(adata, n_hidden=32, device="cpu")
     conv.fit(**FAST)
     cw = conv.program_weights().to_numpy()
     active = adata.varm["mask"] == 1
@@ -447,8 +447,8 @@ def test_autoencoder_sees_every_gene_on_the_same_scale(adata):
     rescaled = adata.copy()
     rescaled.layers["Mu"][:, 0] *= 50  # one gene on a much larger scale
     rescaled.layers["Ms"][:, 0] *= 50
-    a = lvi.LineageVI(adata, n_hidden=32, device="cpu")
-    b = lvi.LineageVI(rescaled, n_hidden=32, device="cpu")
+    a = pv.PathVelo(adata, n_hidden=32, device="cpu")
+    b = pv.PathVelo(rescaled, n_hidden=32, device="cpu")
     total = adata.layers["Mu"] + adata.layers["Ms"]
     np.testing.assert_allclose(a.gene_scale, total.std(0), rtol=1e-5)
     assert b.gene_scale[0] == pytest.approx(50 * a.gene_scale[0], rel=1e-4)
@@ -456,7 +456,7 @@ def test_autoencoder_sees_every_gene_on_the_same_scale(adata):
     ratio = b.get_outputs()["reconstruction"][:, 0] / a.get_outputs()["reconstruction"][:, 0]
     np.testing.assert_allclose(ratio, 50, rtol=1e-3)
 
-    unscaled = lvi.LineageVI(adata, n_hidden=32, scale_genes=False, device="cpu")
+    unscaled = pv.PathVelo(adata, n_hidden=32, scale_genes=False, device="cpu")
     assert (unscaled.gene_scale == 1).all()
 
 
