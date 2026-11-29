@@ -763,26 +763,60 @@ class LineageVI:
         if ridge_val <= 0:
             raise ValueError("ridge must be strictly positive.")
 
-        out = self.get_outputs()
-        u, s, _ = self._arrays(self.adata)
-        x_raw = s if self.module.mode == "labeling" else (u + s)
-        gscale = self.gene_scale.astype(np.float32)
-        x_scaled = (x_raw / gscale[None, :]).astype(np.float32)
-        v_tot = (
-            np.asarray(out["velocity"], dtype=np.float32)
-            if self.module.mode == "labeling"
-            else np.asarray(out["velocity_u"], dtype=np.float32)
-            + np.asarray(out["velocity"], dtype=np.float32)
+        # Extract only the arrays needed (avoid duplicating atlas-sized tensors in RAM).
+        have_annotated = (
+            "X_lineagevi" in self.adata.obsm
+            and "velocity_gp" in self.adata.obsm
+            and "velocity" in self.adata.layers
+            and (self.module.mode == "labeling" or "velocity_u" in self.adata.layers)
         )
-        v_tot_scaled = (v_tot / gscale[None, :]).astype(np.float32)
+        if have_annotated:
+            z_ann = np.asarray(self.adata.obsm["X_lineagevi"], dtype=np.float32)
+            v_ann = np.asarray(self.adata.obsm["velocity_gp"], dtype=np.float32)
+            v_s = to_dense(self.adata.layers["velocity"])
+            v_u = (
+                None
+                if self.module.mode == "labeling"
+                else to_dense(self.adata.layers["velocity_u"])
+            )
+        else:
+            out = self.get_outputs()
+            z_ann = np.asarray(out.pop("latent"), dtype=np.float32)
+            v_ann = np.asarray(out.pop("velocity_gp"), dtype=np.float32)
+            v_s = np.asarray(out.pop("velocity"), dtype=np.float32)
+            v_u = (
+                None
+                if self.module.mode == "labeling"
+                else np.asarray(out.pop("velocity_u"), dtype=np.float32)
+            )
+            del out
+
+        u, s, _ = self._arrays(self.adata)
+        gscale = self.gene_scale.astype(np.float32)
+        n_cells, n_genes = s.shape
+        chunk = 16384
+
+        # Build scaled expression in a single working buffer and record per-gene variance.
+        buf = np.empty((n_cells, n_genes), dtype=np.float32)
+        x_sum = np.zeros(n_genes, dtype=np.float64)
+        x_sq = np.zeros(n_genes, dtype=np.float64)
+        for start in range(0, n_cells, chunk):
+            stop = min(start + chunk, n_cells)
+            blk = (
+                s[start:stop] if self.module.mode == "labeling" else (u[start:stop] + s[start:stop])
+            )
+            blk = blk / gscale[None, :]
+            buf[start:stop] = blk
+            b64 = blk.astype(np.float64)
+            x_sum += b64.sum(axis=0)
+            x_sq += (b64**2).sum(axis=0)
+        x_mean = x_sum / float(n_cells)
+        x_var_raw = np.maximum(x_sq / float(n_cells) - x_mean**2, 0.0)
+        x_var = np.maximum(x_var_raw, 1e-12)
+        tot_x_ss = max(float(x_var_raw.mean()), 1e-12)
 
         w_ann = self.module.decoder.weight.detach().cpu().numpy().astype(np.float32)
         b_ann = self.module.decoder.linear.bias.detach().cpu().numpy().astype(np.float32)
-        z_ann = np.asarray(out["latent"], dtype=np.float32)
-        n_cells, n_genes = x_scaled.shape
-
-        # Residual R = X_scaled - b_ann - Z_ann @ W_ann^T
-        res = x_scaled - b_ann[None, :] - z_ann @ w_ann.T
 
         # Orthonormal basis Q for col(W_ann) via SVD
         u_q, s_q, _ = np.linalg.svd(w_ann, full_matrices=False)
@@ -790,19 +824,23 @@ class LineageVI:
         q_basis = u_q[:, s_q > tol_q].astype(np.float32)
         max_orth_rank = max(min(n_cells - 1, n_genes - q_basis.shape[1]), 0)
 
-        # Orthogonal component R_perp = R (I - Q Q^T)
-        r_perp = res - (res @ q_basis) @ q_basis.T if q_basis.shape[1] > 0 else res.copy()
-
-        # Median gene R^2 before Stage 2
-        x_var = np.maximum(x_scaled.var(axis=0), 1e-12)
-        r2_before = float(np.median(1.0 - (res**2).mean(axis=0) / x_var))
-
-        # Atlas-safe Gram eigendecomposition of R_perp (G x G)
+        # Mutate buf in-place: X_scaled -> residual R -> orthogonal residual R_perp,
+        # computing r2_before and the G x G Gram matrix C = R_perp^T R_perp on the fly.
+        mse_before = np.zeros(n_genes, dtype=np.float64)
         gram_r = np.zeros((n_genes, n_genes), dtype=np.float64)
-        chunk = 16384
         for start in range(0, n_cells, chunk):
-            blk = r_perp[start : start + chunk].astype(np.float64, copy=False)
-            gram_r += blk.T @ blk
+            stop = min(start + chunk, n_cells)
+            blk = buf[start:stop]
+            blk -= b_ann[None, :]
+            blk -= z_ann[start:stop] @ w_ann.T
+            mse_before += (blk.astype(np.float64) ** 2).sum(axis=0)
+            if q_basis.shape[1] > 0:
+                blk -= (blk @ q_basis) @ q_basis.T
+            b64 = blk.astype(np.float64)
+            gram_r += b64.T @ b64
+        r2_before = float(np.median(1.0 - (mse_before / float(n_cells)) / x_var))
+        r_perp = buf
+
         eigvals, eigvecs = np.linalg.eigh(gram_r)
         eigvals = np.maximum(eigvals[::-1], 0.0)
         s_vals = np.sqrt(eigvals)
@@ -858,9 +896,7 @@ class LineageVI:
             }
             self.residual_ = result
             if annotate:
-                self._store_residual(
-                    result, z_ann, np.asarray(out["velocity_gp"], dtype=np.float32)
-                )
+                self._store_residual(result, z_ann, v_ann)
             return result
 
         # Deterministic SVD initialisation scaled to match Z_ann
@@ -925,9 +961,6 @@ class LineageVI:
             )
 
         # Sort by explained variance (largest first) & enforce deterministic positive sign
-        tot_x_ss = max(
-            float(np.mean((x_scaled - x_scaled.mean(axis=0, keepdims=True)) ** 2)), 1e-12
-        )
         var_exp = np.array(
             [
                 float(np.mean(z_res[:, k] ** 2) * np.mean(w_res[:, k] ** 2) / tot_x_ss)
@@ -947,15 +980,28 @@ class LineageVI:
                 w_res[:, k] *= -1.0
                 z_res[:, k] *= -1.0
 
-        # Primal pseudoinverse velocity on W_res (zero leakage from W_ann since W_ann^T W_res = 0)
+        # Primal pseudoinverse velocity on W_res (chunked, zero full-matrix copy)
         gram_w = w_res.T @ w_res + ridge_val * np.eye(r, dtype=np.float32)
-        v_res = ((v_tot_scaled @ w_res) @ np.linalg.inv(gram_w)).astype(np.float32)
+        w_pinv = (w_res @ np.linalg.inv(gram_w)).astype(np.float32)
+        v_res = np.empty((n_cells, r), dtype=np.float32)
+        for start in range(0, n_cells, chunk):
+            stop = min(start + chunk, n_cells)
+            vt = v_s[start:stop] if v_u is None else (v_u[start:stop] + v_s[start:stop])
+            v_res[start:stop] = (vt / gscale[None, :]) @ w_pinv
 
-        # Median gene R^2 after Stage 2 (chunked for atlas memory safety)
+        # Median gene R^2 after Stage 2 (chunked directly from u, s — zero extra (N, G) copy)
         mse_after = np.zeros(n_genes, dtype=np.float64)
         for start in range(0, n_cells, chunk):
             stop = min(start + chunk, n_cells)
-            err = res[start:stop] - z_res[start:stop] @ w_res.T
+            blk = (
+                s[start:stop] if self.module.mode == "labeling" else (u[start:stop] + s[start:stop])
+            )
+            err = (
+                blk / gscale[None, :]
+                - b_ann[None, :]
+                - z_ann[start:stop] @ w_ann.T
+                - z_res[start:stop] @ w_res.T
+            )
             mse_after += (err.astype(np.float64) ** 2).sum(axis=0)
         mse_after /= float(n_cells)
         r2_after = float(np.median(1.0 - mse_after / x_var))
@@ -987,7 +1033,7 @@ class LineageVI:
         }
         self.residual_ = result
         if annotate:
-            self._store_residual(result, z_ann, np.asarray(out["velocity_gp"], dtype=np.float32))
+            self._store_residual(result, z_ann, v_ann)
         return result
 
     def _store_residual(
