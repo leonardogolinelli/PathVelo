@@ -16,7 +16,7 @@ This is research code that grew out of my master's thesis.
 
 ```mermaid
 flowchart LR
-    X["shared-normalised<br/>unspliced + spliced"] --> E["encoder"] --> Z["z<br/>gene-program activity"]
+    X["shared-normalized<br/>unspliced + spliced"] --> E["encoder"] --> Z["z<br/>gene-program activity"]
     Z --> D["masked linear decoder<br/>(Convex1S fixed signs)"] --> R["reconstruction"]
     Z --> K["rate decoder<br/>(random init)"] --> P["capture-calibrated<br/>α, β, γ per cell & gene"]
     P --> V["gene velocity<br/>du/dt = c·α − βu<br/>ds/dt = (β/c)·u − γs"]
@@ -26,18 +26,18 @@ flowchart LR
 
 Preprocessing and training happen in three clean steps:
 
-1. **Shared `(u + s)` library-size normalisation & local smoothing (`n_neighbors=30`).**
-   Unspliced and spliced counts are normalised by the *same* per-cell total-count
+1. **Shared `(u + s)` library-size normalization & local smoothing (`n_neighbors=30`).**
+   Unspliced and spliced counts are normalized by the *same* per-cell total-count
    factor `median(U + S) / (U + S)` before kNN moment smoothing (default
    `n_neighbors=30`, avoiding over-smearing rare progenitor clusters).
-   Normalising `unspliced` and `spliced` separately rescales `u / s` upward
+   Normalizing `unspliced` and `spliced` separately rescales `u / s` upward
    whenever cellular intron fraction drops during maturation (such as
    erythropoiesis or CD34+ bone marrow differentiation), which can invert entire
    lineages. When datasets combine technical replicate batches with different
    intron-capture efficiencies, passing `batch_key` keeps kNN smoothing and
    velocity calibration strictly within each batch.
 2. **Regime 1 — Signed gene-program VAE (`Convex1S`).** An encoder maps
-   standardised total expression to a latent vector with one dimension per gene
+   standardized total expression to a latent vector with one dimension per gene
    program. The decoder is linear and masked. Rather than forcing every member
    gene to be non-negative (which drops repressed genes and lowers
    reconstruction $R^2$) or leaving weights free (which flips program signs
@@ -47,15 +47,15 @@ Preprocessing and training happen in three clean steps:
    one closed-form ridge regression per gene ($\lambda = 0.10$). Weight
    magnitudes are learned via softplus, keeping each program's orientation
    fixed and reproducible across seeds.
-3. **Regime 2 — Splicing-directed velocity from random initialisation.** With
+3. **Regime 2 — Splicing-directed velocity from random initialization.** With
    the VAE frozen, a rate decoder predicts positive, cell-specific kinetic
    rates $(\alpha, \beta, \gamma)$ from PyTorch's default random
-   initialisation — **no steady-state starting rates, no post-hoc flips, no
+   initialization — **no steady-state starting rates, no post-hoc flips, no
    labels and no root**. Capture-scale differences between introns and exons
    are absorbed via the observed per-gene scale ratio $c_g = \sigma_{u,g} /
    \sigma_{s,g}$:
    $$\dot{u} = c_g \alpha - \beta u, \qquad \dot{s} = (\beta / c_g) u - \gamma s.$$
-   Because a plain neighbour-cosine loss is time-reversal symmetric, the rate
+   Because a plain neighbor-cosine loss is time-reversal symmetric, the rate
    decoder is instead aligned to local directed displacement targets formed
    from the **antisymmetric midpoint splicing integral** on the kNN graph:
    $$\psi_{ij} = \sum_{g=1}^G w_g \left(\frac{u_{ig}+u_{jg}}{2 k_{ij,g}} - \frac{s_{ig}+s_{jg}}{2}\right)(s_{jg} - s_{ig}),$$
@@ -63,7 +63,7 @@ Preprocessing and training happen in three clean steps:
    To support multi-organ atlases without losing calibration on single-organ
    datasets, $k_{ij,g}$ is formed by diffusing sufficient statistics
    $(u \odot s, s^2)$ for `k_diffusion_steps=50` random-walk steps on the
-   symmetrised (within-batch) kNN graph and averaging symmetrically across each
+   symmetrized (within-batch) kNN graph and averaging symmetrically across each
    edge $(i, j)$ with shrinkage `k_diffusion_prior=0.05` toward the global (or
    per-batch) ratio. Because $k_{ij,g} = k_{ji,g}$ identically, exact
    antisymmetry $\psi_{ji} = -\psi_{ij}$ is preserved everywhere while letting
@@ -89,7 +89,7 @@ keeps the velocity objective from distorting the interpretable latent space.
 ## Benchmark summary (14 datasets + 89k atlas, zero per-dataset tuning)
 
 Evaluated with **3 full independent seeds** per dataset (independent Regime-1
-VAE and independent randomly initialised Regime-2 rate decoder per seed), with
+VAE and independent randomly initialized Regime-2 rate decoder per seed), with
 identical `v0.14.0` defaults (`n_neighbors=30`, `Convex1S` fixed decoder signs,
 `program_projection="pinv"`, `k_diffusion_steps=50`, `consensus_gate=0.1`,
 zero starting rates, zero flips, zero labels):
@@ -158,13 +158,13 @@ zero starting rates, zero flips, zero labels):
   mature nulls via `gradient_fraction` (`0.382` on PBMC 68k vs `0.66–0.92` on
   developmental trajectories) and closed cycles via `wrap_fraction` /
   `backflow_fraction`.
-- **Native metabolic-labelling mode (`mode="labeling"`, `v0.14.0`):** Supports
+- **Native metabolic-labeling mode (`mode="labeling"`, `v0.14.0`):** Supports
   time-resolved `new`/`total` RNA assays (scEU-seq, scNT-seq, sci-fate,
   scSLAM-seq) with one-step synthesis-degradation kinetics
-  ($\dot{r} = \alpha - \gamma r$), shared total-count normalisation without
+  ($\dot{r} = \alpha - \gamma r$), shared total-count normalization without
   double-counting `new + total`, and optional exact analytical pulse-ODE
   supervision (`labeling_time_key`) for physical inverse-time rates. Across
-  three real metabolic-labelling datasets, native `mode="labeling"` outperforms
+  three real metabolic-labeling datasets, native `mode="labeling"` outperforms
   splicing on the exact same cells: **scEU-seq RPE1-FUCCI** (`4/4 +0.250` gene /
   `+0.319` prog, `81.8%` circular FUCCI alignment vs `+0.203/+0.246` splicing),
   **scNT-seq KCl neurons** (exact 3,066 cells: CBDir doubled `+0.111/+0.097`
@@ -252,7 +252,7 @@ knockout.programs.head()
 pv.pl.program_trends(adata, ["program_1", "program_2"], color="stage")
 ```
 
-For **metabolic-labelling data** (`new`/`total` RNA layers, e.g. scEU-seq, scNT-seq, sci-fate):
+For **metabolic-labeling data** (`new`/`total` RNA layers, e.g. scEU-seq, scNT-seq, sci-fate):
 
 ```python
 pv.pp.preprocess(adata, mode="labeling", batch_key="Condition_Id")
@@ -278,12 +278,12 @@ python examples/pancreas.py --out outputs/pancreas
 | `layers["Mu"]`, `layers["Ms"]` | smoothed unspliced and spliced abundances |
 | `varm["mask"]` | binary gene × program membership matrix |
 | `uns["terms"]` | program names (optional) |
-| `obsm["knn_indices"]` | indices of each cell's nearest neighbours |
+| `obsm["knn_indices"]` | indices of each cell's nearest neighbors |
 
 `pv.pp.preprocess(adata)` (default `gene_sets="reactome"`, or pass `"hallmark"`,
 `"go_bp"`, a custom GMT path, or a dict) produces all of these from raw
-spliced/unspliced counts using shared `(u + s)` library-size normalisation and
-`n_neighbors=30` local smoothing, and keeps normalised `layers["unspliced"]`
+spliced/unspliced counts using shared `(u + s)` library-size normalization and
+`n_neighbors=30` local smoothing, and keeps normalized `layers["unspliced"]`
 and `layers["spliced"]` so `pv.pp.splicing_signal_quality` can weight genes
 by signal-to-noise during velocity training.
 
@@ -306,7 +306,7 @@ gene-set panels directly inside the package (zero internet access required;
 human symbols match mouse genes automatically):
 
 - **`"reactome"`** *(default)* — Reactome Pathways 2024 (broad mechanistic pathway coverage; CC0 1.0 Public Domain, ~867 KB).
-- **`"hallmark"`** — MSigDB Hallmarks 2020 (50 core signalling/metabolic/developmental pathways; CC BY 4.0, ~44 KB).
+- **`"hallmark"`** — MSigDB Hallmarks 2020 (50 core signaling/metabolic/developmental pathways; CC BY 4.0, ~44 KB).
 - **`"go_bp"`** — Gene Ontology Biological Process 2025 (comprehensive biological processes; CC BY 4.0, ~1.3 MB).
 
 You can also pass any local `.gmt` file, Python `dict[str, list[str]]`, or
@@ -346,7 +346,7 @@ control = pv.PathVelo(adata, mask_key="mask_shuffled")
 | `pv.tl` | `pseudotime` (native Markov roots/terminals + Helmholtz–Hodge pseudotime + `gradient_fraction` diagnostic), `differential` (one-vs-rest test on any layer or program matrix) |
 | `pv.metrics` | `cross_boundary_correctness` (`score`, `reverse`, `net`), `steady_state_agreement`, `in_cluster_coherence`, `trend_consistency`, `velocity_agreement` |
 | `pv.pl` | `phase_plane`, `program_trends`, `loss_curves` |
-| `pv.datasets` | `simulate` (splicing) and `simulate_labeling` (pulse metabolic labelling) with ground-truth velocity |
+| `pv.datasets` | `simulate` (splicing) and `simulate_labeling` (pulse metabolic labeling) with ground-truth velocity |
 | `pv.module`, `pv.training` | PyTorch network, antisymmetric splicing-directed loss and two-regime training loop |
 
 ## Limitations
@@ -360,7 +360,7 @@ control = pv.PathVelo(adata, mask_key="mask_shuffled")
   atlas). Always inspect both `net` in `pv.metrics.cross_boundary_correctness`
   and interior cluster flow, not one-way scores alone.
 - **Technical batches vs biological timepoints.** `batch_key` removes cross-batch
-  intron-capture artefacts across technical replicates without altering raw
+  intron-capture artifacts across technical replicates without altering raw
   `(u, s)` counts; avoid splitting single-timepoint biological stages into
   separate batches.
 - **Program activities are relative and velocities are primal projections.**
@@ -387,7 +387,7 @@ The exact package versions of the development environment are pinned in
 PathVelo combines ideas from VEGA (Seninge et al., 2021) and expiMap
 (Lotfollahi et al., 2023) for masked gene-program autoencoders, cell-specific
 kinetics as in cellDancer (Li et al., 2023), posterior-sampling uncertainty as
-in veloVI (Gayoso et al., 2024), and preprocessing/visualisation conventions
+in veloVI (Gayoso et al., 2024), and preprocessing/visualization conventions
 from scVelo (Bergen et al., 2020).
 
 ## License
