@@ -394,6 +394,7 @@ class LineageVI:
         ).to(self.device)
         self.module.eval()
         self.history = pd.DataFrame()
+        self.residual_: dict[str, object] | None = None
 
     @property
     def gene_scale(self) -> np.ndarray:
@@ -672,6 +673,395 @@ class LineageVI:
         """
         weights = self.module.decoder.weight.detach().cpu().numpy()
         return pd.DataFrame(weights, index=self.var_names, columns=self.program_names)
+
+    def fit_residual_programs(
+        self,
+        n_residual: int | str = "auto",
+        *,
+        max_residual: int = 12,
+        min_var_fraction: float = 0.01,
+        l1: float = 0.03,
+        decorr: float = 0.02,
+        steps: int = 400,
+        lr: float = 0.05,
+        ridge: float | None = None,
+        seed: int | None = None,
+        annotate: bool = True,
+        key_prefix: str = "residual",
+    ) -> dict[str, object]:
+        """Discover sparse unconstrained residual gene programs orthogonal to annotated programs.
+
+        Freezes the trained annotated decoder ``W_ann`` and factorises the
+        orthogonal residual ``R_perp = (X_scaled - b_ann - Z_ann W_ann^T)(I - Q Q^T)``
+        into ``r`` L1-sparse residual programs whose gene weights satisfy
+        ``W_ann^T W_res = 0`` identically. Because of exact subspace orthogonality:
+
+        * Annotated program activities and velocities are completely untouched
+          (zero variance theft or velocity leakage).
+        * Primal pseudoinverse velocities ``V_res`` project directly from total
+          scaled gene velocity onto ``W_res`` in the matching latent units of
+          ``Z_res`` (which is variance-matched to ``Z_ann`` during optimisation).
+        * Residual programs can still share genes among themselves (soft
+          decorrelation on cell activities ``Z_res`` rather than hard PCA
+          orthogonality between residual gene weights).
+
+        Parameters
+        ----------
+        n_residual
+            Number of residual programs, or ``'auto'`` (default) to select ``r``
+            automatically via Horn's parallel analysis on ``R_perp`` (keeping
+            singular values exceeding ``1.05 * sigma_null`` and explaining at
+            least ``min_var_fraction`` of orthogonal residual variance, capped
+            at ``max_residual``).
+        max_residual
+            Upper bound on ``r`` when ``n_residual='auto'`` (default ``12``).
+        min_var_fraction
+            Minimum fraction of orthogonal residual variance required per
+            component when ``n_residual='auto'`` (default ``0.01``).
+        l1
+            L1 sparsity penalty on residual decoder weights ``W_res``.
+        decorr
+            Soft off-diagonal covariance penalty encouraging distinct residual
+            cell activities ``Z_res``.
+        steps, lr
+            Adam optimisation steps and learning rate for Stage-2 factorisation.
+        ridge
+            Ridge regularisation for primal pseudoinverse velocity projection
+            (defaults to the model's ``projection_ridge``).
+        seed
+            Random seed for parallel analysis and Stage-2 optimisation (defaults
+            to the model's seed).
+        annotate
+            If ``True`` (default), store residual activities, velocities,
+            loadings and metadata non-destructively in ``self.adata`` under
+            ``obsm['X_lineagevi_residual']``, ``obsm['velocity_gp_residual']``,
+            ``obsm['X_lineagevi_full']``, ``obsm['velocity_gp_full']``,
+            ``varm['residual_loadings']`` and ``uns['residual_programs']``.
+        key_prefix
+            Prefix used for discovered program names (default ``'residual'`` ->
+            ``residual_0``, ``residual_1``, ...).
+
+        Returns
+        -------
+        Dictionary with ``names``, ``latent``, ``velocity_gp``, ``loadings``,
+        ``r2_before``, ``r2_after``, ``max_orth_err``, ``variance_explained``,
+        ``velocity_coherence``, ``n_residual`` and ``sigma_null``.
+        """
+        if isinstance(n_residual, str):
+            if n_residual != "auto":
+                raise ValueError("n_residual must be a non-negative integer or 'auto'.")
+            auto_mode = True
+            if max_residual < 1:
+                raise ValueError("max_residual must be at least 1.")
+        else:
+            auto_mode = False
+            if int(n_residual) < 0:
+                raise ValueError("n_residual must be non-negative.")
+
+        run_seed = int(self._hparams["seed"] if seed is None else seed)
+        ridge_val = float(self.module.projection_ridge if ridge is None else ridge)
+        if ridge_val <= 0:
+            raise ValueError("ridge must be strictly positive.")
+
+        out = self.get_outputs()
+        u, s, _ = self._arrays(self.adata)
+        x_raw = s if self.module.mode == "labeling" else (u + s)
+        gscale = self.gene_scale.astype(np.float32)
+        x_scaled = (x_raw / gscale[None, :]).astype(np.float32)
+        v_tot = (
+            np.asarray(out["velocity"], dtype=np.float32)
+            if self.module.mode == "labeling"
+            else np.asarray(out["velocity_u"], dtype=np.float32)
+            + np.asarray(out["velocity"], dtype=np.float32)
+        )
+        v_tot_scaled = (v_tot / gscale[None, :]).astype(np.float32)
+
+        w_ann = self.module.decoder.weight.detach().cpu().numpy().astype(np.float32)
+        b_ann = self.module.decoder.linear.bias.detach().cpu().numpy().astype(np.float32)
+        z_ann = np.asarray(out["latent"], dtype=np.float32)
+        n_cells, n_genes = x_scaled.shape
+
+        # Residual R = X_scaled - b_ann - Z_ann @ W_ann^T
+        res = x_scaled - b_ann[None, :] - z_ann @ w_ann.T
+
+        # Orthonormal basis Q for col(W_ann) via SVD
+        u_q, s_q, _ = np.linalg.svd(w_ann, full_matrices=False)
+        tol_q = 1e-6 * max(float(s_q[0]), 1.0) if len(s_q) else 0.0
+        q_basis = u_q[:, s_q > tol_q].astype(np.float32)
+        max_orth_rank = max(min(n_cells - 1, n_genes - q_basis.shape[1]), 0)
+
+        # Orthogonal component R_perp = R (I - Q Q^T)
+        r_perp = res - (res @ q_basis) @ q_basis.T if q_basis.shape[1] > 0 else res.copy()
+
+        # Median gene R^2 before Stage 2
+        x_var = np.maximum(x_scaled.var(axis=0), 1e-12)
+        r2_before = float(np.median(1.0 - (res**2).mean(axis=0) / x_var))
+
+        # Atlas-safe Gram eigendecomposition of R_perp (G x G)
+        gram_r = np.zeros((n_genes, n_genes), dtype=np.float64)
+        chunk = 16384
+        for start in range(0, n_cells, chunk):
+            blk = r_perp[start : start + chunk].astype(np.float64, copy=False)
+            gram_r += blk.T @ blk
+        eigvals, eigvecs = np.linalg.eigh(gram_r)
+        eigvals = np.maximum(eigvals[::-1], 0.0)
+        s_vals = np.sqrt(eigvals)
+        v_right = eigvecs[:, ::-1].astype(np.float32)
+
+        sigma_null = float("nan")
+        if auto_mode:
+            rng = np.random.default_rng(run_seed)
+            if n_cells > 8192:
+                sub_idx = rng.choice(n_cells, size=8192, replace=False)
+                r_sub = r_perp[sub_idx]
+                c_sub = r_sub.astype(np.float64).T @ r_sub.astype(np.float64)
+                ev_sub = np.maximum(np.linalg.eigvalsh(c_sub)[::-1], 0.0)
+                s_check = np.sqrt(ev_sub)
+            else:
+                r_sub = r_perp
+                s_check = s_vals
+            # Horn's parallel analysis: independent column permutation + 20-step power iteration
+            r_perm = rng.permuted(r_sub, axis=0).astype(np.float32, copy=False)
+            vec = rng.standard_normal(n_genes).astype(np.float32)
+            vec /= max(float(np.linalg.norm(vec)), 1e-8)
+            for _ in range(20):
+                u_tmp = r_perm @ vec
+                vec = r_perm.T @ u_tmp
+                norm_v = float(np.linalg.norm(vec))
+                if norm_v < 1e-12:
+                    break
+                vec /= norm_v
+            sigma_null = float(np.linalg.norm(r_perm @ vec))
+            tot_var_sub = max(float((s_check**2).sum()), 1e-12)
+            var_shares = (s_check**2) / tot_var_sub
+            keep = (s_check > 1.05 * sigma_null) & (var_shares >= float(min_var_fraction))
+            r = min(int(keep.sum()), int(max_residual), max_orth_rank)
+        else:
+            r = min(int(n_residual), max_orth_rank)
+
+        if r == 0:
+            empty_z = np.zeros((n_cells, 0), dtype=np.float32)
+            empty_w = np.zeros((n_genes, 0), dtype=np.float32)
+            result: dict[str, object] = {
+                "names": [],
+                "latent": empty_z,
+                "velocity_gp": empty_z.copy(),
+                "loadings": empty_w,
+                "r2_before": r2_before,
+                "r2_after": r2_before,
+                "max_orth_err": 0.0,
+                "variance_explained": np.zeros(0, dtype=np.float32),
+                "velocity_coherence": np.zeros(0, dtype=np.float32),
+                "n_residual": 0,
+                "n_residual_mode": "auto" if auto_mode else "fixed",
+                "sigma_null": None if np.isnan(sigma_null) else sigma_null,
+            }
+            self.residual_ = result
+            if annotate:
+                self._store_residual(
+                    result, z_ann, np.asarray(out["velocity_gp"], dtype=np.float32)
+                )
+            return result
+
+        # Deterministic SVD initialisation scaled to match Z_ann
+        v_r = v_right[:, :r]
+        s_r = np.maximum(s_vals[:r].astype(np.float32), 1e-6)
+        u_r = ((r_perp @ v_r) / s_r[None, :]).astype(np.float32)
+        target_std = max(float(np.median(np.std(z_ann, axis=0))), 0.25)
+        u_mean = u_r.mean(axis=0, keepdims=True)
+        u_std = np.maximum(u_r.std(axis=0, keepdims=True), 1e-6)
+        z0 = ((u_r - u_mean) / u_std * target_std).astype(np.float32)
+        w0 = (v_r * (s_r * u_std.ravel() / target_std)[None, :]).astype(np.float32)
+
+        dev = self.device
+        q_t = torch.from_numpy(q_basis).to(dev)
+        eye_r = torch.eye(r, device=dev)
+        torch.manual_seed(run_seed)
+        z_p = torch.nn.Parameter(torch.from_numpy(z0).to(dev))
+        w_p = torch.nn.Parameter(torch.from_numpy(w0).to(dev))
+        opt = torch.optim.Adam([z_p, w_p], lr=lr)
+
+        use_minibatch = n_cells > 25000
+        if not use_minibatch:
+            r_t = torch.from_numpy(r_perp).to(dev)
+        else:
+            r_cpu = torch.from_numpy(r_perp)
+            mb_rng = np.random.default_rng(run_seed + 17)
+            mb_size = 8192
+
+        for _ in range(int(steps)):
+            opt.zero_grad()
+            z_c = z_p - z_p.mean(dim=0, keepdim=True)
+            z_unit = z_c / z_c.std(dim=0, keepdim=True).clamp_min(1e-5)
+            z_eff = z_unit * target_std
+            w_orth = w_p - q_t @ (q_t.T @ w_p) if q_t.shape[1] > 0 else w_p
+
+            if not use_minibatch:
+                mse = torch.nn.functional.mse_loss(z_eff @ w_orth.T, r_t)
+                cov = (z_unit.T @ z_unit) / float(n_cells)
+            else:
+                idx_np = mb_rng.integers(0, n_cells, size=mb_size)
+                idx_t = torch.from_numpy(idx_np).to(dev)
+                r_mb = r_cpu[idx_np].to(dev)
+                mse = torch.nn.functional.mse_loss(z_eff[idx_t] @ w_orth.T, r_mb)
+                z_mb = z_unit[idx_t]
+                cov = (z_mb.T @ z_mb) / float(mb_size)
+
+            l1_pen = w_orth.abs().mean()
+            dec_pen = ((cov - eye_r) ** 2).mean()
+            loss = mse + float(l1) * l1_pen + float(decorr) * dec_pen
+            loss.backward()
+            opt.step()
+
+        with torch.no_grad():
+            z_c = z_p - z_p.mean(dim=0, keepdim=True)
+            z_unit = z_c / z_c.std(dim=0, keepdim=True).clamp_min(1e-5)
+            z_res = (z_unit * target_std).cpu().numpy().astype(np.float32)
+            w_res = (
+                (w_p - q_t @ (q_t.T @ w_p) if q_t.shape[1] > 0 else w_p)
+                .cpu()
+                .numpy()
+                .astype(np.float32)
+            )
+
+        # Sort by explained variance (largest first) & enforce deterministic positive sign
+        tot_x_ss = max(
+            float(np.mean((x_scaled - x_scaled.mean(axis=0, keepdims=True)) ** 2)), 1e-12
+        )
+        var_exp = np.array(
+            [
+                float(np.mean(z_res[:, k] ** 2) * np.mean(w_res[:, k] ** 2) / tot_x_ss)
+                for k in range(r)
+            ],
+            dtype=np.float32,
+        )
+        order = np.argsort(-var_exp)
+        z_res = z_res[:, order]
+        w_res = w_res[:, order]
+        var_exp = var_exp[order]
+
+        top_k_sign = min(20, n_genes)
+        for k in range(r):
+            top_idx = np.argsort(-np.abs(w_res[:, k]))[:top_k_sign]
+            if float(w_res[top_idx, k].sum()) < 0:
+                w_res[:, k] *= -1.0
+                z_res[:, k] *= -1.0
+
+        # Primal pseudoinverse velocity on W_res (zero leakage from W_ann since W_ann^T W_res = 0)
+        gram_w = w_res.T @ w_res + ridge_val * np.eye(r, dtype=np.float32)
+        v_res = ((v_tot_scaled @ w_res) @ np.linalg.inv(gram_w)).astype(np.float32)
+
+        # Median gene R^2 after Stage 2 (chunked for atlas memory safety)
+        mse_after = np.zeros(n_genes, dtype=np.float64)
+        for start in range(0, n_cells, chunk):
+            stop = min(start + chunk, n_cells)
+            err = res[start:stop] - z_res[start:stop] @ w_res.T
+            mse_after += (err.astype(np.float64) ** 2).sum(axis=0)
+        mse_after /= float(n_cells)
+        r2_after = float(np.median(1.0 - mse_after / x_var))
+        max_orth_err = float(np.max(np.abs(w_ann.T @ w_res))) if w_ann.size > 0 else 0.0
+
+        # Per-factor spatial velocity coherence on kNN graph
+        knn = np.asarray(self.adata.obsm[self._hparams["neighbors_key"]], dtype=np.int64)
+        vel_coh = np.zeros(r, dtype=np.float32)
+        for k in range(r):
+            vk = v_res[:, k].astype(np.float64)
+            v_nb = vk[knn].mean(axis=1)
+            if vk.std() > 1e-12 and v_nb.std() > 1e-12:
+                vel_coh[k] = float(np.corrcoef(vk, v_nb)[0, 1])
+
+        names = [f"{key_prefix}_{k}" for k in range(r)]
+        result = {
+            "names": names,
+            "latent": z_res,
+            "velocity_gp": v_res,
+            "loadings": w_res,
+            "r2_before": r2_before,
+            "r2_after": r2_after,
+            "max_orth_err": max_orth_err,
+            "variance_explained": var_exp,
+            "velocity_coherence": vel_coh,
+            "n_residual": r,
+            "n_residual_mode": "auto" if auto_mode else "fixed",
+            "sigma_null": None if np.isnan(sigma_null) else sigma_null,
+        }
+        self.residual_ = result
+        if annotate:
+            self._store_residual(result, z_ann, np.asarray(out["velocity_gp"], dtype=np.float32))
+        return result
+
+    def _store_residual(
+        self, result: dict[str, object], z_ann: np.ndarray, v_ann: np.ndarray
+    ) -> None:
+        z_res = np.asarray(result["latent"], dtype=np.float32)
+        v_res = np.asarray(result["velocity_gp"], dtype=np.float32)
+        w_res = np.asarray(result["loadings"], dtype=np.float32)
+        self.adata.obsm["X_lineagevi_residual"] = z_res
+        self.adata.obsm["velocity_gp_residual"] = v_res
+        self.adata.obsm["X_lineagevi_full"] = np.concatenate([z_ann, z_res], axis=1)
+        self.adata.obsm["velocity_gp_full"] = np.concatenate([v_ann, v_res], axis=1)
+        self.adata.varm["residual_loadings"] = w_res
+        self.adata.uns["residual_programs"] = {
+            "names": list(result["names"]),
+            "n_residual": int(result["n_residual"]),
+            "n_residual_mode": str(result["n_residual_mode"]),
+            "r2_before": float(result["r2_before"]),
+            "r2_after": float(result["r2_after"]),
+            "max_orth_err": float(result["max_orth_err"]),
+            "variance_explained": np.asarray(
+                result["variance_explained"], dtype=np.float32
+            ).tolist(),
+            "velocity_coherence": np.asarray(
+                result["velocity_coherence"], dtype=np.float32
+            ).tolist(),
+            "sigma_null": result["sigma_null"],
+        }
+
+    def residual_weights(self) -> pd.DataFrame:
+        """Residual decoder weights as a gene x residual-program table."""
+        if self.residual_ is None:
+            raise RuntimeError("Call fit_residual_programs() before accessing residual weights.")
+        return pd.DataFrame(
+            self.residual_["loadings"],
+            index=self.var_names,
+            columns=self.residual_["names"],
+        )
+
+    def residual_summary(self, n_top_genes: int = 8) -> pd.DataFrame:
+        """Summary table of discovered orthogonal residual gene programs."""
+        if self.residual_ is None:
+            raise RuntimeError("Call fit_residual_programs() before calling residual_summary().")
+        names: list[str] = list(self.residual_["names"])
+        w_res = np.asarray(self.residual_["loadings"], dtype=np.float32)
+        var_exp = np.asarray(self.residual_["variance_explained"], dtype=np.float32)
+        vel_coh = np.asarray(self.residual_["velocity_coherence"], dtype=np.float32)
+        rows = []
+        top_n = min(int(n_top_genes), len(self.var_names))
+        for k, name in enumerate(names):
+            wk = w_res[:, k]
+            pos_idx = [i for i in np.argsort(-wk)[:top_n] if wk[i] > 0]
+            neg_idx = [i for i in np.argsort(wk)[:top_n] if wk[i] < 0]
+            rows.append(
+                {
+                    "program": name,
+                    "variance_explained": float(var_exp[k]),
+                    "velocity_coherence": float(vel_coh[k]),
+                    "top_pos_genes": ", ".join(self.var_names[i] for i in pos_idx),
+                    "top_neg_genes": ", ".join(self.var_names[i] for i in neg_idx),
+                }
+            )
+        return (
+            pd.DataFrame(rows).set_index("program")
+            if rows
+            else pd.DataFrame(
+                columns=[
+                    "variance_explained",
+                    "velocity_coherence",
+                    "top_pos_genes",
+                    "top_neg_genes",
+                ]
+            )
+        )
 
     # ------------------------------------------------------------- analyses
 

@@ -767,3 +767,81 @@ def test_builtin_gene_sets_load_offline_and_drive_default_preprocess(tmp_path):
     )
     lvi.pp.add_gene_programs(raw_local, local_gmt, min_genes=5)
     assert raw_local.uns["terms"] == ["CUSTOM_PROG"]
+
+
+def test_fit_residual_programs_orthogonality_scale_and_auto():
+    """Two-stage orthogonal residual GPs have zero leakage, matched scale, and auto-r."""
+    ad = lvi.datasets.simulate(n_cells=320, n_genes=80, n_programs=6, seed=0)
+    # Drop the last 2 programs from the mask so real structured residual variance exists
+    ad.varm["mask"] = ad.varm["mask"][:, :4].copy()
+    ad.uns["terms"] = list(ad.uns["terms"][:4])
+    model = lvi.LineageVI(ad, n_hidden=24, seed=0, device="cpu")
+    model.fit(epochs_vae=15, epochs_velocity=15, seed=0)
+    model.annotate()
+    x_ann_before = ad.obsm["X_lineagevi"].copy()
+    v_ann_before = ad.obsm["velocity_gp"].copy()
+
+    with pytest.raises(RuntimeError, match="fit_residual_programs"):
+        model.residual_summary()
+    with pytest.raises(ValueError, match="n_residual"):
+        model.fit_residual_programs("bad")
+
+    # 1. Fixed n_residual=3
+    res1 = model.fit_residual_programs(n_residual=3, steps=120, seed=0)
+    assert res1["n_residual"] == 3
+    assert res1["n_residual_mode"] == "fixed"
+    assert res1["max_orth_err"] < 1e-5
+    assert res1["r2_after"] > res1["r2_before"]
+    assert res1["latent"].shape == (320, 3)
+    assert res1["velocity_gp"].shape == (320, 3)
+    assert res1["loadings"].shape == (80, 3)
+    # Annotated outputs must remain untouched
+    np.testing.assert_array_equal(ad.obsm["X_lineagevi"], x_ann_before)
+    np.testing.assert_array_equal(ad.obsm["velocity_gp"], v_ann_before)
+    assert ad.obsm["X_lineagevi_full"].shape == (320, 7)
+    assert ad.obsm["velocity_gp_full"].shape == (320, 7)
+    assert ad.varm["residual_loadings"].shape == (80, 3)
+    assert "residual_programs" in ad.uns
+    # Latent scale matches Z_ann median std
+    target_std = max(float(np.median(np.std(x_ann_before, axis=0))), 0.25)
+    np.testing.assert_allclose(res1["latent"].std(axis=0), target_std, rtol=1e-2)
+    # Deterministic with same seed
+    res2 = model.fit_residual_programs(n_residual=3, steps=120, seed=0, annotate=False)
+    np.testing.assert_allclose(res1["latent"], res2["latent"], atol=1e-5)
+    np.testing.assert_allclose(res1["loadings"], res2["loadings"], atol=1e-5)
+    # Helper tables
+    w_df = model.residual_weights()
+    assert w_df.shape == (80, 3)
+    s_df = model.residual_summary(n_top_genes=5)
+    assert list(s_df.index) == ["residual_0", "residual_1", "residual_2"]
+    assert {"variance_explained", "velocity_coherence", "top_pos_genes", "top_neg_genes"} <= set(
+        s_df.columns
+    )
+
+    # 2. Automatic parallel-analysis selection ('auto')
+    res_auto = model.fit_residual_programs("auto", max_residual=6, steps=80, seed=0)
+    assert res_auto["n_residual_mode"] == "auto"
+    assert 1 <= res_auto["n_residual"] <= 6
+    assert res_auto["sigma_null"] is not None and res_auto["sigma_null"] > 0
+    assert res_auto["max_orth_err"] < 1e-5
+
+    # 3. Zero residual programs edge case
+    res_zero = model.fit_residual_programs(0)
+    assert res_zero["n_residual"] == 0
+    assert res_zero["latent"].shape == (320, 0)
+    assert len(model.residual_summary()) == 0
+
+
+def test_fit_residual_programs_labeling_mode():
+    """fit_residual_programs works seamlessly with mode='labeling' (Mn/Mt)."""
+    ad = lvi.datasets.simulate(n_cells=200, n_genes=60, n_programs=4, seed=2)
+    ad.layers["Mn"] = ad.layers["Mu"].copy()
+    ad.layers["Mt"] = (ad.layers["Mu"] + ad.layers["Ms"]).copy()
+    ad.varm["mask"] = ad.varm["mask"][:, :2].copy()
+    ad.uns["terms"] = list(ad.uns["terms"][:2])
+    model = lvi.LineageVI(ad, mode="labeling", n_hidden=16, seed=0, device="cpu")
+    model.fit(epochs_vae=10, epochs_velocity=10, seed=0)
+    res = model.fit_residual_programs(n_residual=2, steps=80, seed=0)
+    assert res["n_residual"] == 2
+    assert res["max_orth_err"] < 1e-5
+    assert np.isfinite(res["velocity_gp"]).all()
