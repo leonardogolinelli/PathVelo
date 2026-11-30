@@ -377,13 +377,18 @@ def pseudotime(
        and :math:`T_{\\mathrm{fwd}}` identify root and terminal states across
        all branches.
     3. Solves the weighted Helmholtz-Hodge scalar potential
-       :math:`L\\phi = \\mathrm{div}(\\omega)` of the irreversible Markov edge
-       flow :math:`\\omega_{ij} = \\tfrac{1}{2}\\log(T_{\\mathrm{fwd}}(i\\to j)
-       / T_{\\mathrm{fwd}}(j\\to i))\\,d_{ij}`. Uses velocity globally on
-       every edge, handles multi-root and multi-branch atlases natively,
-       optionally pins user-supplied root cells near zero, and reports an exact
-       ``gradient_fraction`` diagnostic in ``[0, 1]`` that drops on disordered
-       steady-state populations.
+       :math:`L\\phi = \\mathrm{div}(\\omega)` of the antisymmetric velocity edge
+       flow :math:`\\omega_{ij} = \\frac{c_{ij} - c_{ji}}{2\\tau}\\,d_{ij}`.
+       Uses velocity globally on every edge, handles multi-root and multi-branch
+       atlases natively, optionally enforces exact Dirichlet root pinning
+       (:math:`\\phi_i = 0` on user-supplied root cells, auto-orienting flow away
+       from pinned roots), and reports an exact ``gradient_fraction`` diagnostic
+       in ``[0, 1]`` (zero for zero velocity; compare against a cell-shuffled
+       velocity null for steady-state populations). Per-component pseudotime is
+       scaled to ``[0, 1]`` with 0.5--99.5% clipping on components of size
+       :math:`\\ge 200`; ``root_prob`` and ``terminal_prob`` are
+       99th-percentile-scaled scores (not normalised probabilities) modulated
+       by :math:`\\exp(-3\\phi)` and :math:`\\exp(-3(1-\\phi))`.
 
     Writes ``adata.obs[key_added]``, ``adata.obs[root_key]``,
     ``adata.obs[terminal_key]`` and summary metadata in ``adata.uns[key_added]``.
