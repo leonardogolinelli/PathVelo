@@ -1,7 +1,8 @@
 """End-to-end PathVelo analysis of mouse pancreatic endocrinogenesis.
 
-Downloads the scVelo pancreas dataset and a GO gene-set library, trains the
-model and writes the trained model, a few tables and figures to ``--out``.
+Uses a bundled commercial-safe offline gene-set panel (``"reactome"`` by default)
+and native Helmholtz-Hodge velocity pseudotime (``pv.tl.pseudotime``) — zero
+external velocity or gene-set download dependencies required for analysis.
 
     pip install -e ".[examples]"
     python examples/pancreas.py --out outputs/pancreas
@@ -37,20 +38,20 @@ TRANSITIONS = [
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", type=Path, default=Path("outputs/pancreas"))
-    parser.add_argument("--library", default="GO_Biological_Process_2025")
-    parser.add_argument("--gmt", type=Path, help="use this GMT file instead of downloading one")
+    parser.add_argument(
+        "--panel",
+        default="reactome",
+        help="Built-in offline panel ('reactome', 'hallmark', 'go_bp') or path to a local GMT.",
+    )
     parser.add_argument("--epochs-vae", type=int, default=400)
-    parser.add_argument("--epochs-velocity", type=int, default=150)
+    parser.add_argument("--epochs-velocity", type=int, default=250)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------ data
-    gmt = args.gmt or args.out / f"{args.library}.gmt"
-    if not gmt.exists():
-        pv.pp.download_enrichr_library(args.library, gmt)
     adata = scv.datasets.pancreas()
-    pv.pp.preprocess(adata, gmt, n_top_genes=2000)
+    pv.pp.preprocess(adata, args.panel, n_top_genes=2000)
     print(f"{adata.n_obs} cells, {adata.n_vars} genes, {adata.varm['mask'].shape[1]} programs")
 
     # ----------------------------------------------------------------- model
@@ -62,6 +63,7 @@ def main() -> None:
         verbose=True,
     )
     model.annotate()
+    model.fit_residual_programs("auto")
     model.save(args.out / "model.pt")
     history.to_csv(args.out / "history.csv", index=False)
     pv.pl.loss_curves(history)
@@ -79,37 +81,23 @@ def main() -> None:
         print(f"\nCross-boundary direction ({space}); +1 forward, -1 backward")
         print(scores.to_string(index=False))
 
-    # ---------------------------------------------------------- stream plots
+    # ------------------------- native root/terminal states & Hodge pseudotime
     sc.tl.umap(adata)
-    scv.tl.velocity_graph(adata)
-    scv.pl.velocity_embedding_stream(
-        adata, color="clusters", show=False, save=str(args.out / "stream_genes.png")
-    )
-    programs = model.to_program_adata()
-    programs.obsm["X_umap"] = adata.obsm["X_umap"]
-    sc.pp.neighbors(programs, use_rep="X")
-    scv.tl.velocity_graph(programs)
-    scv.pl.velocity_embedding_stream(
-        programs, color="clusters", show=False, save=str(args.out / "stream_programs.png")
-    )
+    pt_df = pv.tl.pseudotime(adata, space="program")
+    pt_df.to_csv(args.out / "pseudotime.csv")
 
-    # ----------------------------------------------------- program analysis
     differential = pv.tl.differential(adata, "clusters", key="velocity_gp")
     differential.to_csv(args.out / "differential_program_velocity.csv", index=False)
 
-    # Programs with the most distinctive velocity in beta cells, along velocity pseudotime.
-    scv.tl.velocity_pseudotime(adata)
     top = differential.query("group == 'Beta'")["feature"].head(4).tolist()
-    pv.pl.program_trends(adata, top, time_key="velocity_pseudotime")
+    pv.pl.program_trends(adata, top, time_key="pathvelo_pseudotime")
     plt.savefig(args.out / "program_trends_beta.png", dpi=150)
-    pv.metrics.trend_consistency(adata, "velocity_pseudotime").to_csv(
+    pv.metrics.trend_consistency(adata, "pathvelo_pseudotime").to_csv(
         args.out / "trend_consistency.csv"
     )
 
-    knockout = model.perturb_genes("Gcg", groupby="clusters", group="Alpha")
-    knockout.programs.to_csv(args.out / "gcg_knockout_alpha_programs.csv")
-    print("\nPrograms most affected by Gcg knock-out in alpha cells")
-    print(knockout.programs.head(10).to_string())
+    knockout = model.perturb_programs(top[0], mode="clamp_low")
+    knockout.programs.to_csv(args.out / "top_beta_program_clamp.csv")
 
     uncertainty = model.velocity_uncertainty(space="program")
     uncertainty.to_csv(args.out / "velocity_uncertainty.csv")

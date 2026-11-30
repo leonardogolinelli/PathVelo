@@ -35,7 +35,7 @@ COPY src ./src
 
 RUN pip install --upgrade pip && \
     pip install --no-deps . && \
-    pip install "anndata>=0.10" "numpy>=1.24" "scipy>=1.11" "pandas>=2.0" \
+    pip install "anndata>=0.10" "numpy>=1.24" "scipy>=1.12" "pandas>=2.0" \
                 "matplotlib>=3.7" "scanpy>=1.10" "scikit-learn>=1.3"
 
 CMD ["python", "-c", "import pathvelo as pv, torch; print('PathVelo', pv.__version__, '| PyTorch', torch.__version__, '| CUDA:', torch.cuda.is_available())"]

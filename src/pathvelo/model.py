@@ -904,10 +904,23 @@ class PathVelo:
         q_basis = u_q[:, s_q > tol_q].astype(np.float32)
         max_orth_rank = max(min(n_cells - 1, n_genes - q_basis.shape[1]), 0)
 
+        # Partition train/validation cells BEFORE computing column means, Gram SVD,
+        # and Horn parallel analysis so held-out validation cells never influence
+        # rank selection, centering, or SVD initialization.
+        use_val_split = n_cells >= 50 and n_genes >= 4
+        if use_val_split:
+            perm_cells = np.random.default_rng(run_seed + 31).permutation(n_cells)
+            n_val = max(10, int(0.2 * n_cells))
+            val_idx = np.sort(perm_cells[:n_val])
+            train_idx = np.sort(perm_cells[n_val:])
+        else:
+            val_idx = np.empty(0, dtype=np.int64)
+            train_idx = np.arange(n_cells, dtype=np.int64)
+        n_train = len(train_idx)
+
         # Mutate buf in-place: X_scaled -> residual R -> orthogonal residual R_perp,
-        # recording r2_before and column means of R_perp so SVD & Horn are properly centered.
+        # recording full-dataset r2_before and training-only column means of R_perp.
         mse_before = np.zeros(n_genes, dtype=np.float64)
-        r_sum = np.zeros(n_genes, dtype=np.float64)
         for start in range(0, n_cells, chunk):
             stop = min(start + chunk, n_cells)
             blk = buf[start:stop]
@@ -916,17 +929,22 @@ class PathVelo:
             mse_before += (blk.astype(np.float64) ** 2).sum(axis=0)
             if q_basis.shape[1] > 0:
                 blk -= (blk @ q_basis) @ q_basis.T
-            r_sum += blk.astype(np.float64).sum(axis=0)
         r2_before = float(np.median(1.0 - (mse_before / float(n_cells)) / x_var))
-        r_mean = (r_sum / float(n_cells)).astype(np.float32)
 
-        # Center R_perp in-place and accumulate the centered G x G Gram matrix.
-        gram_r = np.zeros((n_genes, n_genes), dtype=np.float64)
+        r_sum_tr = np.zeros(n_genes, dtype=np.float64)
+        for start in range(0, n_train, chunk):
+            idx_c = train_idx[start : start + chunk]
+            r_sum_tr += buf[idx_c].astype(np.float64).sum(axis=0)
+        r_mean = (r_sum_tr / float(n_train)).astype(np.float32)
+
+        # Center R_perp in-place using training mean and accumulate training-only Gram matrix.
         for start in range(0, n_cells, chunk):
             stop = min(start + chunk, n_cells)
-            blk = buf[start:stop]
-            blk -= r_mean[None, :]
-            b64 = blk.astype(np.float64)
+            buf[start:stop] -= r_mean[None, :]
+        gram_r = np.zeros((n_genes, n_genes), dtype=np.float64)
+        for start in range(0, n_train, chunk):
+            idx_c = train_idx[start : start + chunk]
+            b64 = buf[idx_c].astype(np.float64)
             gram_r += b64.T @ b64
         r_perp = buf
 
@@ -951,15 +969,15 @@ class PathVelo:
         sigma_null = float("nan")
         if auto_mode:
             rng = np.random.default_rng(run_seed)
-            if n_cells > 8192:
-                sub_idx = np.sort(rng.choice(n_cells, size=8192, replace=False))
+            if n_train > 8192:
+                sub_idx = np.sort(rng.choice(train_idx, size=8192, replace=False))
                 r_sub = r_perp[sub_idx]
                 c_sub = r_sub.astype(np.float64).T @ r_sub.astype(np.float64)
                 ev_sub = np.maximum(np.linalg.eigvalsh(c_sub)[::-1], 0.0)
                 s_check = np.sqrt(ev_sub)
             else:
-                sub_idx = None
-                r_sub = r_perp
+                sub_idx = train_idx
+                r_sub = r_perp[train_idx] if use_val_split else r_perp
                 s_check = s_vals
             sigma_null_sm = _horn_sigma_null(r_sub, rng)
             tot_var_sub = max(float((s_check**2).sum()), 1e-12)
@@ -985,7 +1003,7 @@ class PathVelo:
                 )
             )
             if have_raw:
-                rows_raw = slice(None) if sub_idx is None else sub_idx
+                rows_raw = slice(None) if (not use_val_split and n_train <= 8192) else sub_idx
                 s_raw_sub = to_dense(self.adata.layers[raw_second][rows_raw], dtype=np.float32)
                 if self.module.mode == "labeling":
                     x_raw_sub = s_raw_sub / gscale[None, :]
@@ -1031,18 +1049,6 @@ class PathVelo:
                 self._store_residual(result, z_ann, v_ann)
             return result
 
-        # Hold out 20% validation cells for 2-fold gene-masked bi-CV R^2 on smoothed moments.
-        use_val_split = n_cells >= 50 and n_genes >= 4
-        if use_val_split:
-            perm_cells = np.random.default_rng(run_seed + 31).permutation(n_cells)
-            n_val = max(10, int(0.2 * n_cells))
-            val_idx = np.sort(perm_cells[:n_val])
-            train_idx = np.sort(perm_cells[n_val:])
-        else:
-            val_idx = np.empty(0, dtype=np.int64)
-            train_idx = np.arange(n_cells, dtype=np.int64)
-
-        n_train = len(train_idx)
         r_train = r_perp[train_idx] if use_val_split else r_perp
 
         # Deterministic SVD initialisation from the exact passing candidate vectors
@@ -1169,7 +1175,10 @@ class PathVelo:
         mse_after /= float(n_cells)
         r2_after = float(np.median(1.0 - mse_after / x_var))
 
-        # Zero-leakage out-of-sample bi-cross-validated R^2 on held-out validation cells
+        # Out-of-sample 2-fold gene-masked bi-CV R^2 on held-out validation cells
+        # (uses raw un-orthogonalized r_val_full - r_mean per gene half so (I - Q Q^T)
+        # cannot couple g_a and g_b across the gene split, and scores strictly the
+        # returned loadings W_res without adding an unreturned bias offset).
         r2_val_before: float | None = None
         r2_val_after: float | None = None
         if use_val_split:
@@ -1181,13 +1190,13 @@ class PathVelo:
             r2_val_before = float(
                 np.median(1.0 - (r_val_full.astype(np.float64) ** 2).mean(axis=0) / xv_val)
             )
-            r_val_perp = r_perp[val_idx]
+            r_val_centered = r_val_full - r_mean[None, :]
             g_a = np.arange(0, n_genes, 2)
             g_b = np.arange(1, n_genes, 2)
             w_a, w_b = w_res[g_a], w_res[g_b]
             reg_cv = 1e-2 * np.eye(r, dtype=np.float32)
-            z_from_a = r_val_perp[:, g_a] @ (w_a @ np.linalg.inv(w_a.T @ w_a + reg_cv))
-            z_from_b = r_val_perp[:, g_b] @ (w_b @ np.linalg.inv(w_b.T @ w_b + reg_cv))
+            z_from_a = r_val_centered[:, g_a] @ (w_a @ np.linalg.inv(w_a.T @ w_a + reg_cv))
+            z_from_b = r_val_centered[:, g_b] @ (w_b @ np.linalg.inv(w_b.T @ w_b + reg_cv))
             r_hat_val = np.empty_like(r_val_full)
             r_hat_val[:, g_b] = z_from_a @ w_b.T
             r_hat_val[:, g_a] = z_from_b @ w_a.T
@@ -1349,16 +1358,24 @@ class PathVelo:
         if self.module.program_projection == "jvp":
             u_np, s_np, _ = self._arrays(self.adata)
             tot_np = u_np[cells] + s_np[cells] if self.module.mode == "splicing" else s_np[cells]
+            n_sel = tot_np.shape[0]
+            grad_sum = np.zeros(tot_np.shape[1], dtype=np.float64)
+            contrib_sum = np.zeros(tot_np.shape[1], dtype=np.float64)
+            jvp_chunk = 4096
             with torch.enable_grad():
-                x_sc = torch.from_numpy((tot_np / self.gene_scale).astype(np.float32)).to(
-                    self.device
-                )
-                x_sc.requires_grad_(True)
-                z_col = self.module.encoder(x_sc)[0][:, column].sum()
-                grad = torch.autograd.grad(z_col, x_sc)[0].detach().cpu().numpy()
-            weight = grad.mean(0)
-            contribution = (velocity * grad).mean(0)
-            included = is_member | (np.abs(contribution) > 1e-8)
+                for start in range(0, n_sel, jvp_chunk):
+                    stop = min(start + jvp_chunk, n_sel)
+                    x_sc = torch.from_numpy(
+                        (tot_np[start:stop] / self.gene_scale).astype(np.float32)
+                    ).to(self.device)
+                    x_sc.requires_grad_(True)
+                    z_col = self.module.encoder(x_sc)[0][:, column].sum()
+                    grad_b = torch.autograd.grad(z_col, x_sc)[0].detach().cpu().numpy()
+                    grad_sum += grad_b.sum(axis=0)
+                    contrib_sum += (velocity[start:stop] * grad_b).sum(axis=0)
+            weight = (grad_sum / max(n_sel, 1)).astype(np.float32)
+            contribution = (contrib_sum / max(n_sel, 1)).astype(np.float32)
+            included = is_member | (np.abs(weight) > 1e-8) | (np.abs(contribution) > 1e-8)
         else:
             weight = self.module.program_projection_matrix()[:, column].detach().cpu().numpy()
             contribution = (velocity * weight).mean(0)
@@ -1394,6 +1411,13 @@ class PathVelo:
         """
         cells = self._select_cells(groupby, group)
         columns = positions(self.var_names, genes, "genes")
+        if self.module.mode == "labeling" and unspliced and not spliced:
+            warnings.warn(
+                "In mode='labeling', total RNA (spliced=True) drives both latent state and "
+                "kinetics; setting spliced=False leaves predicted velocities unchanged.",
+                UserWarning,
+                stacklevel=2,
+            )
 
         def edit(u: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             if unspliced:

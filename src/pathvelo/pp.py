@@ -376,8 +376,9 @@ def knn_indices(
     in ``adata.obsm[key_added]``.
 
     When ``allow_pad=True`` (used for small replicate batches), cells with fewer
-    than ``k`` neighbours in their batch are padded by repeating their furthest
-    available neighbour (falling back to self only for singleton batches).
+    than ``k`` neighbours in their batch are padded with their own index ``i``
+    (so padded slots contribute zero neighbour displacement rather than
+    over-weighting distant cells).
     """
     distances = sp.csr_matrix(adata.obsp[distances_key])
     indices = np.empty((adata.n_obs, k), dtype=np.int64)
@@ -729,7 +730,8 @@ def preprocess(
 
     if mode == "splicing":
         # The encoder sees total expression (u + s), so gene selection is done on u + s.
-        adata.X = adata.layers[first_layer] + adata.layers[second_layer]
+        total_expr = adata.layers[first_layer] + adata.layers[second_layer]
+        adata.X = total_expr if sp.issparse(total_expr) else np.asarray(total_expr)
     else:
         # In metabolic labelling, total RNA already equals new + old (do not double-count new).
         adata.X = adata.layers[second_layer].copy()

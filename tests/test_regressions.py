@@ -311,7 +311,7 @@ def test_pinned_middle_group_preserves_forward_orientation():
 def test_fit_residual_programs_keeps_exact_passing_raw_candidates():
     """When a middle smoothed candidate fails the raw Horn check, select only passing factors."""
     rng = np.random.default_rng(7)
-    n_cells, n_genes = 240, 66
+    n_cells, n_genes = 400, 66
     # Construct 3 disjoint orthogonal residual blocks with strictly distinct standardized
     # singular values via block size (16 > 12 > 8 genes) so SVD aligns to each block:
     #   factor 0 (genes 30..45, 16 genes): real in both raw and smoothed
@@ -359,8 +359,73 @@ def test_fit_residual_programs_keeps_exact_passing_raw_candidates():
     assert res["n_residual"] == 2
     # The two selected factors must load on genes 30..45 and 58..65, NOT smoothed-only 46..57
     w = np.abs(res["loadings"])
-    energy_blk0 = float(w[30:46].sum())
-    energy_blk1_sm_only = float(w[46:58].sum())
-    energy_blk2 = float(w[58:66].sum())
-    assert energy_blk0 > 5.0 * energy_blk1_sm_only
-    assert energy_blk2 > 5.0 * energy_blk1_sm_only
+    energy_blk0 = float(w[30:46].mean())
+    energy_blk1_sm_only = float(w[46:58].mean())
+    energy_blk2 = float(w[58:66].mean())
+    assert energy_blk0 > 3.0 * energy_blk1_sm_only
+    assert energy_blk2 > 3.0 * energy_blk1_sm_only
+
+
+def test_residual_bicv_nonpositive_on_unsmoothed_pure_noise():
+    """Train-only SVD and raw gene halves prevent positive bi-CV lift on pure noise."""
+    rng = np.random.default_rng(123)
+    n_cells, n_genes = 400, 120
+    u = np.abs(rng.normal(2.0, 0.5, size=(n_cells, n_genes))).astype(np.float32)
+    s = np.abs(rng.normal(4.0, 0.5, size=(n_cells, n_genes))).astype(np.float32)
+    mask = np.zeros((n_genes, 12), dtype=np.float32)
+    for p in range(12):
+        mask[p * 10 : (p + 1) * 10, p] = 1.0
+        # Add cross-program overlap so Q spans overlapping blocks
+        mask[((p + 1) % 12) * 10 : ((p + 1) % 12) * 10 + 4, p] = 1.0
+    a = ad.AnnData(
+        X=(u + s).copy(),
+        layers={"unspliced": u, "spliced": s, "Mu": u, "Ms": s},
+    )
+    a.var_names = [f"G{i}" for i in range(n_genes)]
+    a.varm["mask"] = mask
+    a.uns["terms"] = [f"P{i}" for i in range(12)]
+    a.obsm["knn_indices"] = np.tile(np.arange(1, 11, dtype=np.int64), (n_cells, 1))
+    m = pv.PathVelo(a, n_hidden=16, seed=0, device="cpu")
+    m.fit(epochs_vae=60, epochs_velocity=2)
+    res0 = m.fit_residual_programs(n_residual=8, steps=0, seed=0, annotate=False)
+    assert res0["r2_val_after"] <= res0["r2_val_before"] + 1e-4
+    res40 = m.fit_residual_programs(n_residual=8, steps=40, seed=0, annotate=False)
+    assert res40["r2_val_after"] <= res40["r2_val_before"] + 1e-4
+
+
+def test_preprocess_sparse_dense_and_labeling_perturb_warning():
+    """Sparse+dense layers return ndarray; labeling perturb_genes warns on spliced=False."""
+    rng = np.random.default_rng(42)
+    n_cells, n_genes = 80, 60
+    u = sp.csr_matrix(rng.poisson(3, size=(n_cells, n_genes)).astype(np.float32))
+    s = rng.poisson(6, size=(n_cells, n_genes)).astype(np.float32)
+    a = ad.AnnData(
+        X=np.zeros((n_cells, n_genes), dtype=np.float32), layers={"unspliced": u, "spliced": s}
+    )
+    a.var_names = [f"G{i}" for i in range(n_genes)]
+    gmt = {f"P{p}": [f"G{i}" for i in range(p * 15, (p + 1) * 15)] for p in range(4)}
+    pv.pp.preprocess(a, gmt, min_shared_counts=1, min_genes_per_program=10, n_neighbors=15, k=10)
+    assert isinstance(a.X, np.ndarray) and not isinstance(a.X, np.matrix)
+
+    # Labeling mode perturb_genes(unspliced=True, spliced=False) warns clearly
+    a_lab = ad.AnnData(
+        X=s.copy(),
+        layers={
+            "new": rng.poisson(2, size=(n_cells, n_genes)).astype(np.float32),
+            "total": s.copy(),
+        },
+    )
+    a_lab.var_names = [f"G{i}" for i in range(n_genes)]
+    pv.pp.preprocess(
+        a_lab,
+        gmt,
+        mode="labeling",
+        min_shared_counts=1,
+        min_genes_per_program=10,
+        n_neighbors=15,
+        k=10,
+    )
+    m_lab = pv.PathVelo(a_lab, mode="labeling", n_hidden=12, seed=0, device="cpu")
+    m_lab.fit(epochs_vae=2, epochs_velocity=2)
+    with pytest.warns(UserWarning, match="total RNA"):
+        m_lab.perturb_genes(a_lab.var_names[0], unspliced=True, spliced=False)

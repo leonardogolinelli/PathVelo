@@ -100,7 +100,7 @@ starting rates, zero flips, zero labels):
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **PathVelo (gene, like-for-like)** | **`+0.176`** `[0.122, 0.234]` (**13/13**) | **`+0.305`** | **`0.762`** | **`+0.180`** (**13/13**) | **`0.976`** | `32.6 s` |
 | **PathVelo (`pinv`, default)** | **`+0.201`** `[0.139, 0.266]` (**13/13**) | **`+0.329`** | **`0.780`** | — | **`0.972`** | `32.6 s` |
-| **PathVelo (`pinv` + orth. res.)** | **`+0.203`** (**13/13**) | — | **`0.776`** | — | `0.972` | `34.1 s` |
+| **PathVelo (`pinv` + orth. res.)** | **`+0.203`** (**13/13**) | — | **`0.776`** | — | `0.972` | `36.3 s` |
 | **PathVelo (`jvp`)** | **`+0.239`** `[0.167, 0.317]` (**13/13**) | **`+0.355`** | **`0.776`** | — | `0.945` | `32.6 s` |
 | **PathVelo (pooled + `general_panel`)** | **`+0.173` g / `+0.197` p** (**13/13**) | — | — | — | — | `32.6 s` |
 | `cellDancer 1.1.7` | `+0.114` `[0.055, 0.179]` (12/13) | `+0.089` | `0.551` | `+0.006` (11/13) | det. (`seed=0`) | `660 s` |
@@ -116,7 +116,9 @@ starting rates, zero flips, zero labels):
   (`+0.173` gene / `+0.197` `pinv`). Projecting every external peer's standardized gene
   velocity through PathVelo's exact trained $W^+$ yields `+0.180` (`13/13`) for PathVelo
   spliced velocity versus `<= +0.045` for all 7 peers (`cellDancer` erythroid collapses
-  from `+0.367` unscaled to `-0.123`). Across all 13 datasets, real pathway masks beat
+  from `+0.367` unscaled to `-0.123`); even when PathVelo is restricted to each peer's
+  exact `shared_p` gene subset (`median 341–958`), PathVelo maintains `+0.169–+0.196` vs.
+  `+0.015–+0.066` for every peer. Across all 13 datasets, real pathway masks beat
   size- and overlap-matched `mask_shuffled` controls on reconstruction $R^2$ in **13/13**
   datasets (`0.360` vs `0.324`), while gene-space velocity direction is invariant to mask
   shuffling (`median cos = 0.986`, confirming Regime 2's splicing integral sets direction
@@ -124,8 +126,8 @@ starting rates, zero flips, zero labels):
 - **Whole-embryo atlas scaling (`N = 89,267`, 34 cell types, E6.5–E8.5, 3 batches, unified 29-edge evaluator):**
   PathVelo completes all three velocity spaces in **`4.8 min`** on an 8 GB GPU:
   **`21/29`** forward (`+0.103`, fixed Hodge AUC `0.799`, E6.5–E8.5 Spearman `ρ = +0.631`)
-  in gene space, **`23/29` (1b)** (`+0.125`, AUC **`0.835`**, `ρ = +0.637`) in `pinv`,
-  and **`23/29` (1b)** (`+0.158`, AUC **`0.835`**, `ρ = +0.656`) in `jvp`, resolving all
+  in gene space, **`23/29` (1b)** (`+0.125`, AUC **`0.829`**, `ρ = +0.643`) in `pinv`,
+  and **`23/29` (2b)** (`+0.158`, AUC **`0.832`**, `ρ = +0.656`) in `jvp`, resolving all
   five hematopoietic/erythroid transitions simultaneously. By contrast, `veloVI` takes
   `27.9 min` (`4/29`, `+0.018`, fixed Hodge AUC `0.730`, `ρ = +0.651`), `scVelo`
   stochastic takes `1.1 min` (`1/29`, `+0.009`, AUC `0.711`, `ρ = +0.611`), `UniTVelo`
@@ -155,14 +157,18 @@ starting rates, zero flips, zero labels):
   `new`/`total` RNA assays (scEU-seq, scNT-seq, sci-fate, scSLAM-seq) with one-step
   synthesis–degradation kinetics ($\dot{r} = \alpha - \gamma r$), shared total-count
   normalization, and optional exact analytical pulse-ODE supervision
-  (`labeling_time_key`). Across three real physical-clock assays, PathVelo outperforms
-  `Dynamo 1.4.1` on all three benchmarks and outperforms matched intron splicing on
-  **scNT-seq KCl neurons** (`+0.188/+0.162` vs `+0.111/+0.097`, Hodge vs KCl minutes
-  `ρ = +0.482` vs `+0.308`) and **scEU-seq intestinal organoids** (Hodge vs Monocle
-  `+0.669/+0.310` vs `+0.478/+0.060`, independent `−log10 Lgr5-GFP` `+0.182` `pinv` /
-  `+0.072` gene vs negative splicing/`Dynamo`), while matching high circular alignment on
-  **scEU-seq RPE1-FUCCI** (`80.6–81.1%` labeling vs `83.8–84.5%` splicing vs
-  `66.6–67.3%` `Dynamo`).
+  (`labeling_time_key`). Under a single shared reference-graph and post-fix Hodge
+  evaluator across three physical-clock assays, PathVelo clearly outperforms `Dynamo 1.4.1`
+  on **scEU-seq RPE1-FUCCI Pulse** (`+0.149/+0.151` batch [`+0.165/+0.195` pooled] vs.
+  `+0.003` net; `80.0–80.4%` vs. `66.6–67.3%` pos-cos circular alignment [`73.3–76.5%` vs.
+  `56.5–57.0%` signed]) and **scNT-seq KCl neurons** (`+0.161/+0.144` vs. `-0.079` Dynamo
+  stochastic and `+0.049/+0.037` matched splicing; post-fix Hodge AUC `0.599` `pinv` vs.
+  `0.471` Dynamo stochastic; `Dynamo` deterministic hits a 98 GB `MemoryError`). On
+  **scEU-seq intestinal organoids (`Pulse_120`)**, `Dynamo` deterministic hits a 44 GB
+  `MemoryError` and `Dynamo` stochastic leads on Monocle correlation (`+0.566` vs.
+  `+0.345/+0.288` batch-corrected PathVelo labeling and `+0.519` splicing), whereas
+  PathVelo `mode="labeling"` is the only method positively aligned with independent FACS
+  `−log10 Lgr5-GFP` (`+0.084` `pinv` batch; `+0.171/+0.200` pooled vs. `-0.035` Dynamo).
 - **Orthogonal de novo residual gene programs (`fit_residual_programs`):** With the
   annotated VAE frozen, `model.fit_residual_programs(n_residual="auto", max_residual=12)`
   proposes candidate singular vectors on the centered orthogonal residual and verifies
@@ -171,10 +177,10 @@ starting rates, zero flips, zero labels):
   ($W_{\text{ann}}^\top W_{\text{res}} = 0$). It selects **`r_auto = 0`** on pure
   kNN-smoothed Poisson noise, all PBMC 68k panels, and the 89k atlas, lifts 13-dataset
   mean 80/20 cell + 2-fold gene bi-CV $R^2_{\mathrm{val}}$ from `0.360` to **`0.467`**
-  (`0.42 → 0.60` on the 8 datasets with `r_auto > 0`; confirmed under a separate-kNN
-  pancreas control at `0.300 → 0.582`), preserves `13/13` positive direction (`+0.203`,
-  fixed Hodge AUC `0.776`), and recovers major held-out modules (`z = 0.76–0.92`,
-  $p \le 2.1 \times 10^{-6}$).
+  (`0.41 → 0.59` mean [`0.42 → 0.60` median] on the 8 datasets with `r_auto > 0`;
+  confirmed under a separate-kNN pancreas control at `0.300 → 0.582`), preserves `13/13`
+  positive direction (`+0.203`, fixed Hodge AUC `0.776`), and recovers major held-out
+  modules (`z = 0.76–0.92`, $p \le 2.1 \times 10^{-6}$).
 - **Experimental CRISPR & pathway perturbation (`perturb_programs`):** On RegVelo's
   zebrafish neural crest CRISPR benchmark (19 shared single/combinatorial TF KOs),
   downward-clamped `perturb_programs(mode="clamp_low")` approaches official hard-GRN
@@ -182,8 +188,8 @@ starting rates, zero flips, zero labels):
   $\dot{u}+\dot{s}$] vs `+0.719`, `pooled AUROC 0.611` vs `0.632`) in `8 s` vs `20.1 min`.
 - **Sparse/focused GMT support (`n_unannotated > 0`):** When working with sparse
   collections (e.g. `WikiPathways`), passing `n_unannotated=16` retains all top HVGs
-  via block-diagonal SVD-signed orphan factors (rescuing `Pancreas + WikiPathways` from
-  `-0.007` to `+0.351` gene / `+0.403` annotated-only).
+  via block-diagonal SVD-signed orphan factors (lifting `Pancreas + WikiPathways` from
+  matched `n_unannotated=0` `+0.054` to `+0.351` gene / `+0.403` annotated-only).
 - **Regime-1 sign robustness (`Convex1S`):** `98.1–99.4%` sign stability under 50%
   cell subsampling (`0.0–0.3%` program flips), `97.7–100%` strong-weight stability
   between `k=30` and `k=200` smoothing, and `0.996–1.000` cross-seed weight correlation.
