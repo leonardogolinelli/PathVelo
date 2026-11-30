@@ -785,10 +785,13 @@ class PathVelo:
         ----------
         n_residual
             Number of residual programs, or ``'auto'`` (default) to select ``r``
-            automatically via Horn's parallel analysis on ``R_perp`` (keeping
-            singular values exceeding ``1.05 * sigma_null`` and explaining at
-            least ``min_var_fraction`` of orthogonal residual variance, capped
-            at ``max_residual``).
+            automatically via two-step Horn's parallel analysis: candidate
+            right singular vectors are first proposed on the centered smoothed
+            residual ``R_perp`` (exceeding ``1.05 * sigma_null`` and explaining
+            at least ``min_var_fraction`` of variance, capped at
+            ``max_residual``) and then verified by projecting the unsmoothed
+            raw orthogonal residual onto each candidate vector against
+            ``1.05 * sigma_null_raw`` when unsmoothed count layers are present.
         max_residual
             Upper bound on ``r`` when ``n_residual='auto'`` (default ``12``).
         min_var_fraction
@@ -995,11 +998,14 @@ class PathVelo:
                 sigma_null_raw = _horn_sigma_null(x_raw_sub, rng)
                 cand_proj = np.linalg.norm(x_raw_sub @ v_right[:, :cand], axis=0)
                 sigma_null = sigma_null_raw
-                r = int((cand_proj > 1.05 * sigma_null_raw).sum())
+                passed_idx = np.flatnonzero(cand_proj > 1.05 * sigma_null_raw)
+                r = int(len(passed_idx))
             else:
                 r = cand
+                passed_idx = np.arange(r, dtype=np.int64)
         else:
             r = min(int(n_residual), max_orth_rank)
+            passed_idx = np.arange(r, dtype=np.int64)
 
         if r == 0:
             empty_z = np.zeros((n_cells, 0), dtype=np.float32)
@@ -1025,7 +1031,7 @@ class PathVelo:
                 self._store_residual(result, z_ann, v_ann)
             return result
 
-        # Hold out 20% validation cells for zero-leakage bi-cross-validated R^2 evaluation.
+        # Hold out 20% validation cells for 2-fold gene-masked bi-CV R^2 on smoothed moments.
         use_val_split = n_cells >= 50 and n_genes >= 4
         if use_val_split:
             perm_cells = np.random.default_rng(run_seed + 31).permutation(n_cells)
@@ -1039,9 +1045,9 @@ class PathVelo:
         n_train = len(train_idx)
         r_train = r_perp[train_idx] if use_val_split else r_perp
 
-        # Deterministic SVD initialisation scaled to match Z_ann
-        v_r = v_right[:, :r]
-        s_r = np.maximum(s_vals[:r].astype(np.float32), 1e-6)
+        # Deterministic SVD initialisation from the exact passing candidate vectors
+        v_r = v_right[:, passed_idx]
+        s_r = np.maximum(s_vals[passed_idx].astype(np.float32), 1e-6)
         u_r = ((r_train @ v_r) / s_r[None, :]).astype(np.float32)
         target_std = max(float(np.median(np.std(z_ann, axis=0))), 0.25)
         u_mean = u_r.mean(axis=0, keepdims=True)

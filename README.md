@@ -86,112 +86,106 @@ pushforward (`program_projection="jvp"`) and legacy covariant transpose
 (`program_projection="dual"`) are also available. Freezing the VAE in Regime 2
 keeps the velocity objective from distorting the interpretable latent space.
 
-## Benchmark summary (14 datasets + 89k atlas, zero per-dataset tuning)
+## Benchmark summary (15 datasets, single 8 GB GPU, fixed global defaults)
 
-Evaluated with **3 full independent seeds** per dataset (independent Regime-1
-VAE and independent randomly initialized Regime-2 rate decoder per seed), with
-identical `v0.14.0` defaults (`n_neighbors=30`, `Convex1S` fixed decoder signs,
-`program_projection="pinv"`, `k_diffusion_steps=50`, `consensus_gate=0.1`,
-zero starting rates, zero flips, zero labels):
+Evaluated across **15 public datasets** (4 core developmental benchmarks, 9 external
+Huang *et al.* multi-tissue datasets under fixed global defaults, a mature PBMC 68k
+negative control, and the full 89,267-cell E6.5–E8.5 mouse gastrulation atlas) against
+7 external peer families on a single consumer 8 GB GPU (RTX 2070 SUPER), using
+identical `v0.15.0` defaults (`n_neighbors=30`, `Convex1S` fixed decoder signs,
+`program_projection="pinv"`, `k_diffusion_steps=50`, `consensus_gate=0.1`, zero
+starting rates, zero flips, zero labels):
 
-| Split / Dataset | Gene `net` fwd (bwd) | Gene mean (spread) | Program `pinv` fwd (bwd) | Program `pinv` mean (spread) | Program `jvp` mean | `AVG_BASE` mean | Cross-seed ag (g / pinv) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Dev:** Pancreas | **7/7 (0b)** | `+0.356` (`0.03`) | **7/7 (0b)** | **`+0.443`** (`0.03`) | `+0.474` | `+0.205` | `0.974` / `0.987` |
-| **Dev:** Erythroid (batch 2) | **4/4 (0b)** | `+0.210` (`0.02`) | **4/4 (0b)** | **`+0.271`** (`0.04`) | `+0.270` | `+0.227` | `0.984` / `0.991` |
-| **Dev:** Gastrulation E7.5 | 4/5 (0b) | `+0.164` (`0.01`) | **5/5 (0b)** | **`+0.300`** (`0.01`) | `+0.354` | `+0.275` | `0.969` / `0.970` |
-| **Dev:** Bone marrow (CD34+) | **13/14 (1b)** | `+0.222` (`0.03`) | 11/14 (1b) | `+0.193` (`0.03`) | `+0.250` | `+0.184` | `0.987` / `0.982` |
-| **4-Dev Total (30 trans)** | **28/30 (1b)** | `+0.238` | **27/30 (1b)** | **`+0.302`** | **`+0.337`** | `+0.223` | `0.969–0.987` |
-| **Held-out:** Forebrain | **3/3 (0b)** | `+0.408` (`0.05`) | **3/3 (0b)** | **`+0.436`** (`0.03`) | `+0.559` | `+0.310` | `0.975` / `0.965` |
-| **Held-out:** Retina | **4/4 (0b)** | `+0.319` (`0.01`) | **4/4 (0b)** | **`+0.335`** (`0.02`) | `+0.400` | `+0.276` | `0.984` / `0.977` |
-| **Held-out:** Hindbrain pons | **2/2 (0b)** | `+0.282` (`0.01`) | **2/2 (0b)** | **`+0.255`** (`0.01`) | `+0.289` | `+0.172` | `0.987` / `0.981` |
-| **Held-out:** Small intestine (pooled) | 6/11 (1b) | `+0.103` (`0.03`) | 7/11 (3b) | `+0.074` (`0.02`) | `+0.103` | `+0.033` | `0.975` / `0.961` |
-| **Held-out:** Hematopoiesis | **6/7 (1b)** | `+0.185` (`0.08`) | **6/7 (1b)** | **`+0.228`** (`0.03`) | `+0.264` | `+0.166` | `0.982` / `0.983` |
-| **Held-out:** Dentate gyrus | 2/4 (2b) | `+0.088` (`0.04`) | 2/4 (1b) | **`+0.187`** (`0.06`) | `+0.248` | `+0.204` | `0.991` / `0.979` |
-| **Held-out:** scNT-seq neurons | **3/4 (0b)** | `+0.110` (`0.01`) | **3/4 (0b)** | **`+0.096`** (`0.01`) | `+0.131` | `+0.051` | `0.982` / `0.985` |
-| **Held-out:** FUCCI RPE1 (pooled) | **3/4 (0b)** | `+0.030` (`0.01`) | **3/4 (0b)** | `+0.055` (`0.01`) | `+0.061` | `+0.071` | `0.985` / `0.981` |
-| **Held-out:** RPE cell cycle | 2/3 (1b) | `+0.043` (`0.01`) | **2/3 (0b)** | **`+0.054`** (`0.01`) | `+0.063` | `+0.024` | `0.976` / `0.985` |
-| **9-Held-out Total (42 trans)** | **31/42 (5b)** | `+0.174` | **32/42 (5b)** | **`+0.191`** | **`+0.235`** | `+0.145` | `0.975–0.991` |
-| **All 13 Directional (72 trans)** | **59/72 (6b)** | `+0.194` | **59/72 (6b)** | **`+0.225`** | **`+0.267`** | `+0.169` | **13/13 positive** |
-| **Whole-embryo atlas:** Gastrulation (89,267 cells, `batch_key`) | **23/28 (3b)** | `+0.147` (`0.04`) | **25/28 (2b)** | **`+0.178`** (`0.04`) | **`+0.220`** | `+0.137` | `0.967` / `0.959` |
-| **Negative control:** PBMC 68k (34 pairs) | `mean\|net\|=0.033` | `max=0.114` | — | — | — | — | Clean null |
+| Method | 13-ds Net CBDir [95% CI] (`>0`) | One-way CBDir | Fixed Hodge AUC (11 acyclic) | $W^+$-proj. net (`>0`) | 3-seed stab. | Med. runtime |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **PathVelo (gene, like-for-like)** | **`+0.176`** `[0.122, 0.234]` (**13/13**) | **`+0.305`** | **`0.762`** | **`+0.180`** (**13/13**) | **`0.976`** | `32.6 s` |
+| **PathVelo (`pinv`, default)** | **`+0.201`** `[0.139, 0.266]` (**13/13**) | **`+0.329`** | **`0.780`** | — | **`0.972`** | `32.6 s` |
+| **PathVelo (`pinv` + orth. res.)** | **`+0.203`** (**13/13**) | — | **`0.776`** | — | `0.972` | `34.1 s` |
+| **PathVelo (`jvp`)** | **`+0.239`** `[0.167, 0.317]` (**13/13**) | **`+0.355`** | **`0.776`** | — | `0.945` | `32.6 s` |
+| **PathVelo (pooled + `general_panel`)** | **`+0.173` g / `+0.197` p** (**13/13**) | — | — | — | — | `32.6 s` |
+| `cellDancer 1.1.7` | `+0.114` `[0.055, 0.179]` (12/13) | `+0.089` | `0.551` | `+0.006` (11/13) | det. (`seed=0`) | `660 s` |
+| `UniTVelo` (unified) | `+0.056` `[-0.060, 0.164]` (8/13) | `+0.056` | `0.588` | `+0.045` (7/13) | det. | `474 s` |
+| `RegVelo 1.0` ($W = \text{None}$) | `+0.032` `[-0.001, 0.065]` (9/13) | `+0.017` | `0.608` | `+0.020` (9/13) | 1-seed | `890 s` |
+| `scVelo` dynamical | `+0.031` `[-0.012, 0.071]` (9/13) | `+0.053` | `0.687` | `+0.015` (8/13) | det. | `36.0 s` |
+| `veloVI` | `+0.028` `[0.008, 0.045]` (11/13) | `+0.096` | `0.662` | `+0.026` (10/13) | `0.801` | `134 s` |
+| `scVelo` stochastic | `+0.007` `[-0.011, 0.026]` (9/13) | `+0.036` | `0.570` | `+0.001` (5/13) | det. | **`3.9 s`** |
+| `cell2fate` | `-0.031` `[-0.182, 0.123]` (7/13) | `-0.046` | `0.584` (10 ds) | `+0.032` (7/12) | `0.141` | `857 s` |
 
-- **Whole-embryo atlas scaling (`N = 89,267`, 34 cell types, E6.5–E8.5, 3 batches):**
-  Trained in `<3 min/seed` on an 8 GB GPU (`batch_size=1024`). Diffused
-  $k_{ij,g}$ + consensus gating lifts `batch_key="sequencing.batch"` from
-  `19/28 (5b)` gene / `18/28 (6b)` `pinv` (`v0.11.0`) to **`23/28 (3b)` gene
-  (`+0.147`) and `25/28 (2b)` `pinv` (`+0.178`) / `jvp` (`+0.220`)**, raising
-  continuous `E6.5→E8.5` embryonic stage alignment to **`66.4%` gene / `64.1%`
-  `pinv` / `65.7%` `jvp`** and resolving all 5 blood/erythroid transitions
-  (`Haematoendothelial → BP1 → BP2 → Ery1 → Ery2 → Ery3`) plus endoderm
-  (`APS → Def. endoderm → Gut`) and `Caudal epiblast → NMP` forward.
-- **Within-batch replicate calibration (`batch_key`):** On 13-condition scEU-seq
-  `fucci_rpe1`, passing `batch_key="Condition_Id"` raises continuous circular
-  phase alignment from `52.5%` to **`66.2%` gene / `66.9%` program** (and
-  `batch_key="exp_type"` hits **4/4 (0b)** `pinv +0.081` / `jvp +0.098`). On
-  10-batch `small_intestine` (`batch_key="Bamfile"`), mean `net` increases from
-  `+0.103 / +0.074` to **`+0.163 / +0.156`**; on 2-batch `gastrulation_e75`
-  (`batch_key="sequencing.batch"`), all 5/5 transitions are forward across
-  gene (`+0.182`), `pinv` (`+0.317`), and `jvp` (`+0.389`); on the full
-  9,815-cell `erythroid_lineage` (all 3 batches), both pooled and `batch_key`
-  achieve **4/4 (0b)** (`+0.244 / +0.308` pooled, `+0.241 / +0.273` batched).
-- **Pancreas interior flow:** `Ngn3 high EP` **`96.9%`** forwards and
-  `Pre-endocrine` **`89.5%`** forwards across all seeds, with mature tips
-  (`Alpha`, `Beta`, `Delta`, `Epsilon`) at `55–67%` forwards.
-- **Biological program value:** Real gene programs beat size- and
-  overlap-matched `mask_shuffled` controls on reconstruction $R^2$ in **13/13**
-  directional datasets (`0.352` vs `0.316`) plus the 89k atlas (`0.399` vs
-  `0.296`, `+0.103`), and primal `pinv` / `jvp` outperform both legacy
-  covariant `dual` (`+0.170`) and unweighted gene-set velocity averaging
-  `AVG_BASE` (`+0.169`).
+- **Fairness & shuffled-mask controls:** Running PathVelo strictly pooled (`batch_key=None`)
+  with the single `general_panel.gmt` across all 13 datasets preserves `13/13 > 0`
+  (`+0.173` gene / `+0.197` `pinv`). Projecting every external peer's standardized gene
+  velocity through PathVelo's exact trained $W^+$ yields `+0.180` (`13/13`) for PathVelo
+  spliced velocity versus `<= +0.045` for all 7 peers (`cellDancer` erythroid collapses
+  from `+0.367` unscaled to `-0.123`). Across all 13 datasets, real pathway masks beat
+  size- and overlap-matched `mask_shuffled` controls on reconstruction $R^2$ in **13/13**
+  datasets (`0.360` vs `0.324`), while gene-space velocity direction is invariant to mask
+  shuffling (`median cos = 0.986`, confirming Regime 2's splicing integral sets direction
+  and Regime 1's annotation provides the biological coordinate basis).
+- **Whole-embryo atlas scaling (`N = 89,267`, 34 cell types, E6.5–E8.5, 3 batches, unified 29-edge evaluator):**
+  PathVelo completes all three velocity spaces in **`4.8 min`** on an 8 GB GPU:
+  **`21/29`** forward (`+0.103`, fixed Hodge AUC `0.799`, E6.5–E8.5 Spearman `ρ = +0.631`)
+  in gene space, **`23/29` (1b)** (`+0.125`, AUC **`0.835`**, `ρ = +0.637`) in `pinv`,
+  and **`23/29` (1b)** (`+0.158`, AUC **`0.835`**, `ρ = +0.656`) in `jvp`, resolving all
+  five hematopoietic/erythroid transitions simultaneously. By contrast, `veloVI` takes
+  `27.9 min` (`4/29`, `+0.018`, fixed Hodge AUC `0.730`, `ρ = +0.651`), `scVelo`
+  stochastic takes `1.1 min` (`1/29`, `+0.009`, AUC `0.711`, `ρ = +0.611`), `UniTVelo`
+  hits GPU OOM at `77 s`, and `cell2fate` ran at `45.5 s/epoch` (~6.3 h projected +
+  `>31 GB` export RAM).
+- **Mature blood negative control (PBMC 68k, `N = 5,000`):** At default
+  `min_shared_counts=20`, only 106 genes survive overall (`G=13, K=1` for PathVelo,
+  yielding gene `|net|=0.027`, `ICVCoh=0.059`, fixed `R²_grad=0.550` [shuffled `0.506`],
+  but degenerate 1D program space). Re-evaluating at `min_shared_counts=2` across three
+  broad panels (`GO_BP` `G=713/K=200`, `Reactome` `G=687/K=287`, `general_panel`
+  `G=437/K=66`) selects `r_auto=0` on all three panels and yields low boundary drift and
+  coherence in both spaces (`|net|=0.024–0.045` gene / `0.033–0.040` `pinv`;
+  `ICVCoh=0.247–0.272` gene / `0.300–0.327` `pinv` vs `scVelo` `0.632–0.686` on the
+  same cells). Because unit-cosine Hodge `R²_grad` is scale-invariant to small residual
+  biases (yielding `0.74–0.95` vs shuffled `0.51–0.73` for PathVelo on expanded PBMC,
+  while returning `0.0` identically for zero velocity), `R²_grad` should always be read
+  alongside `|net|`, `ICVCoh`, and shuffled controls.
 - **Native root/terminal states & Helmholtz–Hodge pseudotime (`pv.tl.pseudotime`):**
-  Computes `root_prob`, `terminal_prob`, and global `pathvelo_pseudotime`
-  directly in program space (or gene space) via a one-sided velocity-tilted
-  Markov kernel with self-loop absorption and a weighted Helmholtz–Hodge graph
-  potential — no scVelo or CellRank required. On the full 89,267-cell mouse
-  gastrulation atlas, native Hodge pseudotime runs in ~17 s, orders `27/30`
-  canonical transitions (`mean AUC = 0.826`), and correlates at Spearman
-  **`ρ = +0.65`** with true experimental embryonic stage (`E6.5→E8.5`) with zero
-  stage or root labels; on Pancreas (`7/7`, `AUC 0.935`, 4/4 endocrine fates),
-  Erythroid (`4/4`, `ρ = +0.91`), Retina (`4/4`, `AUC 0.922`, 3/3 fates), Bone
-  Marrow (`13/14`, `100%` top-50 `HSC_1` root purity), and Gastrulation E7.5
-  (`5/5`, `AUC 0.901`), it outperforms diffusion pseudotime while flagging
-  mature nulls via `gradient_fraction` (`0.382` on PBMC 68k vs `0.66–0.92` on
-  developmental trajectories) and closed cycles via `wrap_fraction` /
-  `backflow_fraction`.
-- **Native metabolic-labeling mode (`mode="labeling"`, `v0.14.0`):** Supports
-  time-resolved `new`/`total` RNA assays (scEU-seq, scNT-seq, sci-fate,
-  scSLAM-seq) with one-step synthesis-degradation kinetics
-  ($\dot{r} = \alpha - \gamma r$), shared total-count normalization without
-  double-counting `new + total`, and optional exact analytical pulse-ODE
-  supervision (`labeling_time_key`) for physical inverse-time rates. Across
-  three real metabolic-labeling datasets, native `mode="labeling"` outperforms
-  splicing on the exact same cells: **scEU-seq RPE1-FUCCI** (`4/4 +0.250` gene /
-  `+0.319` prog, `81.8%` circular FUCCI alignment vs `+0.203/+0.246` splicing),
-  **scNT-seq KCl neurons** (exact 3,066 cells: CBDir doubled `+0.111/+0.097`
-  $\to$ **`+0.221/+0.201`**, Hodge pseudotime `+0.310` $\to$ **`+0.556`**), and
-  **scEU-seq intestinal organoids** (Hodge vs Monocle pseudotime `+0.058/+0.484`
-  $\to$ **`+0.294/+0.684`**).
-- **Orthogonal de novo residual gene programs (`fit_residual_programs`, `v0.15.0`):**
-  With the annotated VAE frozen, `model.fit_residual_programs(n_residual="auto", max_residual=12)`
-  learns a small set of sparse de novo gene programs constrained strictly
-  orthogonal to the annotated decoder subspace ($W_{\text{ann}}^\top W_{\text{res}} = 0$,
-  with Horn's parallel analysis + $\ge 1\%$ variance-share auto-selection) to
-  capture unannotated biology without perturbing annotated coordinates or
-  weights. Across 13 directional datasets, it lifts median reconstruction $R^2$
-  from `0.360` to **`0.618`** (`+72%` relative) in `+1.7 s` median while
-  retaining `13/13` positive velocity (`+0.201`), lifting the 89k atlas from
-  `23/29` to **`24/29`** (`R² 0.40 → 0.62`, `+11.0 s`), collapsing to `r_auto=1`
-  on PBMC 68k null, and recovering held-out modules (`z = 0.84–0.97`).
-- **Sparse/focused GMT support (`n_unannotated > 0`, `v0.14.0`):** When working
-  with narrow pathway collections (e.g. `WikiPathways`), passing
-  `n_unannotated=16` to `pv.pp.preprocess` keeps all top HVGs via
-  block-diagonal SVD-signed orphan factors (zero overlap with annotated
-  programs), rescuing `Pancreas + WikiPathways` from `5/7 (2b) +0.130`
-  (`R² = 0.362`) to **`7/7 (0b) +0.403`** (`R² = 0.825`, `AnnOnly 7/7 +0.403`).
-- **Regime-1 sign robustness (`Convex1S`):** `98.1–99.4%` sign stability under
-  50% cell subsampling (`0.0–0.3%` program flips), `97.7–100%` strong-weight
-  stability between `k=30` and `k=200` smoothing, and `0.996–1.000` cross-seed
-  weight correlation.
+  Computes `root_prob`, `terminal_prob`, and global `pathvelo_pseudotime` directly in
+  program space (or gene space) using a velocity-tilted Markov kernel and exact
+  antisymmetric edge flow $\omega_{ij}=(c_{ij}-c_{ji})/(2\tau)\,d_{ij}$ — no `scVelo`
+  or `CellRank` required. Across the 11 acyclic benchmarks, PathVelo ranks first on
+  mean fixed Hodge AUC (`0.780` `pinv`, `0.776` `jvp`, `0.762` `gene` vs `0.687`
+  `scVelo` dynamical and `0.662` `veloVI`), with optional Dirichlet root pinning
+  (`root_cells` / `root_groupby`+`root_group`).
+- **Native metabolic-labeling mode (`mode="labeling"`):** Supports time-resolved
+  `new`/`total` RNA assays (scEU-seq, scNT-seq, sci-fate, scSLAM-seq) with one-step
+  synthesis–degradation kinetics ($\dot{r} = \alpha - \gamma r$), shared total-count
+  normalization, and optional exact analytical pulse-ODE supervision
+  (`labeling_time_key`). Across three real physical-clock assays, PathVelo outperforms
+  `Dynamo 1.4.1` on all three benchmarks and outperforms matched intron splicing on
+  **scNT-seq KCl neurons** (`+0.188/+0.159` vs `+0.111/+0.097`, Hodge vs KCl minutes
+  `ρ = +0.480` vs `+0.310`) and **scEU-seq intestinal organoids** (Hodge vs Monocle
+  `+0.674/+0.308` vs `+0.484/+0.058`, independent `−log10 Lgr5-GFP` `+0.175` vs
+  negative splicing/`Dynamo`), while matching high circular alignment on **scEU-seq
+  RPE1-FUCCI** (`81.1–81.2%` labeling vs `83.9–84.2%` splicing vs `66.8–67.7%` `Dynamo`).
+- **Orthogonal de novo residual gene programs (`fit_residual_programs`):** With the
+  annotated VAE frozen, `model.fit_residual_programs(n_residual="auto", max_residual=12)`
+  proposes candidate singular vectors on the centered orthogonal residual and verifies
+  their unsmoothed raw projection against Horn's parallel analysis, fitting L1-penalized
+  residual programs strictly orthogonal to the annotated decoder subspace
+  ($W_{\text{ann}}^\top W_{\text{res}} = 0$). It selects **`r_auto = 0`** on pure
+  kNN-smoothed Poisson noise, all PBMC 68k panels, and the 89k atlas, lifts 13-dataset
+  mean 80/20 cell + 2-fold gene bi-CV $R^2_{\mathrm{val}}$ from `0.360` to **`0.467`**
+  (`0.42 → 0.60` on the 8 datasets with `r_auto > 0`; confirmed under a separate-kNN
+  pancreas control at `0.300 → 0.582`), preserves `13/13` positive direction (`+0.203`,
+  fixed Hodge AUC `0.776`), and recovers major held-out modules (`z = 0.76–0.92`,
+  $p \le 2.1 \times 10^{-6}$).
+- **Experimental CRISPR & pathway perturbation (`perturb_programs`):** On RegVelo's
+  zebrafish neural crest CRISPR benchmark (19 shared single/combinatorial TF KOs),
+  downward-clamped `perturb_programs(mode="clamp_low")` approaches official hard-GRN
+  `RegVelo 1.0` (`MITF/TFE AUROC 0.914` vs `0.886`, `Pigment ρ = +0.666` [`+0.718` in
+  $\dot{u}+\dot{s}$] vs `+0.719`, `pooled AUROC 0.611` vs `0.632`) in `8 s` vs `20.1 min`.
+- **Sparse/focused GMT support (`n_unannotated > 0`):** When working with sparse
+  collections (e.g. `WikiPathways`), passing `n_unannotated=16` retains all top HVGs
+  via block-diagonal SVD-signed orphan factors (rescuing `Pancreas + WikiPathways` from
+  `-0.007` to `+0.351` gene / `+0.403` annotated-only).
+- **Regime-1 sign robustness (`Convex1S`):** `98.1–99.4%` sign stability under 50%
+  cell subsampling (`0.0–0.3%` program flips), `97.7–100%` strong-weight stability
+  between `k=30` and `k=200` smoothing, and `0.996–1.000` cross-seed weight correlation.
 
 ## Installation
 
@@ -363,12 +357,16 @@ control = pv.PathVelo(adata, mask_key="mask_shuffled")
   intron-capture artifacts across technical replicates without altering raw
   `(u, s)` counts; avoid splitting single-timepoint biological stages into
   separate batches.
-- **Program activities are relative and velocities are primal projections.**
+- **Program activities are relative and `pinv` carries non-member deconvolution terms.**
   Zero has no special meaning, and program velocity scale depends on program
   weights — compare a program across cells rather than across programs.
-  `program_projection="pinv"` (default) keeps contributions exact and linear;
-  `program_projection="jvp"` uses the exact encoder Jacobian.
-- **Perturbations are correlational model predictions**, not causal claims.
+  `program_projection="pinv"` (default) keeps contributions exact and linear,
+  assigning non-negligible deconvolution weights to overlapping non-member genes
+  (median `30.0%` of total `|contribution|` on mouse pancreas, flagged explicitly
+  via `member=False` in `program_contributions`).
+- **Perturbations are associative counterfactuals, not causal interventions.**
+  Downward-clamped `perturb_programs` reflects manifold-learned covariation and
+  should always be calibrated against an empirical single-program clamp null.
 
 ## Development
 

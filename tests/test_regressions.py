@@ -288,3 +288,79 @@ def test_edge_cases_scale_invariant_loss_reordered_adata_and_tl_guards(tmp_path,
     a_sp.varm["mask"] = sp.csr_matrix(a_sp.varm["mask"])
     m_sp = pv.PathVelo(a_sp, n_hidden=12, device="cpu")
     assert m_sp.module.n_latent == a.varm["mask"].shape[1]
+
+
+def test_pinned_middle_group_preserves_forward_orientation():
+    """Pinning an interior group on a forward line must not flip pseudotime."""
+    from scipy.stats import spearmanr
+
+    n = 120
+    t = np.linspace(0.0, 10.0, n)
+    x = np.column_stack([t, np.sin(t) * 0.01]).astype(np.float32)
+    v = np.column_stack([np.ones(n), np.zeros(n)]).astype(np.float32)
+    groups = np.where(t < 6.0, "early", np.where(t < 8.0, "late_mid", "end"))
+    toy = ad.AnnData(X=x.copy(), obs=pd.DataFrame({"stage": groups}))
+    toy.obsm["X_pathvelo"] = x
+    toy.obsm["velocity_gp"] = v
+
+    with pytest.warns(UserWarning, match="preserving velocity-aligned"):
+        res = pv.tl.pseudotime(toy, root_groupby="stage", root_group="late_mid", n_neighbors=15)
+    assert spearmanr(res["pathvelo_pseudotime"].to_numpy(), t).statistic > 0.95
+
+
+def test_fit_residual_programs_keeps_exact_passing_raw_candidates():
+    """When a middle smoothed candidate fails the raw Horn check, select only passing factors."""
+    rng = np.random.default_rng(7)
+    n_cells, n_genes = 240, 66
+    # Construct 3 disjoint orthogonal residual blocks with strictly distinct standardized
+    # singular values via block size (16 > 12 > 8 genes) so SVD aligns to each block:
+    #   factor 0 (genes 30..45, 16 genes): real in both raw and smoothed
+    #   factor 1 (genes 46..57, 12 genes): ONLY in smoothed (pure noise in raw) -> middle fails!
+    #   factor 2 (genes 58..65,  8 genes): real in both raw and smoothed
+    # Orthogonalize latent drivers so finite-sample correlation doesn't mix SVD blocks
+    q_lat, _ = np.linalg.qr(rng.standard_normal((n_cells, 6)))
+    z_ann = q_lat[:, :3] * np.sqrt(n_cells)
+    z0, z1, z2 = (q_lat[:, 3 + k] * np.sqrt(n_cells) for k in range(3))
+    u_raw = np.abs(rng.normal(2.0, 0.3, size=(n_cells, n_genes))).astype(np.float32)
+    s_raw = np.abs(rng.normal(4.0, 0.3, size=(n_cells, n_genes))).astype(np.float32)
+    for p in range(3):
+        s_raw[:, p * 10 : (p + 1) * 10] += 3.0 * z_ann[:, p : p + 1]
+    s_raw[:, 30:46] += 4.0 * z0[:, None]
+    s_raw[:, 58:66] += 4.0 * z2[:, None]
+
+    s_sm = s_raw.copy()
+    s_sm[:, 46:58] += 4.0 * z1[:, None]
+    u_sm = u_raw.copy()
+
+    genes = [f"G{i}" for i in range(n_genes)]
+    mask = np.zeros((n_genes, 3), dtype=np.float32)
+    mask[0:10, 0] = 1.0
+    mask[10:20, 1] = 1.0
+    mask[20:30, 2] = 1.0
+
+    a = ad.AnnData(
+        X=(u_sm + s_sm).copy(),
+        layers={"unspliced": u_raw, "spliced": s_raw, "Mu": u_sm, "Ms": s_sm},
+    )
+    a.var_names = genes
+    a.varm["mask"] = mask
+    a.uns["terms"] = ["P0", "P1", "P2"]
+    a.uns["pathvelo_raw_layers"] = {
+        "mode": "splicing",
+        "unspliced": "unspliced",
+        "spliced": "spliced",
+    }
+    knn = np.tile(np.arange(1, 11, dtype=np.int64), (n_cells, 1))
+    a.obsm["knn_indices"] = knn
+
+    m = pv.PathVelo(a, n_hidden=16, seed=0, device="cpu")
+    m.fit(epochs_vae=40, epochs_velocity=5)
+    res = m.fit_residual_programs("auto", max_residual=6, steps=0, seed=0, annotate=False)
+    assert res["n_residual"] == 2
+    # The two selected factors must load on genes 30..45 and 58..65, NOT smoothed-only 46..57
+    w = np.abs(res["loadings"])
+    energy_blk0 = float(w[30:46].sum())
+    energy_blk1_sm_only = float(w[46:58].sum())
+    energy_blk2 = float(w[58:66].sum())
+    assert energy_blk0 > 5.0 * energy_blk1_sm_only
+    assert energy_blk2 > 5.0 * energy_blk1_sm_only

@@ -250,14 +250,23 @@ def _solve_hodge(
                 )
             sol = np.zeros(len(idx), dtype=np.float64)
             sol[free] = sol_free
-            if float(np.median(sol_free)) < 0.0:
+            frac_upstream = float((sol_free < 0.0).mean())
+            if frac_upstream >= 0.95:
                 warnings.warn(
-                    f"Velocity flows predominantly into pinned root cells on component {comp}; "
-                    "orienting potential so pinned roots start near 0.",
+                    f"Velocity flows predominantly into pinned root cells on component {comp} "
+                    f"({100.0 * frac_upstream:.0f}% of free cells upstream); orienting potential "
+                    "so pinned roots start near 0.",
                     UserWarning,
                     stacklevel=3,
                 )
                 sol = -sol
+            elif frac_upstream > 0.50:
+                warnings.warn(
+                    f"Pinned root cells sit downstream of {100.0 * frac_upstream:.0f}% of free "
+                    f"cells on component {comp}; preserving velocity-aligned orientation.",
+                    UserWarning,
+                    stacklevel=3,
+                )
         else:
             b_c = rhs[idx] - rhs[idx].mean()
             diag_reg = np.full(len(idx), 1e-8 * max(float(deg[idx].mean()), 1.0))
