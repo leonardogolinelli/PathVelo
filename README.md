@@ -157,11 +157,12 @@ starting rates, zero flips, zero labels):
   normalization, and optional exact analytical pulse-ODE supervision
   (`labeling_time_key`). Across three real physical-clock assays, PathVelo outperforms
   `Dynamo 1.4.1` on all three benchmarks and outperforms matched intron splicing on
-  **scNT-seq KCl neurons** (`+0.188/+0.159` vs `+0.111/+0.097`, Hodge vs KCl minutes
-  `ρ = +0.480` vs `+0.310`) and **scEU-seq intestinal organoids** (Hodge vs Monocle
-  `+0.674/+0.308` vs `+0.484/+0.058`, independent `−log10 Lgr5-GFP` `+0.175` vs
-  negative splicing/`Dynamo`), while matching high circular alignment on **scEU-seq
-  RPE1-FUCCI** (`81.1–81.2%` labeling vs `83.9–84.2%` splicing vs `66.8–67.7%` `Dynamo`).
+  **scNT-seq KCl neurons** (`+0.188/+0.162` vs `+0.111/+0.097`, Hodge vs KCl minutes
+  `ρ = +0.482` vs `+0.308`) and **scEU-seq intestinal organoids** (Hodge vs Monocle
+  `+0.669/+0.310` vs `+0.478/+0.060`, independent `−log10 Lgr5-GFP` `+0.182` `pinv` /
+  `+0.072` gene vs negative splicing/`Dynamo`), while matching high circular alignment on
+  **scEU-seq RPE1-FUCCI** (`80.6–81.1%` labeling vs `83.8–84.5%` splicing vs
+  `66.6–67.3%` `Dynamo`).
 - **Orthogonal de novo residual gene programs (`fit_residual_programs`):** With the
   annotated VAE frozen, `model.fit_residual_programs(n_residual="auto", max_residual=12)`
   proposes candidate singular vectors on the centered orthogonal residual and verifies
