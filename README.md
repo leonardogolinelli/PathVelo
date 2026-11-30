@@ -100,7 +100,7 @@ starting rates, zero flips, zero labels):
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **PathVelo (gene, like-for-like)** | **`+0.176`** `[0.122, 0.234]` (**13/13**) | **`+0.305`** | **`0.762`** | **`+0.180`** (**13/13**) | **`0.976`** | `32.6 s` |
 | **PathVelo (`pinv`, default)** | **`+0.201`** `[0.139, 0.266]` (**13/13**) | **`+0.329`** | **`0.780`** | — | **`0.972`** | `32.6 s` |
-| **PathVelo (`pinv` + orth. res.)** | **`+0.203`** (**13/13**) | — | **`0.776`** | — | `0.972` | `36.3 s` |
+| **PathVelo (`pinv` + orth. res.)** | **`+0.204`** (**13/13**) | — | **`0.776`** | — | `0.974` | `34.8 s` |
 | **PathVelo (`jvp`)** | **`+0.239`** `[0.167, 0.317]` (**13/13**) | **`+0.355`** | **`0.776`** | — | `0.945` | `32.6 s` |
 | **PathVelo (pooled + `general_panel`)** | **`+0.173` g / `+0.197` p** (**13/13**) | — | — | — | — | `32.6 s` |
 | `cellDancer 1.1.7` | `+0.114` `[0.055, 0.179]` (12/13) | `+0.089` | `0.551` | `+0.006` (11/13) | det. (`seed=0`) | `660 s` |
@@ -167,20 +167,22 @@ starting rates, zero flips, zero labels):
   **scEU-seq intestinal organoids (`Pulse_120`)**, `Dynamo` deterministic hits a 44 GB
   `MemoryError` and `Dynamo` stochastic leads on Monocle correlation (`+0.566` vs.
   `+0.345/+0.288` batch-corrected PathVelo labeling and `+0.519` splicing), whereas
-  PathVelo `mode="labeling"` is the only method positively aligned with independent FACS
-  `−log10 Lgr5-GFP` (`+0.084` `pinv` batch; `+0.171/+0.200` pooled vs. `-0.035` Dynamo).
+  PathVelo `mode="labeling"` achieves the strongest positive alignment with independent
+  FACS `−log10 Lgr5-GFP` (`+0.171/+0.200` pooled, `+0.084` `pinv` batch vs. `-0.035`
+  Dynamo and `-0.053/-0.040` batch-corrected splicing).
 - **Orthogonal de novo residual gene programs (`fit_residual_programs`):** With the
   annotated VAE frozen, `model.fit_residual_programs(n_residual="auto", max_residual=12)`
   proposes candidate singular vectors on the centered orthogonal residual and verifies
   their unsmoothed raw projection against Horn's parallel analysis, fitting L1-penalized
   residual programs strictly orthogonal to the annotated decoder subspace
   ($W_{\text{ann}}^\top W_{\text{res}} = 0$). It selects **`r_auto = 0`** on pure
-  kNN-smoothed Poisson noise, all PBMC 68k panels, and the 89k atlas, lifts 13-dataset
-  mean 80/20 cell + 2-fold gene bi-CV $R^2_{\mathrm{val}}$ from `0.360` to **`0.467`**
-  (`0.41 → 0.59` mean [`0.42 → 0.60` median] on the 8 datasets with `r_auto > 0`;
-  confirmed under a separate-kNN pancreas control at `0.300 → 0.582`), preserves `13/13`
-  positive direction (`+0.203`, fixed Hodge AUC `0.776`), and recovers major held-out
-  modules (`z = 0.76–0.92`, $p \le 2.1 \times 10^{-6}$).
+  kNN-smoothed Poisson noise and all PBMC 68k panels (and `r_auto = 5` on the 89k atlas,
+  lifting $R^2_{\mathrm{val}}$ `0.40 → 0.52`), lifts 13-dataset mean 80/20 cell + 2-fold
+  gene bi-CV $R^2_{\mathrm{val}}$ from `0.360` to **`0.466`** (`0.41 → 0.59` mean
+  [`0.42 → 0.59` median] on the 8 datasets with `r_auto > 0`; confirmed under a
+  separate-kNN pancreas control at `0.300 → 0.549`), preserves `13/13` positive direction
+  (`+0.204`, fixed Hodge AUC `0.776`), and recovers major held-out modules
+  (`z = 0.94–0.99`, $p \le 1.5 \times 10^{-5}$).
 - **Experimental CRISPR & pathway perturbation (`perturb_programs`):** On RegVelo's
   zebrafish neural crest CRISPR benchmark (19 shared single/combinatorial TF KOs),
   downward-clamped `perturb_programs(mode="clamp_low")` approaches official hard-GRN
