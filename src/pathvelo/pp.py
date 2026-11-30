@@ -12,6 +12,7 @@ controls (:func:`program_summary`, :func:`program_overlap`,
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Iterable, Mapping
 from importlib import resources
 from pathlib import Path
@@ -35,7 +36,7 @@ BUILTIN_GENE_SETS: dict[str, str] = {
 def read_gmt(path: str | Path) -> dict[str, list[str]]:
     """Read a GMT file (``name <tab> description <tab> gene ...``) into a dict."""
     gene_sets: dict[str, list[str]] = {}
-    with open(path) as handle:
+    with open(path, encoding="utf-8") as handle:
         for line in handle:
             fields = [f.strip() for f in line.rstrip("\n").split("\t")]
             if len(fields) < 3 or not fields[0]:
@@ -78,7 +79,7 @@ def _resolve_gene_sets(
 ) -> Mapping[str, Iterable[str]]:
     if isinstance(gene_sets, str):
         key = gene_sets.strip().lower()
-        if key in BUILTIN_GENE_SETS and not Path(gene_sets).exists():
+        if key in BUILTIN_GENE_SETS and not Path(gene_sets).is_file():
             return load_builtin_gene_sets(key)
         return read_gmt(gene_sets)
     if isinstance(gene_sets, Path):
@@ -191,12 +192,41 @@ def add_gene_programs(
             extra[orphans, :] = 1
             mask = np.concatenate([mask, extra], axis=1)
             names = names + [f"unannotated_{i}" for i in range(r)]
-        adata.uns["n_annotated_programs"] = n_annotated
-    elif "n_annotated_programs" in adata.uns:
-        del adata.uns["n_annotated_programs"]
+        _set_n_annotated(adata, mask_key, n_annotated)
+    else:
+        _set_n_annotated(adata, mask_key, None)
 
     adata.varm[mask_key] = mask
     adata.uns[names_key] = names
+
+
+def _get_n_annotated(adata: AnnData, mask_key: str, n_total: int) -> int | None:
+    """Return stored annotated-program count for ``mask_key``, or ``None`` if unset."""
+    by_mask = adata.uns.get("_n_annotated_programs_by_mask")
+    if isinstance(by_mask, Mapping) and mask_key in by_mask:
+        val = int(by_mask[mask_key])
+        return val if 0 <= val <= n_total else None
+    if mask_key == "mask" and "n_annotated_programs" in adata.uns:
+        val = int(adata.uns["n_annotated_programs"])
+        return val if 0 <= val <= n_total else None
+    return None
+
+
+def _set_n_annotated(adata: AnnData, mask_key: str, value: int | None) -> None:
+    """Persist (or clear) the annotated-program count scoped to ``mask_key``."""
+    by_mask = dict(adata.uns.get("_n_annotated_programs_by_mask", {}))
+    if value is None:
+        by_mask.pop(mask_key, None)
+        if mask_key == "mask" and "n_annotated_programs" in adata.uns:
+            del adata.uns["n_annotated_programs"]
+    else:
+        by_mask[mask_key] = int(value)
+        if mask_key == "mask":
+            adata.uns["n_annotated_programs"] = int(value)
+    if by_mask:
+        adata.uns["_n_annotated_programs_by_mask"] = by_mask
+    elif "_n_annotated_programs_by_mask" in adata.uns:
+        del adata.uns["_n_annotated_programs_by_mask"]
 
 
 def filter_genes_in_programs(
@@ -204,9 +234,20 @@ def filter_genes_in_programs(
 ) -> None:
     """Drop genes outside every program, then programs left with too few genes (in place)."""
     adata._inplace_subset_var(adata.varm[mask_key].sum(axis=1) > 0)
-    keep = adata.varm[mask_key].sum(axis=0) >= min_genes
+    mask = np.asarray(adata.varm[mask_key])
+    n_ann = _get_n_annotated(adata, mask_key, mask.shape[1])
+    keep = mask.sum(axis=0) >= min_genes
+    if not np.any(keep):
+        raise ValueError(
+            f"No gene program survived min_genes={min_genes} under mask_key={mask_key!r}; "
+            "relax min_genes or choose a broader gene-set collection."
+        )
     adata.uns[names_key] = [n for n, k in zip(adata.uns[names_key], keep, strict=True) if k]
-    adata.varm[mask_key] = adata.varm[mask_key][:, keep]
+    adata.varm[mask_key] = mask[:, keep]
+    if n_ann is not None:
+        new_n_ann = int(keep[:n_ann].sum())
+        has_unann = int(keep[n_ann:].sum()) > 0
+        _set_n_annotated(adata, mask_key, new_n_ann if has_unann else None)
     adata._inplace_subset_var(adata.varm[mask_key].sum(axis=1) > 0)
 
 
@@ -273,23 +314,33 @@ def remove_redundant_programs(
 
     Programs are visited from largest to smallest, and a program is kept only
     if its Jaccard overlap with every program kept so far is at most
-    ``max_overlap``. Genes are not removed.
+    ``max_overlap``. Genes are not removed. Trailing unannotated orphan factors
+    (when ``n_unannotated > 0``) are preserved untouched.
 
     Returns
     -------
     Names of the programs that were removed.
     """
+    mask = np.asarray(adata.varm[mask_key])
+    n_total = mask.shape[1]
+    n_ann = _get_n_annotated(adata, mask_key, n_total)
+    n_dedup = n_total if n_ann is None else n_ann
+
     overlap = program_overlap(adata, mask_key=mask_key, names_key=names_key).to_numpy()
-    size = np.asarray(adata.varm[mask_key]).sum(axis=0)
+    size = mask[:, :n_dedup].sum(axis=0)
     kept: list[int] = []
     for p in np.argsort(-size, kind="stable"):
         if all(overlap[p, q] <= max_overlap for q in kept):
             kept.append(int(p))
-    keep = np.zeros(len(size), dtype=bool)
+    keep = np.zeros(n_total, dtype=bool)
     keep[kept] = True
+    if n_dedup < n_total:
+        keep[n_dedup:] = True
     names = list(adata.uns[names_key])
     adata.uns[names_key] = [n for n, k in zip(names, keep, strict=True) if k]
-    adata.varm[mask_key] = np.asarray(adata.varm[mask_key])[:, keep]
+    adata.varm[mask_key] = mask[:, keep]
+    if n_ann is not None:
+        _set_n_annotated(adata, mask_key, int(keep[:n_ann].sum()))
     return [n for n, k in zip(names, keep, strict=True) if not k]
 
 
@@ -342,8 +393,9 @@ def knn_indices(
                     "recompute neighbours with a larger n_neighbors."
                 )
             ordered = neighbors[order]
-            fill = int(ordered[-1]) if len(ordered) else i
-            pad = np.full(k - len(ordered), fill, dtype=np.int64)
+            # Pad small batches with self (i) so padded slots contribute zero displacement
+            # instead of over-weighting the furthest neighbour.
+            pad = np.full(k - len(ordered), i, dtype=np.int64)
             indices[i] = np.concatenate([ordered, pad])
         else:
             indices[i] = neighbors[order[:k]]
@@ -646,6 +698,11 @@ def preprocess(
         raise ValueError("mode must be 'splicing' or 'labeling'.")
     if n_unannotated < 0:
         raise ValueError("n_unannotated must be non-negative.")
+    if batch_key is None and n_neighbors <= k:
+        raise ValueError(
+            f"n_neighbors ({n_neighbors}) must exceed k ({k}) when batch_key is None "
+            "(the graph includes self, leaving n_neighbors - 1 distinct neighbours)."
+        )
 
     first_layer = "unspliced" if mode == "splicing" else new_layer
     second_layer = "spliced" if mode == "splicing" else total_layer
@@ -654,6 +711,21 @@ def preprocess(
             raise KeyError(f"adata.layers[{layer!r}] with raw counts is required.")
     if batch_key is not None and batch_key not in adata.obs:
         raise KeyError(f"adata.obs[{batch_key!r}] not found.")
+
+    # Warn if input count layers appear already library-size normalized or log-transformed.
+    s_raw = adata.layers[second_layer]
+    s_data = s_raw.data if sp.issparse(s_raw) else np.asarray(s_raw).ravel()
+    if s_data.size > 0 and np.any(np.abs(s_data - np.rint(s_data)) > 1e-3):
+        row_sums = np.asarray(s_raw.sum(axis=1)).ravel().astype(np.float64)
+        pos_sums = row_sums[row_sums > 0]
+        if pos_sums.size > 1 and float(pos_sums.std() / max(pos_sums.mean(), 1e-12)) < 1e-2:
+            warnings.warn(
+                f"adata.layers[{second_layer!r}] appears already normalized (non-integer values "
+                "with near-constant row sums); pass raw counts so shared (u+s) normalization "
+                "preserves cellular intron/new-RNA fraction.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     if mode == "splicing":
         # The encoder sees total expression (u + s), so gene selection is done on u + s.
@@ -725,7 +797,7 @@ def preprocess(
             extra[orphans, :] = 1
             adata.varm["mask"] = np.concatenate([mask, extra], axis=1)
             adata.uns["terms"] = list(adata.uns["terms"]) + [f"unannotated_{i}" for i in range(r)]
-        adata.uns["n_annotated_programs"] = n_annotated
+        _set_n_annotated(adata, "mask", n_annotated)
 
     n_pcs = min(n_pcs, adata.n_vars - 1, adata.n_obs - 1)
     sc.pp.pca(adata, n_comps=n_pcs)
@@ -738,4 +810,9 @@ def preprocess(
         spliced_out="Ms" if mode == "splicing" else "Mt",
     )
     knn_indices(adata, k=k, allow_pad=(batch_key is not None))
+    adata.uns["pathvelo_raw_layers"] = {
+        "mode": mode,
+        "unspliced": first_layer,
+        "spliced": second_layer,
+    }
     return adata

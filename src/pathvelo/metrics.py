@@ -111,9 +111,12 @@ def in_cluster_coherence(
 
     per_cell = np.empty(adata.n_obs)
     for start in range(0, adata.n_obs, 512):  # in chunks: v[neighbors] is cells x k x genes
-        rows = slice(start, start + 512)
-        same = labels[neighbors[rows]] == labels[rows, None]
-        cosine = _cosine(v[neighbors[rows]], v[rows, None, :])
+        stop = min(start + 512, adata.n_obs)
+        rows = slice(start, stop)
+        self_idx = np.arange(start, stop)[:, None]
+        nbrs = neighbors[rows]
+        same = (labels[nbrs] == labels[rows, None]) & (nbrs != self_idx)
+        cosine = _cosine(v[nbrs], v[rows, None, :])
         with np.errstate(invalid="ignore"):
             per_cell[rows] = np.where(same, cosine, 0).sum(1) / same.sum(1)
     return pd.Series(per_cell, index=labels).groupby(level=0).mean().rename("coherence")
@@ -139,6 +142,24 @@ def trend_consistency(
     of self-consistency, not an independent validation.
     """
     time, (state, rate) = binned_means(adata, time_key, (activity, velocity), n_bins)
+    if len(time) < 2:
+        return pd.Series(
+            np.full(state.shape[1], np.nan),
+            index=feature_names(adata, activity),
+            name="trend_consistency",
+        )
+    # Collapse duplicate bin-center times before finite differences so tied times never yield NaN.
+    if np.any(np.diff(time) <= 1e-12):
+        uniq_t, inv = np.unique(np.round(time, 12), return_inverse=True)
+        if len(uniq_t) < 2:
+            return pd.Series(
+                np.full(state.shape[1], np.nan),
+                index=feature_names(adata, activity),
+                name="trend_consistency",
+            )
+        state = np.stack([state[inv == i].mean(0) for i in range(len(uniq_t))])
+        rate = np.stack([rate[inv == i].mean(0) for i in range(len(uniq_t))])
+        time = uniq_t
     slope = np.gradient(state, time, axis=0)
     slope, rate = slope - slope.mean(0), rate - rate.mean(0)
     norm = np.linalg.norm(slope, axis=0) * np.linalg.norm(rate, axis=0)

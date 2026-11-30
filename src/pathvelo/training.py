@@ -154,6 +154,7 @@ def train_velocity(
     lr: float,
     n_neighbors: int | None,
     rate_reg: float,
+    pulse_ode_weight: float = 0.5,
     k_diffusion_steps: int,
     k_diffusion_prior: float,
     consensus_gate: float,
@@ -213,7 +214,7 @@ def train_velocity(
                 if tl is not None and valid is not None and bool(valid.any())
                 else None
             )
-            loss, gene_loss, reg = labeling_directed_loss(
+            loss, gene_loss, reg, pulse = labeling_directed_loss(
                 v.spliced,
                 ds_target[idx],
                 module.s_scale,
@@ -222,8 +223,15 @@ def train_velocity(
                 n_hat=n_hat,
                 n_scale=module.u_scale,
                 valid_pulse=valid,
+                pulse_ode_weight=pulse_ode_weight,
                 rate_reg=rate_reg,
             )
+            metrics = {
+                "loss": loss.item(),
+                "gene_loss": gene_loss.item(),
+                "rate_reg": reg.item(),
+                "pulse_loss": pulse.item(),
+            }
         else:
             loss, gene_loss, reg = splicing_directed_loss(
                 v.unspliced,
@@ -236,11 +244,12 @@ def train_velocity(
                 v.gamma,
                 rate_reg=rate_reg,
             )
-        return loss, {
-            "loss": loss.item(),
-            "gene_loss": gene_loss.item(),
-            "rate_reg": reg.item(),
-        }
+            metrics = {
+                "loss": loss.item(),
+                "gene_loss": gene_loss.item(),
+                "rate_reg": reg.item(),
+            }
+        return loss, metrics
 
     history = []
     for epoch in range(epochs):
@@ -279,6 +288,7 @@ def fit(
     kl_warmup_frac: float = 0.2,
     n_neighbors: int | None = None,
     rate_reg: float = 1e-2,
+    pulse_ode_weight: float = 0.5,
     k_diffusion_steps: int = 50,
     k_diffusion_prior: float = 0.05,
     consensus_gate: float = 0.1,
@@ -328,6 +338,7 @@ def fit(
             lr=lr_velocity,
             n_neighbors=n_neighbors,
             rate_reg=rate_reg,
+            pulse_ode_weight=pulse_ode_weight,
             k_diffusion_steps=k_diffusion_steps,
             k_diffusion_prior=k_diffusion_prior,
             consensus_gate=consensus_gate,

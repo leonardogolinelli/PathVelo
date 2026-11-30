@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import warnings
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -9,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import scipy.sparse as sp
 import torch
 from anndata import AnnData
 
@@ -24,11 +26,41 @@ _SAMPLED_OUTPUTS = (
     "reconstruction",
     "velocity",
     "velocity_u",
+    "velocity_total",
     "velocity_gp",
     "alpha",
     "beta",
     "gamma",
 )
+
+
+def _mask_sha256(mask: np.ndarray) -> str:
+    arr = np.ascontiguousarray(mask, dtype=np.int8)
+    h = hashlib.sha256()
+    h.update(str(arr.shape).encode("ascii"))
+    h.update(arr.tobytes())
+    return h.hexdigest()
+
+
+def _parse_labeling_times(adata: AnnData, key: str) -> np.ndarray:
+    """Parse ``adata.obs[key]`` to float pulse durations, rejecting non-numeric strings."""
+    col = adata.obs[key]
+    raw = pd.to_numeric(col, errors="coerce").to_numpy(dtype=np.float64)
+    non_null = col.notna().to_numpy()
+    bad = non_null & ~np.isfinite(raw)
+    if np.any(bad):
+        examples = [str(v) for v in np.asarray(col)[bad][:5]]
+        raise ValueError(
+            f"adata.obs[{key!r}] contains non-numeric labeling times (e.g. {examples!r}); "
+            "convert durations to numeric values before passing labeling_time_key."
+        )
+    return raw
+
+
+def _python_scalar(val):
+    if isinstance(val, np.generic):
+        return val.item()
+    return val
 
 
 def steady_state_rates(
@@ -274,6 +306,8 @@ class PathVelo:
         scale_genes: bool = True,
         seed: int = 0,
         device: str | torch.device | None = None,
+        _saved_program_names: list[str] | None = None,
+        _saved_cluster_categories: list[str] | None = None,
     ):
         if mode not in _KINETIC_MODES:
             raise ValueError(f"mode must be one of {_KINETIC_MODES}.")
@@ -303,7 +337,7 @@ class PathVelo:
         if neighbors_key not in adata.obsm:
             raise KeyError(f"adata.obsm[{neighbors_key!r}] not found; see pathvelo.pp.knn_indices.")
 
-        mask = np.asarray(adata.varm[mask_key])
+        mask = to_dense(adata.varm[mask_key], dtype=np.float32)
         if not np.isin(mask, (0, 1)).all():
             raise ValueError("The gene-program mask must be binary.")
         if (n_orphans := int((mask.sum(axis=1) == 0).sum())) > 0:
@@ -316,14 +350,23 @@ class PathVelo:
         self.adata = adata
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.var_names = [str(g) for g in adata.var_names]
-        names = adata.uns.get(program_names_key)
-        self.program_names = (
-            [str(n) for n in names]
-            if names is not None and len(names) == mask.shape[1]
-            else [f"GP_{i}" for i in range(mask.shape[1])]
-        )
+        if _saved_program_names is not None:
+            if len(_saved_program_names) != mask.shape[1]:
+                raise ValueError("Saved program_names length does not match adata mask columns.")
+            self.program_names = [str(n) for n in _saved_program_names]
+        else:
+            names = adata.uns.get(program_names_key)
+            self.program_names = (
+                [str(n) for n in names]
+                if names is not None and len(names) == mask.shape[1]
+                else [f"GP_{i}" for i in range(mask.shape[1])]
+            )
         u = to_dense(adata.layers[unspliced_layer])
         s = to_dense(adata.layers[spliced_layer])
+        if not np.isfinite(u).all():
+            raise ValueError(f"adata.layers[{unspliced_layer!r}] contains NaN or infinite values.")
+        if not np.isfinite(s).all():
+            raise ValueError(f"adata.layers[{spliced_layer!r}] contains NaN or infinite values.")
         total = u + s if mode == "splicing" else s
         scale = total.std(axis=0) if scale_genes else np.ones(adata.n_vars)
         scale = np.where(scale > 0, scale, 1.0).astype(np.float32)
@@ -332,67 +375,78 @@ class PathVelo:
 
         time_scale = 1.0
         if labeling_time_key is not None:
-            t_raw = pd.to_numeric(adata.obs[labeling_time_key], errors="coerce").to_numpy(float)
+            t_raw = _parse_labeling_times(adata, labeling_time_key)
             pos = t_raw[np.isfinite(t_raw) & (t_raw > 0)]
             if len(pos) > 0:
                 time_scale = float(np.median(pos))
+                if batch_key is None and len(np.unique(np.round(pos, 6))) > 1:
+                    warnings.warn(
+                        f"Multiple distinct pulse durations in adata.obs[{labeling_time_key!r}] "
+                        "with batch_key=None; pass the pulse-condition column as batch_key to "
+                        "preprocess() and PathVelo() so pulse durations are not smoothed together.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
 
-        n_annotated = adata.uns.get("n_annotated_programs")
-        if n_annotated is not None:
-            n_annotated = int(n_annotated)
-            if not (0 <= n_annotated <= mask.shape[1]):
-                n_annotated = None
+        n_annotated = pp._get_n_annotated(adata, mask_key, mask.shape[1])
 
         sign_tensor = torch.from_numpy(
-            convex_program_signs(total, mask, ridge=sign_ridge, n_annotated=n_annotated)
+            convex_program_signs(total, mask, ridge=float(sign_ridge), n_annotated=n_annotated)
         )
 
         self.cluster_categories: list[str] | None = None
         if cluster_key is not None:
-            self.cluster_categories = sorted(adata.obs[cluster_key].astype(str).unique())
+            if _saved_cluster_categories is not None:
+                self.cluster_categories = [str(c) for c in _saved_cluster_categories]
+            else:
+                self.cluster_categories = sorted(adata.obs[cluster_key].astype(str).unique())
 
-        self._hparams = dict(
-            mode=mode,
-            n_hidden=n_hidden,
-            n_layers=n_layers,
-            dropout=dropout,
-            cluster_key=cluster_key,
-            cluster_embedding_dim=cluster_embedding_dim,
-            batch_key=batch_key,
-            labeling_time_key=labeling_time_key,
-            unspliced_layer=unspliced_layer,
-            spliced_layer=spliced_layer,
-            mask_key=mask_key,
-            program_names_key=program_names_key,
-            neighbors_key=neighbors_key,
-            sign_ridge=sign_ridge,
-            program_projection=program_projection,
-            projection_ridge=projection_ridge,
-            degradation=degradation,
-            scale_genes=scale_genes,
-            seed=seed,
-        )
-        torch.manual_seed(seed)
+        self._hparams = {
+            k: _python_scalar(v)
+            for k, v in dict(
+                mode=str(mode),
+                n_hidden=int(n_hidden),
+                n_layers=int(n_layers),
+                dropout=float(dropout),
+                cluster_key=cluster_key,
+                cluster_embedding_dim=int(cluster_embedding_dim),
+                batch_key=batch_key,
+                labeling_time_key=labeling_time_key,
+                unspliced_layer=str(unspliced_layer),
+                spliced_layer=str(spliced_layer),
+                mask_key=str(mask_key),
+                program_names_key=str(program_names_key),
+                neighbors_key=str(neighbors_key),
+                sign_ridge=float(sign_ridge),
+                program_projection=str(program_projection),
+                projection_ridge=float(projection_ridge),
+                degradation=str(degradation),
+                scale_genes=bool(scale_genes),
+                seed=int(seed),
+            ).items()
+        }
+        torch.manual_seed(int(seed))
         self.module = PathVeloModule(
             torch.from_numpy(mask.astype(np.float32)),
-            n_hidden=n_hidden,
-            n_layers=n_layers,
-            dropout=dropout,
+            n_hidden=int(n_hidden),
+            n_layers=int(n_layers),
+            dropout=float(dropout),
             n_clusters=len(self.cluster_categories or ()),
-            cluster_embedding_dim=cluster_embedding_dim,
+            cluster_embedding_dim=int(cluster_embedding_dim),
             decoder_signs=sign_tensor,
             gene_scale=torch.from_numpy(scale),
             u_scale=torch.from_numpy(u_scale),
             s_scale=torch.from_numpy(s_scale),
-            program_projection=program_projection,
-            projection_ridge=projection_ridge,
-            degradation=degradation,
-            mode=mode,
+            program_projection=str(program_projection),
+            projection_ridge=float(projection_ridge),
+            degradation=str(degradation),
+            mode=str(mode),
             time_scale=time_scale,
         ).to(self.device)
         self.module.eval()
         self.history = pd.DataFrame()
         self.residual_: dict[str, object] | None = None
+        self._mask_hash: str = _mask_sha256(mask)
 
     @property
     def gene_scale(self) -> np.ndarray:
@@ -430,11 +484,12 @@ class PathVelo:
         kl_warmup_frac: float = 0.2,
         n_neighbors: int | None = None,
         rate_reg: float = 1e-2,
+        pulse_ode_weight: float = 0.5,
         k_diffusion_steps: int = 50,
         k_diffusion_prior: float = 0.05,
         consensus_gate: float = 0.1,
         train_size: float = 0.9,
-        seed: int = 0,
+        seed: int | None = None,
         verbose: bool = False,
     ) -> pd.DataFrame:
         """Train the model on the AnnData it was created with.
@@ -501,13 +556,30 @@ class PathVelo:
         neighbors = np.asarray(self.adata.obsm[self._hparams["neighbors_key"]])
         if neighbors.min() < 0 or neighbors.max() >= self.adata.n_obs:
             raise ValueError("Neighbour indices must lie in [0, n_cells).")
+        # Guard against reordered/subsetted AnnData where positional knn_indices went stale.
+        if "distances" in self.adata.obsp and neighbors.shape[1] > 0:
+            dist_csr = sp.csr_matrix(self.adata.obsp["distances"])
+            if dist_csr.shape == (self.adata.n_obs, self.adata.n_obs):
+                check_rows = np.linspace(
+                    0, self.adata.n_obs - 1, min(32, self.adata.n_obs), dtype=int
+                )
+                for row_i in check_rows:
+                    nb_first = int(neighbors[row_i, 0])
+                    if nb_first == row_i:
+                        continue
+                    row_cols = dist_csr.indices[dist_csr.indptr[row_i] : dist_csr.indptr[row_i + 1]]
+                    if row_cols.size > 0 and nb_first not in row_cols:
+                        raise ValueError(
+                            f"adata.obsm[{self._hparams['neighbors_key']!r}] is inconsistent with "
+                            "adata.obsp['distances'] (was adata reordered or subsetted after "
+                            "preprocessing? Rebuild indices via pathvelo.pp.knn_indices)."
+                        )
         batch_key = self._hparams["batch_key"]
         batch_t: torch.Tensor | None = None
         if batch_key is not None:
             codes = pd.Categorical(self.adata.obs[batch_key].astype(str)).codes.astype(np.int64)
             batch_t = torch.from_numpy(codes).to(self.device)
-        raw_first = "unspliced" if self.module.mode == "splicing" else "new"
-        raw_second = "spliced" if self.module.mode == "splicing" else "total"
+        raw_first, raw_second = self._raw_layer_names()
         quality = pp.splicing_signal_quality(
             self.adata,
             raw_unspliced_layer=raw_first,
@@ -518,11 +590,12 @@ class PathVelo:
         )
         labeling_time_t: torch.Tensor | None = None
         if (lt_key := self._hparams["labeling_time_key"]) is not None:
-            t_raw = pd.to_numeric(self.adata.obs[lt_key], errors="coerce").to_numpy(float)
+            t_raw = _parse_labeling_times(self.adata, lt_key)
             t_norm = np.where(np.isfinite(t_raw) & (t_raw > 0), t_raw, 0.0) / float(
                 self.module.time_scale.item()
             )
             labeling_time_t = torch.from_numpy(t_norm.astype(np.float32)).to(self.device)
+        fit_seed = int(self._hparams["seed"] if seed is None else seed)
         data = training.TrainingData(
             unspliced=torch.from_numpy(u).to(self.device),
             spliced=torch.from_numpy(s).to(self.device),
@@ -545,11 +618,12 @@ class PathVelo:
             kl_warmup_frac=kl_warmup_frac,
             n_neighbors=n_neighbors,
             rate_reg=rate_reg,
+            pulse_ode_weight=pulse_ode_weight,
             k_diffusion_steps=k_diffusion_steps,
             k_diffusion_prior=k_diffusion_prior,
             consensus_gate=consensus_gate,
             train_size=train_size,
-            seed=seed,
+            seed=fit_seed,
             verbose=verbose,
         )
         self.history = pd.concat([self.history, history], ignore_index=True)
@@ -629,6 +703,10 @@ class PathVelo:
             adata.layers[key] = out[key]
         adata.obsm["X_pathvelo"] = out["latent"]
         adata.obsm["velocity_gp"] = out["velocity_gp"]
+        if n_samples == 0:
+            adata.uns["_pathvelo_annot_fp"] = self._weights_fingerprint()
+        else:
+            adata.uns.pop("_pathvelo_annot_fp", None)
         return adata
 
     def to_program_adata(
@@ -761,9 +839,10 @@ class PathVelo:
         if ridge_val <= 0:
             raise ValueError("ridge must be strictly positive.")
 
-        # Extract only the arrays needed (avoid duplicating atlas-sized tensors in RAM).
+        # Reuse annotations only if they match this model's current weights (n_samples=0).
         have_annotated = (
-            "X_pathvelo" in self.adata.obsm
+            self.adata.uns.get("_pathvelo_annot_fp") == self._weights_fingerprint()
+            and "X_pathvelo" in self.adata.obsm
             and "velocity_gp" in self.adata.obsm
             and "velocity" in self.adata.layers
             and (self.module.mode == "labeling" or "velocity_u" in self.adata.layers)
@@ -823,9 +902,9 @@ class PathVelo:
         max_orth_rank = max(min(n_cells - 1, n_genes - q_basis.shape[1]), 0)
 
         # Mutate buf in-place: X_scaled -> residual R -> orthogonal residual R_perp,
-        # computing r2_before and the G x G Gram matrix C = R_perp^T R_perp on the fly.
+        # recording r2_before and column means of R_perp so SVD & Horn are properly centered.
         mse_before = np.zeros(n_genes, dtype=np.float64)
-        gram_r = np.zeros((n_genes, n_genes), dtype=np.float64)
+        r_sum = np.zeros(n_genes, dtype=np.float64)
         for start in range(0, n_cells, chunk):
             stop = min(start + chunk, n_cells)
             blk = buf[start:stop]
@@ -834,9 +913,18 @@ class PathVelo:
             mse_before += (blk.astype(np.float64) ** 2).sum(axis=0)
             if q_basis.shape[1] > 0:
                 blk -= (blk @ q_basis) @ q_basis.T
+            r_sum += blk.astype(np.float64).sum(axis=0)
+        r2_before = float(np.median(1.0 - (mse_before / float(n_cells)) / x_var))
+        r_mean = (r_sum / float(n_cells)).astype(np.float32)
+
+        # Center R_perp in-place and accumulate the centered G x G Gram matrix.
+        gram_r = np.zeros((n_genes, n_genes), dtype=np.float64)
+        for start in range(0, n_cells, chunk):
+            stop = min(start + chunk, n_cells)
+            blk = buf[start:stop]
+            blk -= r_mean[None, :]
             b64 = blk.astype(np.float64)
             gram_r += b64.T @ b64
-        r2_before = float(np.median(1.0 - (mse_before / float(n_cells)) / x_var))
         r_perp = buf
 
         eigvals, eigvecs = np.linalg.eigh(gram_r)
@@ -844,21 +932,9 @@ class PathVelo:
         s_vals = np.sqrt(eigvals)
         v_right = eigvecs[:, ::-1].astype(np.float32)
 
-        sigma_null = float("nan")
-        if auto_mode:
-            rng = np.random.default_rng(run_seed)
-            if n_cells > 8192:
-                sub_idx = rng.choice(n_cells, size=8192, replace=False)
-                r_sub = r_perp[sub_idx]
-                c_sub = r_sub.astype(np.float64).T @ r_sub.astype(np.float64)
-                ev_sub = np.maximum(np.linalg.eigvalsh(c_sub)[::-1], 0.0)
-                s_check = np.sqrt(ev_sub)
-            else:
-                r_sub = r_perp
-                s_check = s_vals
-            # Horn's parallel analysis: independent column permutation + 20-step power iteration
-            r_perm = rng.permuted(r_sub, axis=0).astype(np.float32, copy=False)
-            vec = rng.standard_normal(n_genes).astype(np.float32)
+        def _horn_sigma_null(mat: np.ndarray, rng_h: np.random.Generator) -> float:
+            r_perm = rng_h.permuted(mat, axis=0).astype(np.float32, copy=False)
+            vec = rng_h.standard_normal(mat.shape[1]).astype(np.float32)
             vec /= max(float(np.linalg.norm(vec)), 1e-8)
             for _ in range(20):
                 u_tmp = r_perm @ vec
@@ -867,11 +943,61 @@ class PathVelo:
                 if norm_v < 1e-12:
                     break
                 vec /= norm_v
-            sigma_null = float(np.linalg.norm(r_perm @ vec))
+            return float(np.linalg.norm(r_perm @ vec))
+
+        sigma_null = float("nan")
+        if auto_mode:
+            rng = np.random.default_rng(run_seed)
+            if n_cells > 8192:
+                sub_idx = np.sort(rng.choice(n_cells, size=8192, replace=False))
+                r_sub = r_perp[sub_idx]
+                c_sub = r_sub.astype(np.float64).T @ r_sub.astype(np.float64)
+                ev_sub = np.maximum(np.linalg.eigvalsh(c_sub)[::-1], 0.0)
+                s_check = np.sqrt(ev_sub)
+            else:
+                sub_idx = None
+                r_sub = r_perp
+                s_check = s_vals
+            sigma_null_sm = _horn_sigma_null(r_sub, rng)
             tot_var_sub = max(float((s_check**2).sum()), 1e-12)
             var_shares = (s_check**2) / tot_var_sub
-            keep = (s_check > 1.05 * sigma_null) & (var_shares >= float(min_var_fraction))
-            r = min(int(keep.sum()), int(max_residual), max_orth_rank)
+            keep = (s_check > 1.05 * sigma_null_sm) & (var_shares >= float(min_var_fraction))
+            cand = min(int(keep.sum()), int(max_residual), max_orth_rank)
+            sigma_null = sigma_null_sm
+
+            # When unsmoothed raw count layers are present, verify each candidate factor
+            # against Horn's parallel analysis on the unsmoothed orthogonal residual so
+            # kNN-graph smoothing noise never passes as biological structure.
+            raw_first, raw_second = self._raw_layer_names()
+            have_raw = (
+                cand > 0
+                and raw_second in self.adata.layers
+                and raw_second != self._hparams["spliced_layer"]
+                and (
+                    self.module.mode == "labeling"
+                    or (
+                        raw_first in self.adata.layers
+                        and raw_first != self._hparams["unspliced_layer"]
+                    )
+                )
+            )
+            if have_raw:
+                rows_raw = slice(None) if sub_idx is None else sub_idx
+                s_raw_sub = to_dense(self.adata.layers[raw_second][rows_raw], dtype=np.float32)
+                if self.module.mode == "labeling":
+                    x_raw_sub = s_raw_sub / gscale[None, :]
+                else:
+                    u_raw_sub = to_dense(self.adata.layers[raw_first][rows_raw], dtype=np.float32)
+                    x_raw_sub = (u_raw_sub + s_raw_sub) / gscale[None, :]
+                if q_basis.shape[1] > 0:
+                    x_raw_sub = x_raw_sub - (x_raw_sub @ q_basis) @ q_basis.T
+                x_raw_sub = x_raw_sub - x_raw_sub.mean(axis=0, keepdims=True)
+                sigma_null_raw = _horn_sigma_null(x_raw_sub, rng)
+                cand_proj = np.linalg.norm(x_raw_sub @ v_right[:, :cand], axis=0)
+                sigma_null = sigma_null_raw
+                r = int((cand_proj > 1.05 * sigma_null_raw).sum())
+            else:
+                r = cand
         else:
             r = min(int(n_residual), max_orth_rank)
 
@@ -885,6 +1011,8 @@ class PathVelo:
                 "loadings": empty_w,
                 "r2_before": r2_before,
                 "r2_after": r2_before,
+                "r2_val_before": r2_before,
+                "r2_val_after": r2_before,
                 "max_orth_err": 0.0,
                 "variance_explained": np.zeros(0, dtype=np.float32),
                 "velocity_coherence": np.zeros(0, dtype=np.float32),
@@ -897,10 +1025,24 @@ class PathVelo:
                 self._store_residual(result, z_ann, v_ann)
             return result
 
+        # Hold out 20% validation cells for zero-leakage bi-cross-validated R^2 evaluation.
+        use_val_split = n_cells >= 50 and n_genes >= 4
+        if use_val_split:
+            perm_cells = np.random.default_rng(run_seed + 31).permutation(n_cells)
+            n_val = max(10, int(0.2 * n_cells))
+            val_idx = np.sort(perm_cells[:n_val])
+            train_idx = np.sort(perm_cells[n_val:])
+        else:
+            val_idx = np.empty(0, dtype=np.int64)
+            train_idx = np.arange(n_cells, dtype=np.int64)
+
+        n_train = len(train_idx)
+        r_train = r_perp[train_idx] if use_val_split else r_perp
+
         # Deterministic SVD initialisation scaled to match Z_ann
         v_r = v_right[:, :r]
         s_r = np.maximum(s_vals[:r].astype(np.float32), 1e-6)
-        u_r = ((r_perp @ v_r) / s_r[None, :]).astype(np.float32)
+        u_r = ((r_train @ v_r) / s_r[None, :]).astype(np.float32)
         target_std = max(float(np.median(np.std(z_ann, axis=0))), 0.25)
         u_mean = u_r.mean(axis=0, keepdims=True)
         u_std = np.maximum(u_r.std(axis=0, keepdims=True), 1e-6)
@@ -915,11 +1057,11 @@ class PathVelo:
         w_p = torch.nn.Parameter(torch.from_numpy(w0).to(dev))
         opt = torch.optim.Adam([z_p, w_p], lr=lr)
 
-        use_minibatch = n_cells > 25000
+        use_minibatch = n_train > 25000
         if not use_minibatch:
-            r_t = torch.from_numpy(r_perp).to(dev)
+            r_t = torch.from_numpy(r_train).to(dev)
         else:
-            r_cpu = torch.from_numpy(r_perp)
+            r_cpu = torch.from_numpy(r_train)
             mb_rng = np.random.default_rng(run_seed + 17)
             mb_size = 8192
 
@@ -932,9 +1074,9 @@ class PathVelo:
 
             if not use_minibatch:
                 mse = torch.nn.functional.mse_loss(z_eff @ w_orth.T, r_t)
-                cov = (z_unit.T @ z_unit) / float(n_cells)
+                cov = (z_unit.T @ z_unit) / float(n_train)
             else:
-                idx_np = mb_rng.integers(0, n_cells, size=mb_size)
+                idx_np = mb_rng.integers(0, n_train, size=mb_size)
                 idx_t = torch.from_numpy(idx_np).to(dev)
                 r_mb = r_cpu[idx_np].to(dev)
                 mse = torch.nn.functional.mse_loss(z_eff[idx_t] @ w_orth.T, r_mb)
@@ -950,13 +1092,30 @@ class PathVelo:
         with torch.no_grad():
             z_c = z_p - z_p.mean(dim=0, keepdim=True)
             z_unit = z_c / z_c.std(dim=0, keepdim=True).clamp_min(1e-5)
-            z_res = (z_unit * target_std).cpu().numpy().astype(np.float32)
+            z_train_np = (z_unit * target_std).cpu().numpy().astype(np.float32)
             w_res = (
                 (w_p - q_t @ (q_t.T @ w_p) if q_t.shape[1] > 0 else w_p)
                 .cpu()
                 .numpy()
                 .astype(np.float32)
             )
+
+        if use_val_split:
+            z_res = np.empty((n_cells, r), dtype=np.float32)
+            z_res[train_idx] = z_train_np
+            w_proj = (
+                w_res @ np.linalg.inv(w_res.T @ w_res + 1e-3 * np.eye(r, dtype=np.float32))
+            ).astype(np.float32)
+            z_res[val_idx] = r_perp[val_idx] @ w_proj
+            # Preserve exact target_std across all cells and inverse-scale w_res so
+            # z_res @ w_res.T and W_ann^T W_res = 0 remain unchanged.
+            z_res = z_res - z_res.mean(axis=0, keepdims=True)
+            cur_std = np.maximum(z_res.std(axis=0, keepdims=True), 1e-6)
+            scale_adj = target_std / cur_std
+            z_res = (z_res * scale_adj).astype(np.float32)
+            w_res = (w_res / scale_adj).astype(np.float32)
+        else:
+            z_res = z_train_np
 
         # Sort by explained variance (largest first) & enforce deterministic positive sign
         var_exp = np.array(
@@ -1003,6 +1162,32 @@ class PathVelo:
             mse_after += (err.astype(np.float64) ** 2).sum(axis=0)
         mse_after /= float(n_cells)
         r2_after = float(np.median(1.0 - mse_after / x_var))
+
+        # Zero-leakage out-of-sample bi-cross-validated R^2 on held-out validation cells
+        r2_val_before: float | None = None
+        r2_val_after: float | None = None
+        if use_val_split:
+            blk_val = (
+                s[val_idx] if self.module.mode == "labeling" else (u[val_idx] + s[val_idx])
+            ) / gscale[None, :]
+            xv_val = np.maximum(blk_val.astype(np.float64).var(axis=0), 1e-12)
+            r_val_full = blk_val - b_ann[None, :] - z_ann[val_idx] @ w_ann.T
+            r2_val_before = float(
+                np.median(1.0 - (r_val_full.astype(np.float64) ** 2).mean(axis=0) / xv_val)
+            )
+            r_val_perp = r_perp[val_idx]
+            g_a = np.arange(0, n_genes, 2)
+            g_b = np.arange(1, n_genes, 2)
+            w_a, w_b = w_res[g_a], w_res[g_b]
+            reg_cv = 1e-2 * np.eye(r, dtype=np.float32)
+            z_from_a = r_val_perp[:, g_a] @ (w_a @ np.linalg.inv(w_a.T @ w_a + reg_cv))
+            z_from_b = r_val_perp[:, g_b] @ (w_b @ np.linalg.inv(w_b.T @ w_b + reg_cv))
+            r_hat_val = np.empty_like(r_val_full)
+            r_hat_val[:, g_b] = z_from_a @ w_b.T
+            r_hat_val[:, g_a] = z_from_b @ w_a.T
+            mse_val_after = ((r_val_full - r_hat_val).astype(np.float64) ** 2).mean(axis=0)
+            r2_val_after = float(np.median(1.0 - mse_val_after / xv_val))
+
         max_orth_err = float(np.max(np.abs(w_ann.T @ w_res))) if w_ann.size > 0 else 0.0
 
         # Per-factor spatial velocity coherence on kNN graph
@@ -1022,6 +1207,8 @@ class PathVelo:
             "loadings": w_res,
             "r2_before": r2_before,
             "r2_after": r2_after,
+            "r2_val_before": r2_val_before,
+            "r2_val_after": r2_val_after,
             "max_orth_err": max_orth_err,
             "variance_explained": var_exp,
             "velocity_coherence": vel_coh,
@@ -1051,6 +1238,8 @@ class PathVelo:
             "n_residual_mode": str(result["n_residual_mode"]),
             "r2_before": float(result["r2_before"]),
             "r2_after": float(result["r2_after"]),
+            "r2_val_before": result.get("r2_val_before"),
+            "r2_val_after": result.get("r2_val_after"),
             "max_orth_err": float(result["max_orth_err"]),
             "variance_explained": np.asarray(
                 result["variance_explained"], dtype=np.float32
@@ -1273,7 +1462,7 @@ class PathVelo:
             ref_latent = (
                 before["latent"]
                 if groupby is None
-                else self._run(np.arange(self.adata.n_obs))["latent"]
+                else self._encode_mean(np.arange(self.adata.n_obs))
             )
             q = quantile if resolved_mode == "clamp_low" else 1.0 - quantile
             target_np = np.quantile(ref_latent[:, columns], q, axis=0).astype(np.float32)
@@ -1402,12 +1591,27 @@ class PathVelo:
         """Save weights and everything needed to rebuild the model to one file."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        hparams = {k: _python_scalar(v) for k, v in self._hparams.items()}
+        residual_payload: dict[str, object] | None = None
+        if self.residual_ is not None:
+            residual_payload = {}
+            for k, v in self.residual_.items():
+                if isinstance(v, np.ndarray):
+                    residual_payload[k] = torch.from_numpy(v.copy())
+                else:
+                    residual_payload[k] = _python_scalar(v)
         torch.save(
             {
-                "hparams": self._hparams,
-                "var_names": self.var_names,
+                "hparams": hparams,
+                "var_names": list(self.var_names),
+                "program_names": list(self.program_names),
+                "cluster_categories": (
+                    None if self.cluster_categories is None else list(self.cluster_categories)
+                ),
+                "mask_sha256": self._mask_hash,
                 "state_dict": self.module.state_dict(),
                 "history": self.history.to_dict(orient="list"),
+                "residual": residual_payload,
             },
             path,
         )
@@ -1416,12 +1620,22 @@ class PathVelo:
     def load(
         cls, path: str | Path, adata: AnnData, device: str | torch.device | None = None
     ) -> PathVelo:
-        """Rebuild a saved model around ``adata`` (which must match the saved genes)."""
+        """Rebuild a saved model around ``adata`` (which must match the saved genes and mask)."""
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
         if list(adata.var_names) != checkpoint["var_names"]:
             raise ValueError("adata.var_names do not match the genes the model was trained on.")
-        raw_hparams = dict(checkpoint["hparams"])
+        raw_hparams = {k: _python_scalar(v) for k, v in dict(checkpoint["hparams"]).items()}
         state = dict(checkpoint["state_dict"])
+
+        # Reject legacy unconstrained ("free") checkpoints rather than silently distorting them.
+        if (
+            raw_hparams.get("decoder_signs") == "free"
+            or raw_hparams.get("positive_decoder") is False
+        ):
+            raise ValueError(
+                "Legacy checkpoints trained with unconstrained ('free') decoder weights cannot "
+                "be loaded into PathVelo's softplus signed decoder."
+            )
 
         # Compatibility with checkpoints saved before v0.15.0.
         raw_hparams.pop("rate_init", None)
@@ -1440,12 +1654,76 @@ class PathVelo:
         if "time_scale" not in state:
             state["time_scale"] = torch.tensor(1.0, dtype=torch.float32)
 
-        model = cls(adata, device=device, **raw_hparams)
+        mask_key = str(raw_hparams.get("mask_key", "mask"))
+        if mask_key in adata.varm:
+            adata_mask = to_dense(adata.varm[mask_key], dtype=np.float32)
+            saved_hash = checkpoint.get("mask_sha256")
+            if saved_hash is not None and _mask_sha256(adata_mask) != saved_hash:
+                raise ValueError(
+                    f"adata.varm[{mask_key!r}] does not match the mask saved in the checkpoint."
+                )
+            elif saved_hash is None and "decoder.mask" in state:
+                ckpt_mask = state["decoder.mask"].cpu().numpy()
+                if adata_mask.shape != ckpt_mask.shape or not np.array_equal(
+                    adata_mask.astype(np.int8), ckpt_mask.astype(np.int8)
+                ):
+                    raise ValueError(
+                        f"adata.varm[{mask_key!r}] does not match the mask saved in the checkpoint."
+                    )
+
+        saved_programs = checkpoint.get("program_names")
+        saved_clusters = checkpoint.get("cluster_categories")
+        model = cls(
+            adata,
+            device=device,
+            _saved_program_names=saved_programs,
+            _saved_cluster_categories=saved_clusters,
+            **raw_hparams,
+        )
+        # Validate cluster labels in adata against the saved cluster categories immediately.
+        if model.cluster_categories is not None:
+            labels = adata.obs[model._hparams["cluster_key"]].astype(str)
+            unknown = sorted(set(labels) - set(model.cluster_categories))
+            if unknown:
+                raise ValueError(f"Clusters not seen when the checkpoint was saved: {unknown}")
         model.module.load_state_dict(state)
         model.history = pd.DataFrame(checkpoint["history"])
+        if (res_payload := checkpoint.get("residual")) is not None:
+            model.residual_ = {
+                k: (v.cpu().numpy() if isinstance(v, torch.Tensor) else v)
+                for k, v in res_payload.items()
+            }
         return model
 
     # ------------------------------------------------------------ internals
+
+    def _raw_layer_names(self) -> tuple[str, str]:
+        meta = self.adata.uns.get("pathvelo_raw_layers")
+        if isinstance(meta, dict) and meta.get("mode") == self.module.mode:
+            u_name = meta.get("unspliced")
+            s_name = meta.get("spliced")
+            if isinstance(u_name, str) and isinstance(s_name, str):
+                return u_name, s_name
+        if self.module.mode == "splicing":
+            return "unspliced", "spliced"
+        return "new", "total"
+
+    def _weights_fingerprint(self) -> str:
+        h = hashlib.sha256()
+        h.update(self._mask_hash.encode("ascii"))
+        for name, tensor in self.module.state_dict().items():
+            h.update(name.encode("ascii"))
+            arr = tensor.detach().cpu().contiguous().numpy()
+            h.update(arr.tobytes())
+        return h.hexdigest()
+
+    @torch.no_grad()
+    def _encode_mean(self, cells: np.ndarray, batch_size: int = 2048) -> np.ndarray:
+        chunks = []
+        for u, s, _ in self._batches(cells=cells, batch_size=batch_size):
+            mean, _ = self.module.encode(u, s)
+            chunks.append(mean.cpu())
+        return torch.cat(chunks).numpy()
 
     def _select_cells(self, groupby: str | None, group: str | None) -> np.ndarray:
         if (groupby is None) != (group is None):

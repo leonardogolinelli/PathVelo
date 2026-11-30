@@ -402,7 +402,11 @@ def test_fit_documents_the_same_defaults_as_the_training_loop():
             name: p.default for name, p in signature.parameters.items() if p.default is not p.empty
         }
 
-    assert defaults(pv.PathVelo.fit) == defaults(training.fit)
+    model_defaults = defaults(pv.PathVelo.fit)
+    train_defaults = defaults(training.fit)
+    assert model_defaults.pop("seed") is None
+    assert train_defaults.pop("seed") == 0
+    assert model_defaults == train_defaults
 
 
 def test_convex_program_signs_recovers_opposing_members_deterministically():

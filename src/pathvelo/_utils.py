@@ -28,9 +28,27 @@ def get_matrix(adata: AnnData, key: str) -> tuple[np.ndarray, list[str]]:
 def feature_names(adata: AnnData, key: str, names_key: str = "terms") -> list[str]:
     """Names of the columns of ``key``: genes for a layer, program names for an obsm matrix."""
     matrix, names = get_matrix(adata, key)
+    if key not in adata.obsm:
+        return names
+    res_meta = adata.uns.get("residual_programs")
+    res_names = [str(p) for p in res_meta.get("names", ())] if isinstance(res_meta, dict) else None
     programs = adata.uns.get(names_key)
-    if key in adata.obsm and programs is not None and len(programs) == matrix.shape[1]:
-        return [str(p) for p in programs]
+    prog_names = [str(p) for p in programs] if programs is not None else None
+
+    if key in ("X_pathvelo_residual", "velocity_gp_residual"):
+        if res_names is not None and len(res_names) == matrix.shape[1]:
+            return res_names
+        return names
+    if key in ("X_pathvelo_full", "velocity_gp_full"):
+        if (
+            prog_names is not None
+            and res_names is not None
+            and len(prog_names) + len(res_names) == matrix.shape[1]
+        ):
+            return prog_names + res_names
+        return names
+    if prog_names is not None and len(prog_names) == matrix.shape[1]:
+        return prog_names
     return names
 
 

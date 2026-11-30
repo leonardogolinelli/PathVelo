@@ -6,6 +6,7 @@ of :class:`pathvelo.PathVelo`.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Sequence
 
 import numpy as np
@@ -69,6 +70,8 @@ def differential(
                 }
             )
         )
+    if not tables:
+        return pd.DataFrame(columns=["group", "feature", "difference", "pval", "padj"])
     return (
         pd.concat(tables)
         .sort_values(["group", "padj", "pval"], kind="stable")
@@ -104,6 +107,8 @@ def _build_knn_graph(
         1e-8,
     )
 
+    # Preserve zero-distance edges between identical/duplicate cells when constructing CSR.
+    d_flat = np.maximum(d_flat, 1e-12)
     mat_d = sp.csr_matrix((d_flat, (rows, cols)), shape=(n, n))
     mat_sym = mat_d.maximum(mat_d.T).tocoo()
     src = mat_sym.row.astype(np.int64)
@@ -225,23 +230,53 @@ def _solve_hodge(
         if len(idx) < 2:
             continue
         l_c = lap[idx][:, idx].tocsr()
-        b_c = rhs[idx] - rhs[idx].mean()
-        diag_reg = np.full(len(idx), 1e-8 * max(float(deg[idx].mean()), 1.0))
-        if pin_mask[idx].any():
-            diag_reg[pin_mask[idx]] += np.maximum(deg[idx[pin_mask[idx]]], 1.0)
-        l_reg = l_c + sp.diags(diag_reg)
-        precond = sp.diags(1.0 / np.maximum(l_reg.diagonal(), 1e-12))
-        sol, _ = spla.cg(l_reg, b_c, M=precond, rtol=1e-6, maxiter=2000)
-        if pin_mask[idx].any():
-            sol = sol - float(np.median(sol[pin_mask[idx]]))
+        pin_c = pin_mask[idx]
+        if pin_c.any():
+            free = ~pin_c
+            if not free.any():
+                phi[idx] = 0.0
+                continue
+            # Exact Dirichlet boundary condition: phi[pinned] = 0, solve L_FF phi_F = rhs_F.
+            l_ff = l_c[free][:, free].tocsr()
+            diag_reg = np.full(int(free.sum()), 1e-10 * max(float(deg[idx[free]].mean()), 1.0))
+            l_reg = l_ff + sp.diags(diag_reg)
+            precond = sp.diags(1.0 / np.maximum(l_reg.diagonal(), 1e-12))
+            sol_free, info = spla.cg(l_reg, rhs[idx[free]], M=precond, rtol=1e-6, maxiter=2000)
+            if info != 0:
+                warnings.warn(
+                    f"Helmholtz-Hodge CG did not converge on component {comp} (info={info}).",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+            sol = np.zeros(len(idx), dtype=np.float64)
+            sol[free] = sol_free
+            if float(np.median(sol_free)) < 0.0:
+                warnings.warn(
+                    f"Velocity flows predominantly into pinned root cells on component {comp}; "
+                    "orienting potential so pinned roots start near 0.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+                sol = -sol
         else:
+            b_c = rhs[idx] - rhs[idx].mean()
+            diag_reg = np.full(len(idx), 1e-8 * max(float(deg[idx].mean()), 1.0))
+            l_reg = l_c + sp.diags(diag_reg)
+            precond = sp.diags(1.0 / np.maximum(l_reg.diagonal(), 1e-12))
+            sol, info = spla.cg(l_reg, b_c, M=precond, rtol=1e-6, maxiter=2000)
+            if info != 0:
+                warnings.warn(
+                    f"Helmholtz-Hodge CG did not converge on component {comp} (info={info}).",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
             sol = sol - sol.mean()
         phi[idx] = sol
 
     grad_ij = phi[dst] - phi[src]
     e_grad = float(np.sum(w_ij * grad_ij * grad_ij))
     e_tot = float(np.sum(w_ij * omega_ij * omega_ij))
-    grad_frac = e_grad / max(e_tot, 1e-16)
+    grad_frac = 0.0 if e_tot <= 1e-16 else min(e_grad / e_tot, 1.0)
 
     comp_sizes = np.bincount(comp_labels)
     main_comp = int(np.argmax(comp_sizes))
@@ -256,7 +291,7 @@ def _resolve_root_indices(
     adata: AnnData,
     root_cells: Sequence[int | str] | np.ndarray | None,
     root_groupby: str | None,
-    root_group: str | Sequence[str] | None,
+    root_group: str | int | Sequence[str | int] | None,
 ) -> np.ndarray | None:
     """Resolve optional user-specified root cells (by index, obs_name or obs group)."""
     if root_cells is not None and (root_groupby is not None or root_group is not None):
@@ -266,7 +301,10 @@ def _resolve_root_indices(
     if root_groupby is not None:
         if root_groupby not in adata.obs:
             raise KeyError(f"adata.obs[{root_groupby!r}] not found.")
-        groups = [root_group] if isinstance(root_group, str) else list(root_group)
+        if isinstance(root_group, (str, bytes)) or not isinstance(root_group, Sequence):
+            groups = [root_group]
+        else:
+            groups = list(root_group)
         labels = adata.obs[root_groupby].astype(str)
         idx = np.flatnonzero(labels.isin([str(g) for g in groups]).to_numpy())
         if len(idx) == 0:
@@ -316,7 +354,7 @@ def pseudotime(
     self_weight: float = 0.5,
     root_cells: Sequence[int | str] | np.ndarray | None = None,
     root_groupby: str | None = None,
-    root_group: str | Sequence[str] | None = None,
+    root_group: str | int | Sequence[str | int] | None = None,
     key_added: str = "pathvelo_pseudotime",
     root_key: str = "root_prob",
     terminal_key: str = "terminal_prob",
@@ -405,6 +443,7 @@ def pseudotime(
     if self_weight < 0:
         raise ValueError("self_weight must be non-negative.")
 
+    explicit_keys = state_key is not None and velocity_key is not None
     if state_key is None:
         if space == "program":
             state_key = "X_pathvelo"
@@ -420,11 +459,20 @@ def pseudotime(
             f"State {state_key!r} {x_raw.shape} and velocity {velocity_key!r} {v_raw.shape} "
             "must have the same shape."
         )
+    if not np.isfinite(x_raw).all():
+        raise ValueError(f"State matrix {state_key!r} contains NaN or infinite values.")
+    if not np.isfinite(v_raw).all():
+        raise ValueError(f"Velocity matrix {velocity_key!r} contains NaN or infinite values.")
 
-    if space == "gene" and state_key in adata.layers:
-        scale = np.maximum(x_raw.std(axis=0), 1e-6)
+    use_gene_scaling = (not explicit_keys and space == "gene" and state_key in adata.layers) or (
+        explicit_keys and state_key in adata.layers
+    )
+    if use_gene_scaling:
+        raw_std = x_raw.std(axis=0)
+        non_const = raw_std > 1e-8
+        scale = np.where(non_const, raw_std, 1.0)
         x = x_raw / scale
-        v = v_raw / scale
+        v = np.where(non_const[None, :], v_raw / scale, 0.0)
     else:
         x = x_raw
         v = v_raw
@@ -433,7 +481,7 @@ def pseudotime(
         if knn_rep not in adata.obsm:
             raise KeyError(f"adata.obsm[{knn_rep!r}] not found.")
         x_knn = np.asarray(adata.obsm[knn_rep], dtype=np.float64)
-    elif space == "gene" and "X_pca" in adata.obsm:
+    elif use_gene_scaling and "X_pca" in adata.obsm:
         x_knn = np.asarray(adata.obsm["X_pca"][:, :50], dtype=np.float64)
     else:
         x_knn = x
@@ -449,10 +497,11 @@ def pseudotime(
     p_root_raw = _damped_stationary(t_bwd, teleport=teleport)
     p_term_raw = _damped_stationary(t_fwd, teleport=teleport)
 
-    t_ij = np.asarray(t_fwd[src, dst]).ravel()
-    t_ji = np.asarray(t_fwd[dst, src]).ravel()
-    f_log = 0.5 * np.log(np.maximum(t_ij, 1e-12) / np.maximum(t_ji, 1e-12))
-    omega_ij = f_log * d_ij
+    # Pure antisymmetric velocity bias (dropping the density row-normalizer 0.5*log(Z_j/Z_i)
+    # so zero velocity yields exact omega_ij = 0 and gradient_fraction = 0.0).
+    c_mat = sp.csr_matrix((c_ij, (src, dst)), shape=(n, n))
+    c_ji = np.asarray(c_mat[dst, src]).ravel()
+    omega_ij = ((c_ij - c_ji) / (2.0 * temperature)) * d_ij
 
     # Unpinned Hodge solve gives exact velocity-field gradient fraction and root/terminal prior.
     phi_free, grad_frac, n_comp = _solve_hodge(n, src, dst, w_ij, omega_ij)
@@ -472,12 +521,14 @@ def pseudotime(
     top_terms = np.argsort(-term_prob)[:k_top]
 
     # Topological backflow & wrap-seam diagnostics (distinguish closed cycles & nulls from trees).
+    t_ij = np.asarray(t_fwd[src, dst]).ravel()
     dphi = phi_free[dst] - phi_free[src]
     pos_flow = float(np.sum(t_ij[dphi > 0] * dphi[dphi > 0]))
     neg_flow = float(np.sum(t_ij[dphi < 0] * (-dphi[dphi < 0])))
     backflow_frac = neg_flow / max(pos_flow + neg_flow, 1e-12)
     span = max(float(np.percentile(phi_free, 99) - np.percentile(phi_free, 1)), 1e-12)
-    wrap_frac = float(np.mean((dphi / span) < -0.15))
+    fwd_edges = omega_ij > 0
+    wrap_frac = float(np.mean((dphi[fwd_edges] / span) < -0.15)) if np.any(fwd_edges) else 0.0
 
     adata.obs[key_added] = pt
     adata.obs[root_key] = root_prob

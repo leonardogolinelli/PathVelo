@@ -18,7 +18,7 @@ COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 
 RUN pip install --upgrade pip && \
-    pip install --index-url https://download.pytorch.org/whl/cpu torch>=2.1 && \
+    pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.1" && \
     pip install .
 
 CMD ["python", "-c", "import pathvelo as pv, torch; print('PathVelo', pv.__version__, '| PyTorch', torch.__version__, '| CUDA:', torch.cuda.is_available())"]

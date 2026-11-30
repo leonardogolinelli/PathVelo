@@ -653,6 +653,17 @@ def splicing_directed_targets(
     return du_out, ds_out
 
 
+def _scale_invariant_cosine(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Per-cell cosine similarity invariant to global rescaling of ``pred`` and ``target``."""
+    p_norm = pred.norm(dim=-1, keepdim=True)
+    t_norm = target.norm(dim=-1, keepdim=True)
+    # Relative epsilon avoids distorting small-magnitude inputs (e.g., 1e-3 scale).
+    p_eps = (p_norm.detach().mean() * 1e-8).clamp_min(1e-30)
+    t_eps = (t_norm.detach().mean() * 1e-8).clamp_min(1e-30)
+    dot = (pred * target).sum(dim=-1)
+    return dot / (p_norm.squeeze(-1).clamp_min(p_eps) * t_norm.squeeze(-1).clamp_min(t_eps))
+
+
 def splicing_directed_loss(
     vu: torch.Tensor,
     vs: torch.Tensor,
@@ -674,9 +685,9 @@ def splicing_directed_loss(
     -------
     ``(total_loss, direction_loss, reg_loss)`` scalar tensors.
     """
-    ds_own = (1.0 - F.cosine_similarity(vs / s_scale, ds_target / s_scale, dim=-1)).mean()
-    du_own = (1.0 - F.cosine_similarity(vu / u_scale, du_target / u_scale, dim=-1)).mean()
-    ds_raw = (1.0 - F.cosine_similarity(vs, ds_target, dim=-1)).mean()
+    ds_own = (1.0 - _scale_invariant_cosine(vs / s_scale, ds_target / s_scale)).mean()
+    du_own = (1.0 - _scale_invariant_cosine(vu / u_scale, du_target / u_scale)).mean()
+    ds_raw = (1.0 - _scale_invariant_cosine(vs, ds_target)).mean()
     direction = ds_own + 0.5 * du_own + ds_raw
     if rate_reg > 0:
         reg = beta.clamp_min(1e-4).log().pow(2).mean() + gamma.clamp_min(1e-4).log().pow(2).mean()
@@ -699,11 +710,21 @@ def labeling_directed_loss(
     valid_pulse: torch.Tensor | None = None,
     pulse_ode_weight: float = 0.5,
     rate_reg: float = 1e-2,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Directed cosine loss for metabolic-labelling kinetics (with optional pulse-ODE fit)."""
-    dr_own = (1.0 - F.cosine_similarity(vr / r_scale, dr_target / r_scale, dim=-1)).mean()
-    dr_raw = (1.0 - F.cosine_similarity(vr, dr_target, dim=-1)).mean()
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Directed cosine loss for metabolic-labeling kinetics (with optional pulse-ODE fit).
+
+    Returns ``(total_loss, direction_loss, reg_loss, pulse_loss)`` scalar tensors.
+    ``rate_reg`` stays active alongside the pulse-ODE term so ``gamma`` remains
+    regularised even when pulse supervision is enabled.
+    """
+    dr_own = (1.0 - _scale_invariant_cosine(vr / r_scale, dr_target / r_scale)).mean()
+    dr_raw = (1.0 - _scale_invariant_cosine(vr, dr_target)).mean()
     direction = dr_own + dr_raw
+
+    if rate_reg > 0:
+        reg = gamma.clamp_min(1e-4).log().pow(2).mean()
+    else:
+        reg = torch.zeros_like(direction)
 
     if (
         n_obs is not None
@@ -713,14 +734,9 @@ def labeling_directed_loss(
         and bool(valid_pulse.any())
         and pulse_ode_weight > 0
     ):
-        aux = ((n_hat[valid_pulse] - n_obs[valid_pulse]) / n_scale).pow(2).mean()
-        total = direction + pulse_ode_weight * aux
-        return total, direction, aux
-
-    if rate_reg > 0:
-        reg = gamma.clamp_min(1e-4).log().pow(2).mean()
-        total = direction + rate_reg * reg
+        pulse = ((n_hat[valid_pulse] - n_obs[valid_pulse]) / n_scale).pow(2).mean()
     else:
-        reg = torch.zeros_like(direction)
-        total = direction
-    return total, direction, reg
+        pulse = torch.zeros_like(direction)
+
+    total = direction + rate_reg * reg + pulse_ode_weight * pulse
+    return total, direction, reg, pulse
