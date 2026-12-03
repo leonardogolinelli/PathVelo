@@ -10,8 +10,6 @@ a known gene set (a GO term, a pathway, ...) and estimates velocity both per
 gene and per program, so that a question like *"which pathways are being
 switched on as progenitors become beta cells?"* has a direct answer.
 
-This is research code that grew out of my master's thesis.
-
 ## How it works
 
 ```mermaid
@@ -42,8 +40,8 @@ Preprocessing and training happen in three clean steps:
    gene to be non-negative (which drops repressed genes and lowers
    reconstruction $R^2$) or leaving weights free (which flips program signs
    between seeds), per-membership signs (`+1` / `-1`) are determined
-   **deterministically before training** by a strictly convex two-step rule
-   (`convex_program_signs`): canonical per-program PC1 activities followed by
+   **deterministically before training** by a strictly convex one-step ridge sign
+   rule (`convex_program_signs`): canonical per-program PC1 activities followed by
    one closed-form ridge regression per gene ($\lambda = 0.10$). Weight
    magnitudes are learned via softplus, keeping each program's orientation
    fixed and reproducible across seeds.
