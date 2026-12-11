@@ -1,6 +1,7 @@
 # PathVelo
 
 [![CI](https://github.com/leonardogolinelli/PathVelo/actions/workflows/ci.yml/badge.svg)](https://github.com/leonardogolinelli/PathVelo/actions/workflows/ci.yml)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/leonardogolinelli/PathVelo/blob/main/tutorials/pancreas_quickstart.ipynb)
 
 RNA velocity resolved at the level of **gene programs**.
 
@@ -92,7 +93,9 @@ negative control, and the full 89,267-cell E6.5–E8.5 mouse gastrulation atlas)
 7 external peer families on a single consumer 8 GB GPU (RTX 2070 SUPER), using
 identical `v0.15.0` defaults (`n_neighbors=30`, `Convex1S` fixed decoder signs,
 `program_projection="pinv"`, `k_diffusion_steps=50`, `consensus_gate=0.1`, zero
-starting rates, zero flips, zero labels):
+starting rates, zero flips, zero labels; reproduction scripts and frozen
+environment lockfiles live in the companion repository
+[`PathVelo-benchmarks`](https://github.com/leonardogolinelli/PathVelo-benchmarks)):
 
 | Method | 13-ds Net CBDir [95% CI] (`>0`) | One-way CBDir | Fixed Hodge AUC (11 acyclic) | $W^+$-proj. net (`>0`) | 3-seed stab. | Med. runtime |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -263,8 +266,29 @@ model.annotate()
 pv.tl.pseudotime(adata)
 ```
 
-For real data, [`examples/pancreas.py`](examples/pancreas.py) runs the whole
-analysis on the scVelo pancreas dataset:
+For interactive walkthroughs with rendered outputs and figures, start with the
+notebook tutorials:
+
+- **Pancreas quickstart (splicing):**
+  [`tutorials/pancreas_quickstart.ipynb`](tutorials/pancreas_quickstart.ipynb)
+  [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/leonardogolinelli/PathVelo/blob/main/tutorials/pancreas_quickstart.ipynb)
+- **Metabolic labeling (`mode="labeling"`):**
+  [`tutorials/metabolic_labeling.ipynb`](tutorials/metabolic_labeling.ipynb)
+  [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/leonardogolinelli/PathVelo/blob/main/tutorials/metabolic_labeling.ipynb)
+
+For headless scripts, pipelines, or AI coding agents, PathVelo also provides a
+command-line interface (`pathvelo`) emitting machine-readable JSON summaries,
+along with [`SKILL.md`](SKILL.md) and [`llms.txt`](llms.txt) documenting the
+AnnData contract and scientific guardrails:
+
+```bash
+pathvelo panels --json                  # list bundled offline gene-set panels
+pathvelo inspect data.h5ad --json       # pre-flight check (layers, rawness, panel coverage)
+pathvelo run data.h5ad --out outputs/pancreas \
+  --panel reactome --cluster-key clusters --json
+```
+
+Or run the standalone script [`examples/pancreas.py`](examples/pancreas.py):
 
 ```bash
 python examples/pancreas.py --out outputs/pancreas
@@ -348,6 +372,7 @@ control = pv.PathVelo(adata, mask_key="mask_shuffled")
 | `pv.metrics` | `cross_boundary_correctness` (`score`, `reverse`, `net`), `steady_state_agreement`, `in_cluster_coherence`, `trend_consistency`, `velocity_agreement` |
 | `pv.pl` | `phase_plane`, `program_trends`, `loss_curves` |
 | `pv.datasets` | `simulate` (splicing) and `simulate_labeling` (pulse metabolic labeling) with ground-truth velocity |
+| `pv.cli` | `pathvelo` CLI (`panels`, `inspect`, `run` emitting `summary.json`, CSVs, and plots) |
 | `pv.module`, `pv.training` | PyTorch network, antisymmetric splicing-directed loss and two-regime training loop |
 
 ## Limitations

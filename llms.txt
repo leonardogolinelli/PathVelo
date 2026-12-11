@@ -1,0 +1,43 @@
+# PathVelo
+
+> PathVelo estimates single-cell RNA velocity directly at the level of interpretable gene programs (pathways, GO terms, custom gene sets) for both splicing (`unspliced`/`spliced`) and metabolic-labeling (`new`/`total`) datasets, using shared `(u+s)` library-size normalization, deterministic `Convex1S` signed masked VAEs, antisymmetric splicing-directed velocity calibration from random initialization, native Helmholtz–Hodge pseudotime, orthogonal residual program discovery, and counterfactual perturbations.
+
+- Package: `pathvelo` (`import pathvelo as pv`), MIT license, Python >= 3.10
+- Repository: https://github.com/leonardogolinelli/PathVelo
+- Built-in offline gene-set panels (commercial-safe, zero network required): `"reactome"` (default, CC0 1.0), `"hallmark"` (CC BY 4.0), `"go_bp"` (CC BY 4.0)
+
+## Documentation & Guides
+
+- [README.md](README.md): Overview, method summary, 15-dataset benchmark results, installation, and limitations.
+- [SKILL.md](SKILL.md): Concise agent workflow guide, AnnData I/O contract, and scientific guardrails.
+- [tutorials/pancreas_quickstart.ipynb](tutorials/pancreas_quickstart.ipynb): Executed end-to-end walkthrough on mouse pancreatic endocrinogenesis.
+- [tutorials/metabolic_labeling.ipynb](tutorials/metabolic_labeling.ipynb): Executed end-to-end walkthrough for `mode="labeling"` pulse-chase assays.
+- [examples/pancreas.py](examples/pancreas.py): Headless CLI-style script on pancreas.
+- [examples/direction_of_time.py](examples/direction_of_time.py): Direction-of-time benchmark from random rate initialization on simulated trajectories.
+- [examples/gene_program_sensitivity.py](examples/gene_program_sensitivity.py): Multi-panel + `mask_shuffled` sensitivity comparison.
+
+## CLI
+
+- `pathvelo panels [--json]`: List bundled offline gene-set panels and licenses.
+- `pathvelo inspect input.h5ad [--panel NAME|GMT] [--json]`: Pre-flight check of layers, raw-count status, `obs` columns, and gene-set coverage.
+- `pathvelo run input.h5ad --out dir [--panel reactome] [--mode splicing|labeling] [--cluster-key COL] [--batch-key COL] [--transitions "A->B" ...] [--json]`: End-to-end run writing `summary.json`, `model.pt`, `annotated.h5ad`, CSV tables, and diagnostic plots.
+
+## Core Python API
+
+- [src/pathvelo/pp.py](src/pathvelo/pp.py): `preprocess`, `list_builtin_gene_sets`, `load_builtin_gene_sets`, `add_gene_programs`, `filter_genes_in_programs`, `program_summary`, `program_overlap`, `remove_redundant_programs`, `shuffle_gene_programs`, `splicing_signal_quality`, `neighbor_graph`, `moments`, `knn_indices`, `read_gmt`, `list_enrichr_libraries`, `download_enrichr_library`.
+- [src/pathvelo/model.py](src/pathvelo/model.py): `PathVelo` (`fit`, `annotate`, `get_outputs`, `to_program_adata`, `program_weights`, `fit_residual_programs`, `residual_weights`, `residual_summary`, `program_contributions`, `perturb_genes`, `perturb_programs`, `velocity_uncertainty`, `diagnostics`, `save`, `load`), `convex_program_signs`, `PerturbationResult`.
+- [src/pathvelo/tl.py](src/pathvelo/tl.py): `pseudotime` (native Markov root/terminal detection + Helmholtz–Hodge scalar potential + `gradient_fraction`/`backflow_fraction`/`wrap_fraction`), `differential` (one-vs-rest Mann-Whitney U).
+- [src/pathvelo/metrics.py](src/pathvelo/metrics.py): `cross_boundary_correctness` (`score`, `reverse`, `net`), `in_cluster_coherence`, `steady_state_agreement`, `trend_consistency`, `velocity_agreement`.
+- [src/pathvelo/pl.py](src/pathvelo/pl.py): `loss_curves`, `phase_plane`, `program_trends`.
+- [src/pathvelo/datasets.py](src/pathvelo/datasets.py): `simulate` (splicing ground truth), `simulate_labeling` (metabolic pulse ground truth).
+- [src/pathvelo/cli.py](src/pathvelo/cli.py): `pathvelo` command-line interface (`panels`, `inspect`, `run`).
+
+## Key Guardrails
+
+- Pass raw integer count layers (`unspliced`/`spliced` or `new`/`total`) into `pv.pp.preprocess`; never pre-normalize layers independently.
+- Pass `batch_key` only for technical replicate batches or pulse/chase conditions — never for developmental stages/timepoints.
+- `pv.pp.preprocess` mutates `adata` in place and subsets `adata.var`; copy first when comparing panels.
+- In `model.program_contributions()`, check the boolean `member` column: under default `program_projection="pinv"`, overlapping non-member genes carry exact deconvolution weights (`member=False`).
+- Always interpret velocity direction via `net` CBDir, `in_cluster_coherence`, `backflow_fraction`, and shuffled controls (`mask_shuffled` / cell-shuffled velocity null), not one-way `score` or `gradient_fraction` alone.
+- For narrow/sparse GMT collections, pass `n_unannotated=16` to retain unannotated dynamic HVGs as block-diagonal orphan factors.
+- `perturb_programs(mode="clamp_low")` produces associative counterfactuals (not causal interventions); inspect `velocity_gp` / `velocity_total` and compare against single-program clamp nulls.

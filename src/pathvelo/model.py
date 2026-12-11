@@ -1570,9 +1570,12 @@ class PathVelo:
     ) -> pd.Series:
         """One-call health check of a trained model, with the same numbers on every dataset.
 
-        Reports the net cross-boundary direction (``(score - reverse) / 2``)
-        rather than the one-way score alone, which can be positive in both
-        directions.
+        Reports gene reconstruction, steady-state agreement, training losses,
+        and — when available — within-cluster velocity coherence (gene and
+        program space), net cross-boundary direction (``(score - reverse) / 2``
+        in both spaces), orthogonal residual program statistics (after
+        :meth:`fit_residual_programs`), and Helmholtz-Hodge pseudotime
+        diagnostics (after :func:`pathvelo.tl.pseudotime`).
         """
         from . import metrics
 
@@ -1588,25 +1591,87 @@ class PathVelo:
             "median_gene_r2": float(np.median(r2)),
             "genes_r2_above_0.5": float((r2 > 0.5).mean()),
         }
-        annotated = self.adata.copy()
-        annotated.layers["velocity"] = out["velocity"]
+
+        # Lightweight container avoids copying unused layers/graphs on 100k+ atlases.
+        u_layer = self._hparams["unspliced_layer"]
+        s_layer = self._hparams["spliced_layer"]
+        nbr_key = self._hparams["neighbors_key"]
+        obs = (
+            self.adata.obs[[cluster_key]].copy()
+            if cluster_key is not None
+            else pd.DataFrame(index=self.adata.obs_names)
+        )
+        obsm: dict[str, np.ndarray] = {
+            "X_pathvelo": out["latent"],
+            "velocity_gp": out["velocity_gp"],
+        }
+        if nbr_key in self.adata.obsm:
+            obsm[nbr_key] = self.adata.obsm[nbr_key]
+        light = AnnData(
+            obs=obs,
+            var=pd.DataFrame(index=self.adata.var_names),
+            layers={u_layer: u, s_layer: s, "velocity": out["velocity"]},
+            obsm=obsm,
+        )
+
         agreement = metrics.steady_state_agreement(
-            annotated,
-            unspliced_layer=self._hparams["unspliced_layer"],
-            spliced_layer=self._hparams["spliced_layer"],
+            light,
+            unspliced_layer=u_layer,
+            spliced_layer=s_layer,
         )
         report["steady_state_agreement"] = float(agreement.median())
         report["cells_agreeing_with_steady_state"] = float((agreement > 0).mean())
+
+        if cluster_key is not None and nbr_key in light.obsm:
+            report["coherence_gene"] = float(
+                metrics.in_cluster_coherence(
+                    light, cluster_key, velocity="velocity", neighbors_key=nbr_key
+                ).mean()
+            )
+            report["coherence_program"] = float(
+                metrics.in_cluster_coherence(
+                    light, cluster_key, velocity="velocity_gp", neighbors_key=nbr_key
+                ).mean()
+            )
+
         if cluster_key is not None and transitions is not None:
             scores = metrics.cross_boundary_correctness(
-                annotated,
+                light,
                 cluster_key,
                 transitions,
-                state=self._hparams["spliced_layer"],
-                neighbors_key=self._hparams["neighbors_key"],
+                state=s_layer,
+                neighbors_key=nbr_key,
             )["net"]
             report["direction_mean"] = float(scores.mean())
             report["direction_min"] = float(scores.min())
+            prog_scores = metrics.cross_boundary_correctness(
+                light,
+                cluster_key,
+                transitions,
+                state="X_pathvelo",
+                velocity="velocity_gp",
+                neighbors_key=nbr_key,
+            )["net"]
+            report["direction_program_mean"] = float(prog_scores.mean())
+            report["direction_program_min"] = float(prog_scores.min())
+
+        if self.residual_ is not None:
+            report["n_residual_programs"] = int(self.residual_["n_residual"])
+            report["r2_after_residual"] = float(self.residual_["r2_after"])
+            if self.residual_.get("r2_val_after") is not None:
+                report["r2_val_after_residual"] = float(self.residual_["r2_val_after"])
+
+        pt_meta = self.adata.uns.get("pathvelo_pseudotime")
+        if isinstance(pt_meta, dict):
+            for src_key, dst_key in (
+                ("gradient_fraction", "pseudotime_gradient_fraction"),
+                ("backflow_fraction", "pseudotime_backflow_fraction"),
+                ("wrap_fraction", "pseudotime_wrap_fraction"),
+                ("mean_alignment", "pseudotime_mean_alignment"),
+            ):
+                if src_key in pt_meta:
+                    report[dst_key] = float(pt_meta[src_key])
+
         if len(self.history):
             last = self.history.groupby("regime").last()
             if "vae" in last.index and "val_reconstruction" in last:

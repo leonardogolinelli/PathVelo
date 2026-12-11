@@ -25,6 +25,9 @@ dependencies = [
 examples = ["scvelo>=0.3.3", "igraph", "leidenalg"]
 dev = ["pytest>=7", "ruff"]
 
+[project.scripts]
+pathvelo = "pathvelo.cli:main"
+
 [project.urls]
 Homepage = "https://github.com/leonardogolinelli/PathVelo"
 

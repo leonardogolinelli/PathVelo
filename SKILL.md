@@ -1,0 +1,127 @@
+---
+name: pathvelo
+description: Run and interpret PathVelo gene-program RNA velocity on single-cell splicing (unspliced/spliced) or metabolic-labeling (new/total) AnnData datasets via CLI or Python API, while respecting raw-count normalization, batching, deconvolution, and negative-control guardrails.
+---
+
+# PathVelo Agent Skill
+
+Use this skill whenever analyzing single-cell RNA velocity at the level of **gene programs** with `pathvelo` (`import pathvelo as pv` or the `pathvelo` CLI).
+
+## 1. Pre-flight inspection (always run first)
+
+Before fitting a model on an `.h5ad` file, inspect layers, rawness, candidate `obs` keys, and panel coverage:
+
+```bash
+pathvelo inspect data.h5ad --json
+```
+
+Check the JSON fields:
+- `detected_mode`: `"splicing"` (`unspliced`/`spliced`) or `"labeling"` (`new`/`total`) or `"preprocessed_*"`.
+- `raw_counts_check.looks_raw`: must be `true` before calling `pv.pp.preprocess`.
+- `panel_coverage`: compare `"reactome"` (default, CC0 1.0), `"hallmark"` (CC BY 4.0), and `"go_bp"` (CC BY 4.0). If `matched_gene_fraction < 0.25` (or using a small custom GMT), pass `n_unannotated=16`.
+- `obs_columns`: pick `--cluster-key` (cell types) and — **only if technical replicates exist** — `--batch-key`.
+
+## 2. Standard workflows
+
+### Fast CLI end-to-end run (emits `summary.json` + CSVs + plots)
+
+```bash
+pathvelo run data.h5ad --out outputs/run1 \
+  --panel reactome \
+  --cluster-key clusters \
+  --json
+```
+
+Useful flags:
+- `--mode labeling --labeling-time-key time` for metabolic-labeling assays (scEU-seq, scNT-seq, sci-fate).
+- `--batch-key sample` for technical replicate batches / pulse-chase conditions only.
+- `--transitions "Ductal->Ngn3 low EP" "Pre-endocrine->Beta"` to score net cross-boundary direction in both gene and program spaces.
+- `--n-unannotated 16` for sparse/focused GMTs (e.g., WikiPathways).
+- `--skip-preprocess` if `Mu`/`Ms` (or `Mn`/`Mt`), `varm["mask"]`, and `obsm["knn_indices"]` already exist.
+
+### Python API — Splicing mode (default)
+
+```python
+import pathvelo as pv
+
+# Keep raw copy if you will compare panels or shuffled controls
+raw_copy = adata.copy()
+
+pv.pp.preprocess(adata, "reactome", n_top_genes=2000)  # mutates adata in place
+print(pv.pp.program_summary(adata))
+
+model = pv.PathVelo(adata, seed=0)
+history = model.fit(epochs_vae=400, epochs_velocity=250, seed=0)
+model.annotate()
+model.fit_residual_programs("auto")  # strictly orthogonal (W_ann^T W_res = 0)
+pv.tl.pseudotime(adata, space="program")
+
+diag = model.diagnostics(cluster_key="clusters")
+diff = pv.tl.differential(adata, "clusters", key="velocity_gp")
+```
+
+### Python API — Metabolic-labeling mode (`new` / `total`)
+
+```python
+pv.pp.preprocess(adata, "reactome", mode="labeling", batch_key="Condition_Id")
+model = pv.PathVelo(
+    adata,
+    mode="labeling",
+    batch_key="Condition_Id",
+    labeling_time_key="time",
+    seed=0,
+)
+model.fit()
+model.annotate()
+pv.tl.pseudotime(adata, space="program")
+```
+
+### Gene attribution & counterfactual perturbation
+
+```python
+# Exact additive gene contributions to a program's velocity
+contrib = model.program_contributions("My Program", groupby="clusters", group="Beta")
+member_only = contrib[contrib["member"]]  # separate direct members from pinv deconvolution terms
+
+# In-silico downward-clamped program perturbation (associative, not causal)
+ko = model.perturb_programs(
+    "My Program", mode="clamp_low", groupby="clusters", group="Pre-endocrine"
+)
+ko.programs.head()
+```
+
+### Shuffled-mask control (recommended for every new dataset)
+
+```python
+pv.pp.shuffle_gene_programs(adata, seed=0)
+ctrl = pv.PathVelo(adata, mask_key="mask_shuffled", seed=0)
+ctrl.fit()
+# Compare validation reconstruction R^2 and trend_consistency against the real panel.
+```
+
+## 3. AnnData I/O contract
+
+| Stage | Slot | Key(s) | Meaning |
+| --- | --- | --- | --- |
+| Input (`splicing`) | `layers` | `unspliced`, `spliced` | Raw integer counts |
+| Input (`labeling`) | `layers` | `new`, `total` | Raw integer counts (`total = new + old`) |
+| `pp.preprocess` | `layers` | `Mu`, `Ms` (or `Mn`, `Mt`) | Shared-normalized, kNN-smoothed abundances |
+| `pp.preprocess` | `varm` / `uns` | `varm["mask"]`, `uns["terms"]` | Binary `n_vars × n_programs` mask and program names |
+| `pp.preprocess` | `obsm` / `obsp` | `obsm["knn_indices"]`, `obsm["X_pca"]`, `obsp["distances"]`, `obsp["connectivities"]` | Exact kNN graph (`knn_indices` excludes self) |
+| `model.annotate` | `layers` | `velocity`, `velocity_u`, `alpha`, `beta`, `gamma` | Gene spliced/unspliced velocities and kinetic rates |
+| `model.annotate` | `obsm` | `X_pathvelo`, `velocity_gp` | Program activities and program velocities |
+| `fit_residual_programs` | `obsm` / `varm` / `uns` | `X_pathvelo_residual`, `velocity_gp_residual`, `X_pathvelo_full`, `velocity_gp_full`, `varm["residual_loadings"]`, `uns["residual_programs"]` | Orthogonal de novo residual programs |
+| `tl.pseudotime` | `obs` / `uns` | `pathvelo_pseudotime`, `root_prob`, `terminal_prob`, `uns["pathvelo_pseudotime"]` | Helmholtz–Hodge pseudotime, root/terminal scores, `gradient_fraction`, `backflow_fraction`, `wrap_fraction` |
+| `velocity_uncertainty` | `obs` | `velocity_uncertainty` | Posterior directional cosine variance |
+
+## 4. Scientific guardrails (DO NOT violate)
+
+1. **Raw counts only.** Never run `scv.pp.normalize_per_cell`, `sc.pp.normalize_total`, or `log1p` on `unspliced`/`spliced` (or `new`/`total`) before `pv.pp.preprocess`. Separate per-layer normalization destroys cellular `u / (u + s)` shifts and can invert entire lineages.
+2. **Never pass developmental timepoints or biological stages as `batch_key`.** Use `batch_key` strictly for technical replicate batches (lanes, plates, donors, or pulse/chase conditions).
+3. **`pv.pp.preprocess` mutates `adata` in place and subsets `adata.var`.** Always `.copy()` first if comparing multiple gene-set panels.
+4. **Check `member` in `program_contributions()`.** Under the default primal pseudoinverse (`program_projection="pinv"`), overlapping non-member genes carry exact deconvolution weights (`member == False`, typically ~20–35% of `|contribution|`). Never report a `member == False` gene as a pathway member; report `member=True` genes separately or explicitly label deconvolution terms.
+5. **Do not trust one-way `score` or `gradient_fraction` alone.** Always read `net` in `cross_boundary_correctness`, `coherence_gene`/`coherence_program` (`in_cluster_coherence`), `backflow_fraction`, `wrap_fraction`, and compare against a cell-shuffled velocity null on potentially steady-state tissues (e.g., mature PBMCs).
+6. **Sparse/focused GMTs and sparse mature datasets.** Use `n_unannotated=16` with narrow GMTs (e.g., WikiPathways) so Regime 2 retains dynamic HVGs without distorting annotated programs. On sparse mature populations where default `min_shared_counts=20` leaves very few genes, lower `min_shared_counts` (e.g., `2`–`5`) and verify `r_auto` and null coherence.
+7. **Relative program scale.** `X_pathvelo` is roughly zero-centered (`0` is population mean, not biological "off"). Compare a program across cells/clusters rather than comparing raw magnitudes across different programs.
+8. **Perturbations are associative, not causal.** `perturb_programs(mode="clamp_low")` reflects manifold-learned covariation; inspect `result.after["velocity_gp"]` or `result.after["velocity_total"]` (since `alpha(z)` enters `du/dt`) and calibrate against single-program clamp controls.
+9. **Offline smoke tests.** Use `pv.datasets.simulate()` (splicing) or `pv.datasets.simulate_labeling()` (metabolic labeling) to verify pipelines in seconds without network access.
