@@ -202,8 +202,12 @@ environment lockfiles live in the companion repository
 ```bash
 git clone https://github.com/leonardogolinelli/PathVelo.git
 cd PathVelo
+
+# CPU-only laptops or Linux containers (avoids PyPI's ~3 GB CUDA wheel download):
+pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.1"
+
 pip install -e .              # core package (includes offline gene-set panels)
-pip install -e ".[examples]"  # + scVelo for the stream plots in the examples
+pip install -e ".[examples]"  # + scVelo to download example datasets (e.g. mouse pancreas)
 ```
 
 Or build a reproducible container image (CUDA or lightweight CPU):
@@ -264,6 +268,14 @@ model = pv.PathVelo(adata, mode="labeling", batch_key="Condition_Id", labeling_t
 model.fit()
 model.annotate()
 pv.tl.pseudotime(adata)
+
+# Or test offline on synthetic multi-pulse metabolic-labeling data:
+sim_lab = pv.datasets.simulate_labeling()
+lab_model = pv.PathVelo(
+    sim_lab, mode="labeling", batch_key="pulse_condition", labeling_time_key="labeling_time"
+)
+lab_model.fit(epochs_vae=50, epochs_velocity=50)
+lab_model.annotate()
 ```
 
 For interactive walkthroughs with rendered outputs and figures, start with the

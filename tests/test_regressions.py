@@ -429,3 +429,109 @@ def test_preprocess_sparse_dense_and_labeling_perturb_warning():
     m_lab.fit(epochs_vae=2, epochs_velocity=2)
     with pytest.warns(UserWarning, match="total RNA"):
         m_lab.perturb_genes(a_lab.var_names[0], unspliced=True, spliced=False)
+
+
+def test_user_audit_guardrails_raw_counts_unfitted_mismatches_and_ux():
+    """Verify log1p/negative raw-count warnings, unfitted guards, mismatch warnings, and UX."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+
+    rng = np.random.default_rng(9)
+    n_cells, n_genes = 100, 40
+    u_raw = rng.poisson(4, size=(n_cells, n_genes)).astype(np.float32) + 1.0
+    s_raw = rng.poisson(8, size=(n_cells, n_genes)).astype(np.float32) + 1.0
+    genes = [f"G{i}" for i in range(n_genes)]
+    gmt = {"P0": genes[:20], "P1": genes[20:]}
+
+    # 1. log1p-transformed layers trigger raw-count UserWarning and min_shared_counts hint
+    ad_log = ad.AnnData(
+        X=np.zeros((n_cells, n_genes), dtype=np.float32),
+        obs=pd.DataFrame({"batch": ["b0"] * 50 + ["b1"] * 50, "stage": ["A"] * 50 + ["B"] * 50}),
+        var=pd.DataFrame(index=genes),
+        layers={"unspliced": np.log1p(u_raw), "spliced": np.log1p(s_raw)},
+    )
+    with (
+        pytest.warns(UserWarning, match="does not look like raw integer counts"),
+        pytest.raises(ValueError, match="raw counts"),
+    ):
+        pv.pp.preprocess(ad_log, gmt, min_shared_counts=5000, n_neighbors=15, k=10)
+
+    # Negative (centered/scaled) values also trigger raw-count UserWarning
+    ad_neg = ad.AnnData(
+        X=np.zeros((n_cells, n_genes), dtype=np.float32),
+        var=pd.DataFrame(index=genes),
+        layers={"unspliced": u_raw - 5.0, "spliced": s_raw},
+    )
+    with (
+        pytest.warns(UserWarning, match="negative values"),
+        pytest.raises(ValueError),
+    ):
+        pv.pp.preprocess(ad_neg, gmt, min_shared_counts=5000, n_neighbors=15, k=10)
+
+    # 2. batch_key mismatch between pp.preprocess and PathVelo emits UserWarning
+    ad_ok = ad.AnnData(
+        X=np.zeros((n_cells, n_genes), dtype=np.float32),
+        obs=pd.DataFrame({"batch": ["b0"] * 50 + ["b1"] * 50, "stage": ["A"] * 50 + ["B"] * 50}),
+        var=pd.DataFrame(index=genes),
+        layers={"unspliced": u_raw, "spliced": s_raw},
+    )
+    pv.pp.preprocess(
+        ad_ok,
+        gmt,
+        batch_key="batch",
+        min_shared_counts=1,
+        min_genes_per_program=10,
+        n_neighbors=15,
+        k=10,
+    )
+    with pytest.warns(UserWarning, match="batch_key='batch'"):
+        unfitted = pv.PathVelo(ad_ok, batch_key=None, n_hidden=16, device="cpu")
+
+    # 3. Post-fit methods raise RuntimeError before fit()
+    for call in (
+        lambda: unfitted.annotate(),
+        lambda: unfitted.to_program_adata(),
+        lambda: unfitted.fit_residual_programs(1),
+        lambda: unfitted.program_contributions("P0"),
+        lambda: unfitted.perturb_genes(ad_ok.var_names[0]),
+        lambda: unfitted.perturb_programs("P0"),
+        lambda: unfitted.velocity_uncertainty(n_samples=4),
+        lambda: unfitted.diagnostics(),
+    ):
+        with pytest.raises(RuntimeError, match="not been fitted"):
+            call()
+
+    # Out-of-order plot/metric calls before annotate() hint to run model.annotate()
+    with pytest.raises(KeyError, match="annotate"):
+        pv.pl.phase_plane(ad_ok, ad_ok.var_names[0])
+    with pytest.raises(KeyError, match="pseudotime"):
+        pv.pl.program_trends(ad_ok, "P0")
+
+    # 4. After fit() and annotate(), unknown cluster names warn, differential(direction=...)
+    #    filters, and phase_plane accepts a sequence of genes.
+    model = pv.PathVelo(ad_ok, batch_key="batch", n_hidden=16, device="cpu")
+    model.fit(epochs_vae=2, epochs_velocity=2)
+    model.annotate()
+
+    with pytest.warns(UserWarning, match="not present in adata.obs"):
+        cb = pv.metrics.cross_boundary_correctness(ad_ok, "stage", [("A", "TYPO_CLUSTER")])
+    assert np.isnan(cb["net"].iloc[0])
+
+    with pytest.raises(KeyError, match="missing_obs"):
+        model.diagnostics(cluster_key="missing_obs")
+
+    diff_both = pv.tl.differential(ad_ok, "stage", key="velocity")
+    diff_up = pv.tl.differential(ad_ok, "stage", key="velocity", direction="up")
+    diff_down = pv.tl.differential(ad_ok, "stage", key="velocity", direction="down")
+    assert (diff_up["difference"] > 0).all()
+    assert (diff_down["difference"] < 0).all()
+    merged = diff_both[diff_both["difference"] > 0].reset_index(drop=True)
+    pd.testing.assert_frame_equal(diff_up, merged)
+    with pytest.raises(ValueError, match="direction"):
+        pv.tl.differential(ad_ok, "stage", direction="sideways")
+
+    axes_multi = pv.pl.phase_plane(ad_ok, list(ad_ok.var_names[:2]), color="stage")
+    assert len(axes_multi) == 2
+    with pytest.raises(KeyError, match="Unknown gene"):
+        pv.pl.phase_plane(ad_ok, "NO_SUCH_GENE")

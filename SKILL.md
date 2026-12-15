@@ -18,7 +18,7 @@ pathvelo inspect data.h5ad --json
 Check the JSON fields:
 - `detected_mode`: `"splicing"` (`unspliced`/`spliced`) or `"labeling"` (`new`/`total`) or `"preprocessed_*"`.
 - `raw_counts_check.looks_raw`: must be `true` before calling `pv.pp.preprocess`.
-- `panel_coverage`: compare `"reactome"` (default, CC0 1.0), `"hallmark"` (CC BY 4.0), and `"go_bp"` (CC BY 4.0). If `matched_gene_fraction < 0.25` (or using a small custom GMT), pass `n_unannotated=16`.
+- `panel_coverage`: compare `"reactome"` (default, CC0 1.0), `"hallmark"` (CC BY 4.0), and `"go_bp"` (CC BY 4.0). If `matched_expressed_gene_fraction < 0.25` (or using a small custom GMT), pass `n_unannotated=16`.
 - `obs_columns`: pick `--cluster-key` (cell types) and — **only if technical replicates exist** — `--batch-key`.
 
 ## 2. Standard workflows

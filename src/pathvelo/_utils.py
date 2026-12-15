@@ -22,7 +22,19 @@ def get_matrix(adata: AnnData, key: str) -> tuple[np.ndarray, list[str]]:
     if key in adata.obsm:
         x = np.asarray(adata.obsm[key], dtype=np.float64)
         return x, [str(i) for i in range(x.shape[1])]
-    raise KeyError(f"{key!r} is neither in adata.layers nor in adata.obsm.")
+    hint = ""
+    if key in ("velocity", "velocity_u", "X_pathvelo", "velocity_gp", "alpha", "beta", "gamma"):
+        hint = " Run model.annotate() first."
+    elif key in ("Mu", "Ms", "Mn", "Mt"):
+        hint = " Run pathvelo.pp.preprocess(adata) first."
+    elif key in (
+        "X_pathvelo_residual",
+        "velocity_gp_residual",
+        "X_pathvelo_full",
+        "velocity_gp_full",
+    ):
+        hint = " Run model.fit_residual_programs() first."
+    raise KeyError(f"{key!r} is neither in adata.layers nor in adata.obsm.{hint}")
 
 
 def feature_names(adata: AnnData, key: str, names_key: str = "terms") -> list[str]:

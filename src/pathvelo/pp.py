@@ -16,6 +16,7 @@ import warnings
 from collections.abc import Iterable, Mapping
 from importlib import resources
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -238,9 +239,15 @@ def filter_genes_in_programs(
     n_ann = _get_n_annotated(adata, mask_key, mask.shape[1])
     keep = mask.sum(axis=0) >= min_genes
     if not np.any(keep):
+        pre_meta = adata.uns.get("pathvelo_preprocess")
+        raw_hint = (
+            " (input count layers also appeared pre-normalized rather than raw integer counts)"
+            if isinstance(pre_meta, Mapping) and pre_meta.get("raw_looks_valid") is False
+            else ""
+        )
         raise ValueError(
             f"No gene program survived min_genes={min_genes} under mask_key={mask_key!r}; "
-            "relax min_genes or choose a broader gene-set collection."
+            f"relax min_genes or choose a broader gene-set collection{raw_hint}."
         )
     adata.uns[names_key] = [n for n, k in zip(adata.uns[names_key], keep, strict=True) if k]
     adata.varm[mask_key] = mask[:, keep]
@@ -517,6 +524,61 @@ def _scale_rows(matrix, factors: np.ndarray):
     return (np.asarray(matrix) * factors[:, None]).astype(np.float32)
 
 
+def _check_counts_raw(matrix: Any, max_rows: int = 500) -> dict[str, Any]:
+    """Inspect a count layer sample to determine if values look like raw integer counts."""
+    n_rows = min(int(matrix.shape[0]), max_rows)
+    sub = matrix[:n_rows]
+    data = sub.data if sp.issparse(sub) else np.asarray(sub).ravel()
+    if data.size == 0:
+        return {"looks_raw": False, "is_integer": False, "reason": "empty"}
+    sample = np.asarray(data, dtype=np.float64)
+    if not np.all(np.isfinite(sample)):
+        return {"looks_raw": False, "is_integer": False, "reason": "contains NaN or Inf"}
+    min_val = float(np.min(sample))
+    max_val = float(np.max(sample))
+    row_sums = np.asarray(sub.sum(axis=1)).ravel().astype(np.float64)
+    pos_sums = row_sums[row_sums > 0]
+    row_sum_cv = float(pos_sums.std() / max(pos_sums.mean(), 1e-12)) if pos_sums.size > 1 else None
+    if min_val < -1e-6:
+        return {
+            "looks_raw": False,
+            "is_integer": False,
+            "min_value": min_val,
+            "max_value": max_val,
+            "row_sum_cv": row_sum_cv,
+            "reason": "contains negative values (appears centered or scaled)",
+        }
+    if max_val <= 0.0:
+        return {
+            "looks_raw": False,
+            "is_integer": True,
+            "max_value": max_val,
+            "row_sum_cv": row_sum_cv,
+            "reason": "all zeros",
+        }
+    is_int = bool(np.all(np.abs(sample - np.rint(sample)) <= 1e-3))
+    if is_int:
+        return {
+            "looks_raw": True,
+            "is_integer": True,
+            "max_value": max_val,
+            "row_sum_cv": row_sum_cv,
+        }
+    if row_sum_cv is not None and row_sum_cv < 1e-2:
+        reason = "non-integer with near-constant library sizes (already library-size normalized)"
+    elif max_val <= 25.0:
+        reason = "non-integer with small range (appears log-transformed or normalized)"
+    else:
+        reason = "non-integer counts"
+    return {
+        "looks_raw": False,
+        "is_integer": False,
+        "max_value": max_val,
+        "row_sum_cv": row_sum_cv,
+        "reason": reason,
+    }
+
+
 def splicing_signal_quality(
     adata: AnnData,
     *,
@@ -713,20 +775,25 @@ def preprocess(
     if batch_key is not None and batch_key not in adata.obs:
         raise KeyError(f"adata.obs[{batch_key!r}] not found.")
 
-    # Warn if input count layers appear already library-size normalized or log-transformed.
-    s_raw = adata.layers[second_layer]
-    s_data = s_raw.data if sp.issparse(s_raw) else np.asarray(s_raw).ravel()
-    if s_data.size > 0 and np.any(np.abs(s_data - np.rint(s_data)) > 1e-3):
-        row_sums = np.asarray(s_raw.sum(axis=1)).ravel().astype(np.float64)
-        pos_sums = row_sums[row_sums > 0]
-        if pos_sums.size > 1 and float(pos_sums.std() / max(pos_sums.mean(), 1e-12)) < 1e-2:
+    # Warn if input count layers appear already library-size normalized, log-transformed, or scaled.
+    raw_checks = {
+        layer: _check_counts_raw(adata.layers[layer]) for layer in (first_layer, second_layer)
+    }
+    raw_looks_valid = all(chk["looks_raw"] for chk in raw_checks.values())
+    for layer, chk in raw_checks.items():
+        if not chk["looks_raw"] and chk.get("reason") not in ("empty", "all zeros"):
             warnings.warn(
-                f"adata.layers[{second_layer!r}] appears already normalized (non-integer values "
-                "with near-constant row sums); pass raw counts so shared (u+s) normalization "
-                "preserves cellular intron/new-RNA fraction.",
+                f"adata.layers[{layer!r}] does not look like raw integer counts "
+                f"({chk.get('reason', 'non-integer')}); pass raw counts so shared "
+                "normalization preserves cellular intron/new-RNA fractions.",
                 UserWarning,
                 stacklevel=2,
             )
+    adata.uns["pathvelo_preprocess"] = {
+        "mode": str(mode),
+        "batch_key": batch_key,
+        "raw_looks_valid": bool(raw_looks_valid),
+    }
 
     if mode == "splicing":
         # The encoder sees total expression (u + s), so gene selection is done on u + s.
@@ -759,6 +826,17 @@ def preprocess(
         )
         >= min_shared_counts
     )
+    if adata.n_vars == 0:
+        hint = (
+            " Input layers did not look like raw integer counts; pass unnormalized raw counts."
+            if not raw_looks_valid
+            else ""
+        )
+        raise ValueError(
+            f"No genes survived min_shared_counts={min_shared_counts} across "
+            f"({first_layer!r}, {second_layer!r}); lower min_shared_counts or check gene symbols."
+            f"{hint}"
+        )
 
     for key, size in library_size.items():
         factors = np.median(size) / np.where(size > 0, size, 1.0)
@@ -782,8 +860,14 @@ def preprocess(
         mask = np.asarray(adata.varm["mask"], dtype=np.int8)
         keep = mask.sum(axis=0) >= min_genes_per_program
         if not np.any(keep):
+            hint = (
+                " (input count layers also appeared pre-normalized rather than raw integer counts)"
+                if not raw_looks_valid
+                else ""
+            )
             raise ValueError(
-                "No annotated program remained after HVG selection; relax min_genes_per_program."
+                "No annotated program remained after HVG selection; "
+                f"relax min_genes_per_program{hint}."
             )
         adata.uns["terms"] = [n for n, k_ in zip(adata.uns["terms"], keep, strict=True) if k_]
         adata.varm["mask"] = mask[:, keep]

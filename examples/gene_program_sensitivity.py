@@ -10,11 +10,10 @@ membership). It then reports
 * how well the gene-level velocities of all runs agree with each other.
 
     pip install -e ".[examples]"
-    python examples/gene_program_sensitivity.py \\
-        --libraries MSigDB_Hallmark_2020 Reactome_Pathways_2024 GO_Biological_Process_2025
+    python examples/gene_program_sensitivity.py --panels reactome hallmark go_bp
 
-Use ``pathvelo.pp.list_enrichr_libraries()`` to see the available libraries, or
-pass your own files with ``--gmt``.
+You can also pass local GMT files with ``--gmt`` or download Enrichr libraries
+online with ``--libraries`` (see ``pathvelo.pp.list_enrichr_libraries()``).
 """
 
 from __future__ import annotations
@@ -70,7 +69,16 @@ def train_and_score(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--libraries", nargs="*", default=[], help="Enrichr library names")
+    parser.add_argument(
+        "--panels",
+        nargs="*",
+        default=[],
+        help=(
+            "Built-in offline panels ('reactome', 'hallmark', 'go_bp'); "
+            "defaults to all three if no collection is specified."
+        ),
+    )
+    parser.add_argument("--libraries", nargs="*", default=[], help="Enrichr library names (online)")
     parser.add_argument("--gmt", nargs="*", type=Path, default=[], help="local GMT files")
     parser.add_argument("--out", type=Path, default=Path("outputs/gene_program_sensitivity"))
     parser.add_argument("--max-program-overlap", type=float, default=None)
@@ -80,13 +88,19 @@ def main() -> None:
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
-    collections = {path.stem: path for path in args.gmt}
+    collections: dict[str, str | Path] = {}
+    panels = args.panels or (
+        list(pv.pp.list_builtin_gene_sets()) if not (args.gmt or args.libraries) else []
+    )
+    for panel_name in panels:
+        collections[panel_name] = panel_name
+    for path in args.gmt:
+        collections[path.stem] = path
     for name in args.libraries:
-        collections[name] = args.out / f"{name}.gmt"
-        if not collections[name].exists():
-            pv.pp.download_enrichr_library(name, collections[name])
-    if not collections:
-        parser.error("give at least one collection with --libraries or --gmt")
+        gmt_path = args.out / f"{name}.gmt"
+        if not gmt_path.exists():
+            pv.pp.download_enrichr_library(name, gmt_path)
+        collections[name] = gmt_path
 
     raw = scv.datasets.pancreas()
     rows, velocities = [], {}

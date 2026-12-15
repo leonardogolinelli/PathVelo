@@ -315,6 +315,8 @@ class PathVelo:
             raise ValueError(f"program_projection must be one of {_PROGRAM_PROJECTIONS}.")
         if degradation not in ("gene", "cell"):
             raise ValueError("degradation must be 'gene' or 'cell'.")
+        if cluster_key is not None and cluster_key not in adata.obs:
+            raise KeyError(f"adata.obs[{cluster_key!r}] not found.")
         if batch_key is not None and batch_key not in adata.obs:
             raise KeyError(f"adata.obs[{batch_key!r}] not found.")
         if labeling_time_key is not None:
@@ -329,13 +331,39 @@ class PathVelo:
             spliced_layer = "Ms" if mode == "splicing" else "Mt"
         for layer in (unspliced_layer, spliced_layer):
             if layer not in adata.layers:
-                raise KeyError(f"adata.layers[{layer!r}] not found.")
+                raise KeyError(
+                    f"adata.layers[{layer!r}] not found; run pathvelo.pp.preprocess(adata) first."
+                )
         if mask_key not in adata.varm:
             raise KeyError(
-                f"adata.varm[{mask_key!r}] not found; see pathvelo.pp.add_gene_programs."
+                f"adata.varm[{mask_key!r}] not found; run pathvelo.pp.preprocess(adata) or "
+                "pathvelo.pp.add_gene_programs(adata, ...) first."
             )
         if neighbors_key not in adata.obsm:
-            raise KeyError(f"adata.obsm[{neighbors_key!r}] not found; see pathvelo.pp.knn_indices.")
+            raise KeyError(
+                f"adata.obsm[{neighbors_key!r}] not found; run pathvelo.pp.preprocess(adata) or "
+                "pathvelo.pp.knn_indices(adata) first."
+            )
+
+        pre_meta = adata.uns.get("pathvelo_preprocess")
+        if _saved_program_names is None and isinstance(pre_meta, dict):
+            pre_mode = pre_meta.get("mode")
+            if pre_mode is not None and str(pre_mode) != str(mode):
+                warnings.warn(
+                    f"adata was preprocessed with mode={pre_mode!r}, but PathVelo was initialized "
+                    f"with mode={mode!r}.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            if "batch_key" in pre_meta and pre_meta.get("batch_key") != batch_key:
+                warnings.warn(
+                    f"adata was preprocessed with batch_key={pre_meta.get('batch_key')!r}, but "
+                    f"PathVelo was initialized with batch_key={batch_key!r}; pass the same "
+                    "batch_key to preprocess() and PathVelo() so neighbor smoothing and splicing "
+                    "calibration match.",
+                    UserWarning,
+                    stacklevel=2,
+                )
 
         mask = to_dense(adata.varm[mask_key], dtype=np.float32)
         if not np.isin(mask, (0, 1)).all():
@@ -447,6 +475,8 @@ class PathVelo:
         self.history = pd.DataFrame()
         self.residual_: dict[str, object] | None = None
         self._mask_hash: str = _mask_sha256(mask)
+        self._is_fitted: bool = False
+        self._init_fp: str = self._weights_fingerprint()
 
     @property
     def gene_scale(self) -> np.ndarray:
@@ -627,6 +657,7 @@ class PathVelo:
             verbose=verbose,
         )
         self.history = pd.concat([self.history, history], ignore_index=True)
+        self._is_fitted = True
         return history
 
     # ------------------------------------------------------------ inference
@@ -697,6 +728,7 @@ class PathVelo:
         activities) and ``obsm['velocity_gp']`` (program velocities).
         ``n_samples`` and ``seed`` have the same meaning as in :meth:`get_outputs`.
         """
+        self._check_fitted()
         adata = self.adata if adata is None else adata
         out = self.get_outputs(adata, n_samples=n_samples, seed=seed)
         for key in ("velocity", "velocity_u", "alpha", "beta", "gamma"):
@@ -725,6 +757,7 @@ class PathVelo:
         ``Convex1S`` (:meth:`program_weights` shows the sign and magnitude of
         each gene).
         """
+        self._check_fitted()
         adata = self.adata if adata is None else adata
         out = self.get_outputs(adata, n_samples=n_samples, seed=seed)
         programs = AnnData(
@@ -826,6 +859,7 @@ class PathVelo:
         ``r2_before``, ``r2_after``, ``max_orth_err``, ``variance_explained``,
         ``velocity_coherence``, ``n_residual`` and ``sigma_null``.
         """
+        self._check_fitted()
         if isinstance(n_residual, str):
             if n_residual != "auto":
                 raise ValueError("n_residual must be a non-negative integer or 'auto'.")
@@ -1349,6 +1383,7 @@ class PathVelo:
         ``program`` in the mask) and ``share`` of the summed absolute
         contributions, largest first.
         """
+        self._check_fitted()
         cells = self._select_cells(groupby, group)
         column = positions(self.program_names, program, "programs")[0]
         out = self._run(cells)
@@ -1409,6 +1444,7 @@ class PathVelo:
         perturbed abundances pass through the whole model, so the effect
         reaches other genes via the latent gene-program state.
         """
+        self._check_fitted()
         cells = self._select_cells(groupby, group)
         columns = positions(self.var_names, genes, "genes")
         if self.module.mode == "labeling" and unspliced and not spliced:
@@ -1475,6 +1511,7 @@ class PathVelo:
         ``result.after['velocity_total']`` (``du/dt + ds/dt``) when evaluating
         transcription-factor or pathway knock-outs.
         """
+        self._check_fitted()
         resolved_mode = mode if mode is not None else ("clamp_low" if value is None else "set")
         if resolved_mode not in ("clamp_low", "clamp_high", "set", "shift"):
             raise ValueError("mode must be 'clamp_low', 'clamp_high', 'set', or 'shift'.")
@@ -1532,6 +1569,7 @@ class PathVelo:
         direction with their mean, following the intrinsic uncertainty of
         veloVI (Gayoso et al., 2024).
         """
+        self._check_fitted()
         if space not in ("gene", "program"):
             raise ValueError("space must be 'gene' or 'program'.")
         output = "velocity" if space == "gene" else "velocity_gp"
@@ -1579,6 +1617,11 @@ class PathVelo:
         """
         from . import metrics
 
+        self._check_fitted()
+        if transitions is not None and cluster_key is None:
+            raise ValueError("transitions requires cluster_key.")
+        if cluster_key is not None and cluster_key not in self.adata.obs:
+            raise KeyError(f"adata.obs[{cluster_key!r}] not found.")
         out = self.get_outputs()
         u, s, _ = self._arrays(self.adata)
         total = u + s if self.module.mode == "splicing" else s
@@ -1782,6 +1825,7 @@ class PathVelo:
             if unknown:
                 raise ValueError(f"Clusters not seen when the checkpoint was saved: {unknown}")
         model.module.load_state_dict(state)
+        model._is_fitted = True
         model.history = pd.DataFrame(checkpoint["history"])
         if (res_payload := checkpoint.get("residual")) is not None:
             model.residual_ = {
@@ -1802,6 +1846,10 @@ class PathVelo:
         if self.module.mode == "splicing":
             return "unspliced", "spliced"
         return "new", "total"
+
+    def _check_fitted(self) -> None:
+        if not self._is_fitted and self._weights_fingerprint() == self._init_fp:
+            raise RuntimeError("Model has not been fitted yet; call model.fit() first.")
 
     def _weights_fingerprint(self) -> str:
         h = hashlib.sha256()

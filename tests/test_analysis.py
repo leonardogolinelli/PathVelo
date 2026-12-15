@@ -607,13 +607,14 @@ def test_metabolic_labeling_mode_end_to_end(tmp_path):
     """Metabolic-labelling mode trains on Mn/Mt without double-counting, fits pulse ODE,
     recovers velocity direction, preserves exact program contributions, and round-trips save/load.
     """
-    import anndata as ad
     from scipy.stats import spearmanr
 
     sim = pv.datasets.simulate_labeling(n_cells=320, n_genes=60, n_programs=4, noise=0.01, seed=1)
+    assert "pulse_condition" in sim.obs
     model = pv.PathVelo(
         sim,
         mode="labeling",
+        batch_key="pulse_condition",
         labeling_time_key="labeling_time",
         n_hidden=32,
         device="cpu",
@@ -649,21 +650,15 @@ def test_metabolic_labeling_mode_end_to_end(tmp_path):
     assert np.allclose(loaded.get_outputs()["velocity"], v_pred, atol=1e-5)
 
     # Also test raw-count labeling preprocessing pipeline (`new`/`total` -> `Mn`/`Mt`)
-    rng = np.random.default_rng(2)
-    raw = ad.AnnData(
-        X=np.zeros(sim.shape, dtype=np.float32),
-        obs=sim.obs.copy(),
-        var=sim.var.copy(),
-        layers={
-            "new": sp.csr_matrix(rng.poisson(12 * sim.layers["Mn"]).astype(np.float32)),
-            "total": sp.csr_matrix(rng.poisson(12 * sim.layers["Mt"]).astype(np.float32)),
-        },
+    raw = pv.datasets.simulate_labeling(
+        n_cells=180, n_genes=60, n_programs=4, raw_counts=True, seed=2
     )
-    gene_sets = {f"set_{p}": list(sim.var_names[sim.varm["mask"][:, p] == 1]) for p in range(4)}
+    gene_sets = {f"set_{p}": list(raw.var_names[raw.varm["mask"][:, p] == 1]) for p in range(4)}
     pv.pp.preprocess(
         raw,
         gene_sets,
         mode="labeling",
+        batch_key="pulse_condition",
         n_top_genes=60,
         min_shared_counts=1,
         min_genes_per_program=8,
@@ -672,7 +667,14 @@ def test_metabolic_labeling_mode_end_to_end(tmp_path):
         k=10,
     )
     assert "Mn" in raw.layers and "Mt" in raw.layers
-    m2 = pv.PathVelo(raw, mode="labeling", n_hidden=16, device="cpu")
+    m2 = pv.PathVelo(
+        raw,
+        mode="labeling",
+        batch_key="pulse_condition",
+        labeling_time_key="labeling_time",
+        n_hidden=16,
+        device="cpu",
+    )
     m2.fit(epochs_vae=3, epochs_velocity=3)
     assert np.isfinite(m2.get_outputs()["velocity"]).all()
 

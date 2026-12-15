@@ -28,39 +28,25 @@ def loss_curves(history: pd.DataFrame) -> np.ndarray:
     return axes[0]
 
 
-def phase_plane(
+def _draw_single_phase_plane(
+    ax: Axes,
     adata: AnnData,
     gene: str,
     *,
-    color: str | None = None,
-    arrow_scale: float = 0.1,
-    max_arrows: int = 400,
-    unspliced_layer: str = "Mu",
-    spliced_layer: str = "Ms",
-    seed: int = 0,
-    ax: Axes | None = None,
+    color: str | None,
+    arrow_scale: float,
+    max_arrows: int,
+    unspliced_layer: str,
+    spliced_layer: str,
+    seed: int,
+    show_legend: bool = True,
 ) -> Axes:
-    """Spliced-versus-unspliced portrait of one gene with its predicted velocity.
-
-    Arrows show ``(velocity, velocity_u)`` for a random subset of cells, with the
-    two components scaled by their own maximum so that direction is readable.
-    Requires :meth:`pathvelo.PathVelo.annotate` to have been run.
-
-    Parameters
-    ----------
-    color
-        Categorical column of ``adata.obs`` to colour cells by.
-    arrow_scale
-        Length of the longest arrow as a fraction of the axis range.
-    """
     j = adata.var_names.get_loc(gene)
     s = get_matrix(adata, spliced_layer)[0][:, j]
     u = get_matrix(adata, unspliced_layer)[0][:, j]
-    vs = adata.layers["velocity"][:, j]
-    vu = adata.layers["velocity_u"][:, j]
+    vs = get_matrix(adata, "velocity")[0][:, j]
+    vu = get_matrix(adata, "velocity_u")[0][:, j]
 
-    if ax is None:
-        _, ax = plt.subplots(figsize=(4.5, 4))
     if color is None:
         ax.scatter(s, u, s=6, color="0.6", linewidths=0)
     else:
@@ -68,7 +54,8 @@ def phase_plane(
         for code, name in enumerate(groups.cat.categories):
             members = groups.cat.codes.to_numpy() == code
             ax.scatter(s[members], u[members], s=6, linewidths=0, label=name)
-        ax.legend(frameon=False, fontsize=7, markerscale=2)
+        if show_legend:
+            ax.legend(frameon=False, fontsize=7, markerscale=2)
 
     shown = np.random.default_rng(seed).permutation(adata.n_obs)[:max_arrows]
     scale_s = arrow_scale * np.ptp(s) / max(np.abs(vs).max(), 1e-12)
@@ -87,6 +74,84 @@ def phase_plane(
     )
     ax.set(title=gene, xlabel="spliced", ylabel="unspliced")
     return ax
+
+
+def phase_plane(
+    adata: AnnData,
+    gene: str | Sequence[str],
+    *,
+    color: str | None = None,
+    arrow_scale: float = 0.1,
+    max_arrows: int = 400,
+    unspliced_layer: str = "Mu",
+    spliced_layer: str = "Ms",
+    seed: int = 0,
+    ax: Axes | None = None,
+) -> Axes | np.ndarray:
+    """Spliced-versus-unspliced portrait of one or more genes with predicted velocity.
+
+    Arrows show ``(velocity, velocity_u)`` for a random subset of cells, with the
+    two components scaled by their own maximum so that direction is readable.
+    Requires :meth:`pathvelo.PathVelo.annotate` to have been run.
+
+    Parameters
+    ----------
+    gene
+        Single gene name (returns a single :class:`matplotlib.axes.Axes`) or a
+        sequence of gene names (returns a 1-D array of ``Axes``).
+    color
+        Categorical column of ``adata.obs`` to colour cells by.
+    arrow_scale
+        Length of the longest arrow as a fraction of the axis range.
+    """
+    if color is not None and color not in adata.obs:
+        raise KeyError(f"adata.obs[{color!r}] not found.")
+    for req_layer in ("velocity", "velocity_u"):
+        if req_layer not in adata.layers:
+            raise KeyError(f"adata.layers[{req_layer!r}] not found. Run model.annotate() first.")
+
+    if isinstance(gene, str):
+        if gene not in adata.var_names:
+            raise KeyError(f"Unknown gene: {gene!r}")
+        if ax is None:
+            _, ax = plt.subplots(figsize=(4.5, 4))
+        return _draw_single_phase_plane(
+            ax,
+            adata,
+            gene,
+            color=color,
+            arrow_scale=arrow_scale,
+            max_arrows=max_arrows,
+            unspliced_layer=unspliced_layer,
+            spliced_layer=spliced_layer,
+            seed=seed,
+            show_legend=True,
+        )
+
+    genes = list(gene)
+    if not genes:
+        raise ValueError("gene sequence must not be empty.")
+    if missing := [g for g in genes if g not in adata.var_names]:
+        raise KeyError(f"Unknown genes: {missing}")
+    if ax is not None:
+        raise ValueError("ax cannot be passed when plotting multiple genes.")
+
+    fig, axes = plt.subplots(1, len(genes), figsize=(4.2 * len(genes), 3.8), squeeze=False)
+    for idx, g_name in enumerate(genes):
+        _draw_single_phase_plane(
+            axes[0, idx],
+            adata,
+            g_name,
+            color=color,
+            arrow_scale=arrow_scale,
+            max_arrows=max_arrows,
+            unspliced_layer=unspliced_layer,
+            spliced_layer=spliced_layer,
+            seed=seed,
+            show_legend=(idx == len(genes) - 1),
+        )
+    fig.tight_layout()
+    return axes[0]
 
 
 def program_trends(
@@ -126,6 +191,13 @@ def program_trends(
     -------
     Array of axes with shape ``(2, n_programs)``.
     """
+    if time_key not in adata.obs:
+        hint = (
+            "; run pathvelo.tl.pseudotime(adata) first or pass time_key=..."
+            if time_key == "pathvelo_pseudotime"
+            else ""
+        )
+        raise KeyError(f"adata.obs[{time_key!r}] not found{hint}.")
     programs = [programs] if isinstance(programs, str) else list(programs)
     names = feature_names(adata, activity)
     if missing := [p for p in programs if p not in names]:

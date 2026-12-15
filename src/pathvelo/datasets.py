@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import scipy.sparse as sp
 from anndata import AnnData
 from scipy.spatial import cKDTree
 
@@ -105,6 +106,7 @@ def simulate_labeling(
     capture_efficiency: float = 0.6,
     k: int = 20,
     noise: float = 0.02,
+    raw_counts: bool = False,
     seed: int = 0,
 ) -> AnnData:
     """Simulate cells along a trajectory with metabolic pulse-labelling kinetics.
@@ -117,14 +119,21 @@ def simulate_labeling(
         n(t_L) = c_g\\,\\frac{\\alpha(t)}{\\gamma}\\,(1 - e^{-\\gamma t_L}).
 
     Returns an :class:`anndata.AnnData` ready for
-    ``PathVelo(adata, mode='labeling', labeling_time_key='labeling_time')``
+    ``PathVelo(adata, mode='labeling', batch_key='pulse_condition',
+    labeling_time_key='labeling_time')``
     with ``layers['Mn']`` (new RNA), ``layers['Mt']`` (total RNA),
-    ``obs['labeling_time']``, ``obs['time']``, ``obs['stage']`` and
-    ``layers['true_velocity']``.
+    ``obs['labeling_time']``, ``obs['pulse_condition']`` (categorical pulse-duration
+    batch label, with ``knn_indices`` computed strictly within each pulse duration),
+    ``obs['time']``, ``obs['stage']`` and ``layers['true_velocity']``.
+
+    When ``raw_counts=True``, also populates integer Poisson ``layers['new']`` and
+    ``layers['total']`` (with ``new <= total``) for testing
+    ``pathvelo.pp.preprocess(adata, ..., mode='labeling', batch_key='pulse_condition')``.
     """
     rng = np.random.default_rng(seed)
     time = np.sort(rng.uniform(0, 10, n_cells))
-    t_lab = rng.choice(np.asarray(pulse_times, dtype=float), size=n_cells)
+    pulse_arr = np.asarray(pulse_times, dtype=float)
+    t_lab = rng.choice(pulse_arr, size=n_cells)
 
     program_of_gene = np.arange(n_genes) % n_programs
     onset = np.linspace(0.5, 7.5, n_programs)[program_of_gene] + rng.normal(0, 0.2, n_genes)
@@ -161,22 +170,59 @@ def simulate_labeling(
     stage = pd.Categorical.from_codes(
         np.minimum((time / 2.5).astype(int), 3), categories=["early", "mid", "late", "end"]
     )
+    uniq_pulses = sorted({float(x) for x in pulse_arr})
+    pulse_condition = pd.Categorical(
+        [f"pulse_{t:g}h" for t in t_lab],
+        categories=[f"pulse_{t:g}h" for t in uniq_pulses],
+    )
+    layers: dict[str, object] = {
+        "Mn": n_noisy.astype(np.float32),
+        "Mt": r_noisy.astype(np.float32),
+        "true_velocity": true_velocity.astype(np.float32),
+        "true_alpha": alpha_cell.astype(np.float32),
+    }
+    if raw_counts:
+        old_mean = np.clip(r - new_rna, 0.0, None)
+        new_cnt = rng.poisson(12.0 * np.clip(new_rna, 0.0, None)).astype(np.float32)
+        old_cnt = rng.poisson(12.0 * old_mean).astype(np.float32)
+        layers["new"] = sp.csr_matrix(new_cnt)
+        layers["total"] = sp.csr_matrix(new_cnt + old_cnt)
+
     adata = AnnData(
         X=r_noisy.astype(np.float32),
         obs=pd.DataFrame(
-            {"time": time, "stage": stage, "labeling_time": t_lab.astype(np.float32)},
+            {
+                "time": time,
+                "stage": stage,
+                "labeling_time": t_lab.astype(np.float32),
+                "pulse_condition": pulse_condition,
+            },
             index=[f"cell_{i}" for i in range(n_cells)],
         ),
         var=pd.DataFrame(index=[f"gene_{j}" for j in range(n_genes)]),
-        layers={
-            "Mn": n_noisy.astype(np.float32),
-            "Mt": r_noisy.astype(np.float32),
-            "true_velocity": true_velocity.astype(np.float32),
-            "true_alpha": alpha_cell.astype(np.float32),
-        },
+        layers=layers,
     )
     adata.varm["mask"] = mask
     adata.uns["terms"] = [f"program_{p}" for p in range(n_programs)]
-    _, neighbors = cKDTree(adata.X).query(adata.X, k=k + 1)
-    adata.obsm["knn_indices"] = neighbors[:, 1:].astype(np.int64)
+
+    # Build neighbour indices strictly within each pulse duration so pulse lengths do not mix.
+    knn = np.empty((n_cells, k), dtype=np.int64)
+    cond_arr = np.asarray(pulse_condition)
+    for cond in pulse_condition.categories:
+        idx = np.flatnonzero(cond_arr == cond)
+        if len(idx) == 0:
+            continue
+        if len(idx) == 1:
+            knn[idx[0]] = idx[0]
+            continue
+        k_query = min(k + 1, len(idx))
+        _, loc_nb = cKDTree(adata.X[idx]).query(adata.X[idx], k=k_query)
+        loc_nb = np.atleast_2d(loc_nb)
+        for row_pos, cell_i in enumerate(idx):
+            others = idx[loc_nb[row_pos][loc_nb[row_pos] != row_pos]][:k]
+            if len(others) < k:
+                pad = np.full(k - len(others), cell_i, dtype=np.int64)
+                others = np.concatenate([others, pad])
+            knn[cell_i] = others
+    adata.obsm["knn_indices"] = knn
     return adata

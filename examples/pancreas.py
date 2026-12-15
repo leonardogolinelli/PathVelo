@@ -82,14 +82,17 @@ def main() -> None:
         print(scores.to_string(index=False))
 
     # ------------------------- native root/terminal states & Hodge pseudotime
-    sc.tl.umap(adata)
+    sc.pp.neighbors(adata, use_rep="X_pathvelo", key_added="umap_neighbors")
+    sc.tl.umap(adata, neighbors_key="umap_neighbors")
     pt_df = pv.tl.pseudotime(adata, space="program")
     pt_df.to_csv(args.out / "pseudotime.csv")
 
     differential = pv.tl.differential(adata, "clusters", key="velocity_gp")
     differential.to_csv(args.out / "differential_program_velocity.csv", index=False)
 
-    top = differential.query("group == 'Beta'")["feature"].head(4).tolist()
+    top = differential.query("group == 'Beta' and difference > 0")["feature"].head(4).tolist()
+    if not top:
+        top = differential.query("group == 'Beta'")["feature"].head(4).tolist()
     pv.pl.program_trends(adata, top, time_key="pathvelo_pseudotime")
     plt.savefig(args.out / "program_trends_beta.png", dpi=150)
     pv.metrics.trend_consistency(adata, "pathvelo_pseudotime").to_csv(

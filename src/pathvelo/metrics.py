@@ -6,6 +6,7 @@ the velocities live in (genes or gene programs), not in a 2-D embedding.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Sequence
 
 import numpy as np
@@ -67,10 +68,28 @@ def cross_boundary_correctness(
     One row per transition with ``score``, ``reverse``, ``net`` and the number
     of boundary cells on the source side.
     """
+    if cluster_key not in adata.obs:
+        raise KeyError(f"adata.obs[{cluster_key!r}] not found.")
+    if neighbors_key not in adata.obsm:
+        raise KeyError(
+            f"adata.obsm[{neighbors_key!r}] not found; run pathvelo.pp.preprocess(adata) "
+            "or pathvelo.pp.knn_indices(adata) first."
+        )
     x, _ = get_matrix(adata, state)
     v, _ = get_matrix(adata, velocity)
     neighbors = np.asarray(adata.obsm[neighbors_key])
     labels = adata.obs[cluster_key].astype(str).to_numpy()
+    known_labels = set(labels)
+    unknown_labels = sorted(
+        {str(lbl) for src, dst in transitions for lbl in (src, dst) if str(lbl) not in known_labels}
+    )
+    if unknown_labels:
+        warnings.warn(
+            f"Transitions reference cluster labels not present in adata.obs[{cluster_key!r}]: "
+            f"{unknown_labels}",
+            UserWarning,
+            stacklevel=2,
+        )
 
     def one_way(source: str, target: str) -> tuple[float, int]:
         scores = []
@@ -105,6 +124,13 @@ def in_cluster_coherence(
     neighbors_key: str = "knn_indices",
 ) -> pd.Series:
     """Mean cosine similarity between a cell's velocity and that of same-cluster neighbours."""
+    if cluster_key not in adata.obs:
+        raise KeyError(f"adata.obs[{cluster_key!r}] not found.")
+    if neighbors_key not in adata.obsm:
+        raise KeyError(
+            f"adata.obsm[{neighbors_key!r}] not found; run pathvelo.pp.preprocess(adata) "
+            "or pathvelo.pp.knn_indices(adata) first."
+        )
     v, _ = get_matrix(adata, velocity)
     neighbors = np.asarray(adata.obsm[neighbors_key])
     labels = adata.obs[cluster_key].astype(str).to_numpy()

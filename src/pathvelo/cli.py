@@ -13,7 +13,6 @@ from typing import Any
 import anndata as ad
 import numpy as np
 import pandas as pd
-import scipy.sparse as sp
 
 from . import __version__, metrics, pp, tl
 from . import model as pv_model
@@ -23,6 +22,17 @@ _PANEL_LICENSES: dict[str, str] = {
     "hallmark": "CC BY 4.0",
     "go_bp": "CC BY 4.0",
 }
+_CLUSTER_KEY_CANDIDATES: tuple[str, ...] = (
+    "clusters",
+    "cell_type",
+    "celltype",
+    "cell_types",
+    "cell_anno",
+    "annotation",
+    "stage",
+    "leiden",
+    "louvain",
+)
 
 
 def _json_clean(obj: Any) -> Any:
@@ -49,47 +59,23 @@ def _json_clean(obj: Any) -> Any:
     return obj
 
 
-def _check_counts_raw(matrix: Any, max_rows: int = 500) -> dict[str, Any]:
-    """Inspect a count layer sample to determine if values look like raw integer counts."""
-    n_rows = min(int(matrix.shape[0]), max_rows)
-    sub = matrix[:n_rows]
-    data = sub.data if sp.issparse(sub) else np.asarray(sub).ravel()
-    if data.size == 0:
-        return {"looks_raw": False, "is_integer": False, "reason": "empty"}
-    sample = np.asarray(data, dtype=np.float64)
-    is_int = bool(np.all(np.abs(sample - np.rint(sample)) <= 1e-3))
-    max_val = float(np.max(sample))
-    row_sums = np.asarray(sub.sum(axis=1)).ravel().astype(np.float64)
-    pos_sums = row_sums[row_sums > 0]
-    row_sum_cv = float(pos_sums.std() / max(pos_sums.mean(), 1e-12)) if pos_sums.size > 1 else None
-    if is_int:
-        return {
-            "looks_raw": True,
-            "is_integer": True,
-            "max_value": max_val,
-            "row_sum_cv": row_sum_cv,
-        }
-    if row_sum_cv is not None and row_sum_cv < 1e-2:
-        reason = "non-integer with near-constant library sizes (already library-size normalized)"
-    elif max_val <= 20.0:
-        reason = "non-integer with small range (appears log-transformed or normalized)"
-    else:
-        reason = "non-integer counts"
-    return {
-        "looks_raw": False,
-        "is_integer": False,
-        "max_value": max_val,
-        "row_sum_cv": row_sum_cv,
-        "reason": reason,
-    }
+_check_counts_raw = pp._check_counts_raw
 
 
 def _panel_coverage(
-    var_names: Sequence[str], panel_spec: str | Path, min_genes: int = 12
+    var_names: Sequence[str],
+    panel_spec: str | Path,
+    min_genes: int = 12,
+    expressed_var_names: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Count matched genes and surviving programs for a gene-set panel on ``var_names``."""
     gene_sets = pp._resolve_gene_sets(panel_spec)
     var_upper = {str(g).upper() for g in var_names}
+    expr_upper = (
+        {str(g).upper() for g in expressed_var_names}
+        if expressed_var_names is not None and len(expressed_var_names) > 0
+        else var_upper
+    )
     matched_genes: set[str] = set()
     n_passing = 0
     for genes in gene_sets.values():
@@ -98,11 +84,15 @@ def _panel_coverage(
             n_passing += 1
             matched_genes.update(hits)
     n_vars = max(len(var_upper), 1)
+    n_expr = max(len(expr_upper), 1)
+    matched_expr = len(matched_genes & expr_upper)
     return {
         "n_sets_total": len(gene_sets),
         "n_programs_passing": n_passing,
         "n_matched_genes": len(matched_genes),
         "matched_gene_fraction": round(len(matched_genes) / n_vars, 4),
+        "n_expressed_genes": len(expr_upper),
+        "matched_expressed_gene_fraction": round(matched_expr / n_expr, 4),
     }
 
 
@@ -198,11 +188,25 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             entry["examples"] = [str(v) for v in s.dropna().unique()[:8]]
         obs_summary.append(entry)
 
+    expressed_names: Sequence[str] | None = None
+    if detected_mode in ("splicing", "labeling"):
+        l1 = "unspliced" if detected_mode == "splicing" else "new"
+        l2 = "spliced" if detected_mode == "splicing" else "total"
+        shared = pp._shared_counts(adata, l1, l2, sum_layers=(detected_mode == "splicing"))
+        expr_mask = shared >= 20
+        if int(expr_mask.sum()) >= 50:
+            expressed_names = list(adata.var_names[expr_mask])
+
     panels_to_check: list[str] = list(pp.list_builtin_gene_sets())
     if args.panel and args.panel not in panels_to_check:
         panels_to_check.append(args.panel)
     coverage = {
-        str(p): _panel_coverage(adata.var_names, p, min_genes=args.min_genes)
+        str(p): _panel_coverage(
+            adata.var_names,
+            p,
+            min_genes=args.min_genes,
+            expressed_var_names=expressed_names,
+        )
         for p in panels_to_check
     }
 
@@ -225,17 +229,28 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     default_panel = args.panel or "reactome"
     if default_panel in coverage:
         cov = coverage[default_panel]
+        eff_frac = cov["matched_expressed_gene_fraction"]
         if cov["n_programs_passing"] == 0:
             warnings_list.append(
                 f"No programs in {default_panel!r} passed min_genes={args.min_genes}; "
                 "check gene symbols (e.g. Ensembl IDs vs HGNC/MGI symbols) or lower "
                 "--min-genes-per-program."
             )
-        elif cov["matched_gene_fraction"] < 0.25:
+        elif eff_frac < 0.25:
             warnings_list.append(
-                f"Panel {default_panel!r} covers {cov['matched_gene_fraction']:.1%} of genes; "
+                f"Panel {default_panel!r} covers {eff_frac:.1%} of expressed genes; "
                 "consider --n-unannotated 16 to retain dynamic unannotated HVGs."
             )
+
+    cat_by_lower = {
+        c["name"].lower(): c["name"]
+        for c in obs_summary
+        if c["kind"] == "categorical" and 1 < int(c["n_unique"]) <= 200
+    }
+    detected_cluster_key = next(
+        (cat_by_lower[cand] for cand in _CLUSTER_KEY_CANDIDATES if cand in cat_by_lower),
+        None,
+    )
 
     rec_parts = ["pathvelo", "run", str(path), "--out", "outputs/pathvelo"]
     if detected_mode in ("labeling", "preprocessed_labeling"):
@@ -244,6 +259,8 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         rec_parts.append("--skip-preprocess")
     if args.panel:
         rec_parts.extend(["--panel", str(args.panel)])
+    if detected_cluster_key is not None:
+        rec_parts.extend(["--cluster-key", detected_cluster_key])
     rec_parts.append("--json")
 
     payload = _json_clean(
@@ -277,7 +294,9 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         for pname, cov in coverage.items():
             print(
                 f"  {pname:<12} {cov['n_programs_passing']:>4} programs  "
-                f"{cov['n_matched_genes']:>5} genes ({cov['matched_gene_fraction']:.1%})"
+                f"{cov['n_matched_genes']:>5} genes "
+                f"({cov['matched_expressed_gene_fraction']:.1%} of expressed, "
+                f"{cov['matched_gene_fraction']:.1%} of all)"
             )
         if obs_summary:
             cat_cols = [c["name"] for c in obs_summary if c["kind"] == "categorical"]
@@ -359,7 +378,19 @@ def _cmd_run(args: argparse.Namespace) -> int:
         raise ValueError("--transitions requires --cluster-key.")
 
     adata = ad.read_h5ad(in_path)
+    pre_warnings: list[str] = []
     if not args.skip_preprocess:
+        first_l = "unspliced" if args.mode == "splicing" else args.new_layer
+        second_l = "spliced" if args.mode == "splicing" else args.total_layer
+        for layer_name in (first_l, second_l):
+            if layer_name in adata.layers:
+                chk = _check_counts_raw(adata.layers[layer_name])
+                if not chk["looks_raw"] and chk.get("reason") not in ("empty", "all zeros"):
+                    pre_warnings.append(
+                        f"adata.layers[{layer_name!r}] does not look like raw integer counts "
+                        f"({chk.get('reason', 'non-integer')}); pass raw counts so shared "
+                        "normalization preserves cellular intron/new-RNA fractions."
+                    )
         pp.preprocess(
             adata,
             args.panel,
@@ -509,6 +540,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             artifacts["program_trends"] = str(trends_png)
 
     run_warnings, run_notes = _collect_run_messages(diag, adata, residual_res)
+    if pre_warnings:
+        run_warnings = pre_warnings + [w for w in run_warnings if w not in pre_warnings]
 
     summary = _json_clean(
         {

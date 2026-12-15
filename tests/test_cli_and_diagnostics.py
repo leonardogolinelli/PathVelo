@@ -83,6 +83,8 @@ def test_cli_panels_and_inspect(tmp_path, capsys):
     assert insp["detected_mode"] == "splicing"
     assert insp["raw_counts_check"]["looks_raw"] is True
     assert insp["panel_coverage"]["reactome"]["n_programs_passing"] >= 1
+    assert "matched_expressed_gene_fraction" in insp["panel_coverage"]["reactome"]
+    assert "--cluster-key clusters" in insp["recommended_command"]
     assert any(c["name"] == "clusters" and c["kind"] == "categorical" for c in insp["obs_columns"])
     assert any(c["name"] == "time" and c["kind"] == "numeric" for c in insp["obs_columns"])
 
@@ -293,10 +295,54 @@ def test_cli_run_splicing_and_labeling_end_to_end(tmp_path, capsys):
     assert "cluster-key" in capsys.readouterr().err
 
     # 5. Zero residual programs is an informational note, not a warning
+    m_note = pv.PathVelo(sim, n_hidden=16, device="cpu")
+    m_note.fit(epochs_vae=1, epochs_velocity=1)
     warns, notes = cli._collect_run_messages(
-        pv.PathVelo(sim, n_hidden=16, device="cpu").diagnostics(),
+        m_note.diagnostics(),
         sim,
         {"n_residual": 0},
     )
     assert not any("0 residual programs" in w for w in warns)
     assert any("0 residual programs" in n for n in notes)
+
+    # 6. Pre-normalized / log1p input layers emit a warning and record it in summary.json
+    log_ad = raw.copy()
+    log_ad.layers["unspliced"] = sp.csr_matrix(np.log1p(raw.layers["unspliced"].toarray()))
+    log_ad.layers["spliced"] = sp.csr_matrix(np.log1p(raw.layers["spliced"].toarray()))
+    log_path = tmp_path / "log1p_counts.h5ad"
+    log_ad.write_h5ad(log_path)
+    out_log = tmp_path / "run_log1p"
+    with pytest.warns(UserWarning, match="does not look like raw integer counts"):
+        rc_log = cli.main(
+            [
+                "run",
+                str(log_path),
+                "--out",
+                str(out_log),
+                "--panel",
+                str(gmt_path),
+                "--min-shared-counts",
+                "1",
+                "--min-genes-per-program",
+                "5",
+                "--n-neighbors",
+                "15",
+                "--k",
+                "10",
+                "--epochs-vae",
+                "1",
+                "--epochs-velocity",
+                "1",
+                "--fit-residual",
+                "none",
+                "--no-pseudotime",
+                "--no-plots",
+                "--no-save-adata",
+                "--device",
+                "cpu",
+                "--json",
+            ]
+        )
+    assert rc_log == 0
+    log_summary = json.loads(capsys.readouterr().out)
+    assert any("does not look like raw integer counts" in w for w in log_summary["warnings"])

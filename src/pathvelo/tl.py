@@ -23,7 +23,12 @@ _SPACES = ("program", "gene")
 
 
 def differential(
-    adata: AnnData, groupby: str, key: str = "velocity", names: Sequence[str] | None = None
+    adata: AnnData,
+    groupby: str,
+    key: str = "velocity",
+    names: Sequence[str] | None = None,
+    *,
+    direction: str = "both",
 ) -> pd.DataFrame:
     """One-versus-rest Mann-Whitney U test of a layer or ``obsm`` matrix, per group.
 
@@ -39,6 +44,11 @@ def differential(
     names
         Feature names. By default genes for a layer and the stored program
         names for an ``obsm`` matrix.
+    direction
+        ``'both'`` (default), ``'up'`` (keep only features with
+        ``difference > 0`` in the group), or ``'down'`` (``difference < 0``).
+        Benjamini-Hochberg ``padj`` is computed across all tested features in
+        each group before filtering.
 
     Returns
     -------
@@ -46,6 +56,10 @@ def differential(
     group minus median in the rest), ``pval`` and ``padj`` (Benjamini-Hochberg
     within each group), sorted by group and adjusted p-value.
     """
+    if direction not in ("both", "up", "down"):
+        raise ValueError("direction must be 'both', 'up', or 'down'.")
+    if groupby not in adata.obs:
+        raise KeyError(f"adata.obs[{groupby!r}] not found.")
     matrix, _ = get_matrix(adata, key)
     names = feature_names(adata, key) if names is None else list(names)
     if len(names) != matrix.shape[1]:
@@ -72,11 +86,12 @@ def differential(
         )
     if not tables:
         return pd.DataFrame(columns=["group", "feature", "difference", "pval", "padj"])
-    return (
-        pd.concat(tables)
-        .sort_values(["group", "padj", "pval"], kind="stable")
-        .reset_index(drop=True)
-    )
+    out = pd.concat(tables).sort_values(["group", "padj", "pval"], kind="stable")
+    if direction == "up":
+        out = out[out["difference"] > 0]
+    elif direction == "down":
+        out = out[out["difference"] < 0]
+    return out.reset_index(drop=True)
 
 
 # ------------------------------------------------------------------ pseudotime
