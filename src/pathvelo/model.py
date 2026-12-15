@@ -701,6 +701,7 @@ class PathVelo:
             Capture-calibrated transcription (in spliced units), splicing and
             degradation rates per gene.
         """
+        self._check_fitted()
         generator = torch.Generator(device=self.device).manual_seed(seed)
         chunks: dict[str, list[torch.Tensor]] = {}
         for u, s, cluster in self._batches(adata, batch_size=batch_size):
@@ -780,6 +781,7 @@ class PathVelo:
         deviation, per unit of program activity, so weights are comparable
         across genes.
         """
+        self._check_fitted()
         weights = self.module.decoder.weight.detach().cpu().numpy()
         return pd.DataFrame(weights, index=self.var_names, columns=self.program_names)
 
@@ -1727,6 +1729,7 @@ class PathVelo:
 
     def save(self, path: str | Path) -> None:
         """Save weights and everything needed to rebuild the model to one file."""
+        self._check_fitted()
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         hparams = {k: _python_scalar(v) for k, v in self._hparams.items()}
@@ -1750,6 +1753,7 @@ class PathVelo:
                 "state_dict": self.module.state_dict(),
                 "history": self.history.to_dict(orient="list"),
                 "residual": residual_payload,
+                "is_fitted": True,
             },
             path,
         )
@@ -1825,8 +1829,8 @@ class PathVelo:
             if unknown:
                 raise ValueError(f"Clusters not seen when the checkpoint was saved: {unknown}")
         model.module.load_state_dict(state)
-        model._is_fitted = True
         model.history = pd.DataFrame(checkpoint["history"])
+        model._is_fitted = bool(checkpoint.get("is_fitted", True))
         if (res_payload := checkpoint.get("residual")) is not None:
             model.residual_ = {
                 k: (v.cpu().numpy() if isinstance(v, torch.Tensor) else v)

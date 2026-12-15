@@ -383,7 +383,11 @@ class PathVeloModule(nn.Module):
             if x is None:
                 raise ValueError("`x = u + s` is required when program_projection='jvp'.")
             x_scaled = x / self.gene_scale
-            _, v_gp = torch.func.jvp(lambda inp: self.encoder(inp)[0], (x_scaled,), (v_scaled,))
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", message=".*torch.jit.script.*", category=FutureWarning
+                )
+                _, v_gp = torch.func.jvp(lambda inp: self.encoder(inp)[0], (x_scaled,), (v_scaled,))
             return v_gp
         return v_scaled @ self.program_projection_matrix(method=mode)
 
@@ -545,18 +549,20 @@ def splicing_directed_targets(
     if use_diffusion:
         p_csr = _build_random_walk_csr(graph, device, batch=batch)
         offload_diff = device.type == "cuda" and u.numel() > 200_000_000
-        us_d = (u * s).contiguous()
-        for _ in range(k_diffusion_steps):
-            us_d = torch.sparse.mm(p_csr, us_d)
-        if offload_diff:
-            us_diff = us_d.cpu()
-            del us_d
-            torch.cuda.empty_cache()
-        else:
-            us_diff = us_d
-        ss_d = (s * s).contiguous()
-        for _ in range(k_diffusion_steps):
-            ss_d = torch.sparse.mm(p_csr, ss_d)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Sparse CSR tensor support is in beta")
+            us_d = (u * s).contiguous()
+            for _ in range(k_diffusion_steps):
+                us_d = torch.sparse.mm(p_csr, us_d)
+            if offload_diff:
+                us_diff = us_d.cpu()
+                del us_d
+                torch.cuda.empty_cache()
+            else:
+                us_diff = us_d
+            ss_d = (s * s).contiguous()
+            for _ in range(k_diffusion_steps):
+                ss_d = torch.sparse.mm(p_csr, ss_d)
         if offload_diff:
             ss_diff = ss_d.cpu()
             del ss_d

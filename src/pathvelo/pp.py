@@ -775,11 +775,23 @@ def preprocess(
     if batch_key is not None and batch_key not in adata.obs:
         raise KeyError(f"adata.obs[{batch_key!r}] not found.")
 
-    # Warn if input count layers appear already library-size normalized, log-transformed, or scaled.
+    # Warn if input count layers appear already preprocessed, library-size normalized, or scaled.
+    already_preprocessed = (
+        "pathvelo_preprocess" in adata.uns
+        or (mode == "splicing" and {"Mu", "Ms"} <= set(adata.layers))
+        or (mode == "labeling" and {"Mn", "Mt"} <= set(adata.layers))
+    )
     raw_checks = {
         layer: _check_counts_raw(adata.layers[layer]) for layer in (first_layer, second_layer)
     }
     raw_looks_valid = all(chk["looks_raw"] for chk in raw_checks.values())
+    if already_preprocessed and not raw_looks_valid:
+        warnings.warn(
+            "adata appears to have already been preprocessed by pathvelo.pp.preprocess; "
+            "pass unnormalized raw counts rather than running preprocess() twice.",
+            UserWarning,
+            stacklevel=2,
+        )
     for layer, chk in raw_checks.items():
         if not chk["looks_raw"] and chk.get("reason") not in ("empty", "all zeros"):
             warnings.warn(

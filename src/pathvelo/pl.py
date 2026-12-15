@@ -72,7 +72,9 @@ def _draw_single_phase_plane(
         color="k",
         alpha=0.6,
     )
-    ax.set(title=gene, xlabel="spliced", ylabel="unspliced")
+    x_label = "total" if spliced_layer == "Mt" else "spliced"
+    y_label = "new" if unspliced_layer == "Mn" else "unspliced"
+    ax.set(title=gene, xlabel=x_label, ylabel=y_label)
     return ax
 
 
@@ -106,6 +108,13 @@ def phase_plane(
     """
     if color is not None and color not in adata.obs:
         raise KeyError(f"adata.obs[{color!r}] not found.")
+    if (
+        unspliced_layer == "Mu"
+        and spliced_layer == "Ms"
+        and "Ms" not in adata.layers
+        and {"Mn", "Mt"} <= set(adata.layers)
+    ):
+        unspliced_layer, spliced_layer = "Mn", "Mt"
     for req_layer in ("velocity", "velocity_u"):
         if req_layer not in adata.layers:
             raise KeyError(f"adata.layers[{req_layer!r}] not found. Run model.annotate() first.")

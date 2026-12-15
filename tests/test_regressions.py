@@ -488,8 +488,11 @@ def test_user_audit_guardrails_raw_counts_unfitted_mismatches_and_ux():
     with pytest.warns(UserWarning, match="batch_key='batch'"):
         unfitted = pv.PathVelo(ad_ok, batch_key=None, n_hidden=16, device="cpu")
 
-    # 3. Post-fit methods raise RuntimeError before fit()
+    # 3. Post-fit methods (including get_outputs, program_weights, and save) raise RuntimeError
     for call in (
+        lambda: unfitted.get_outputs(),
+        lambda: unfitted.program_weights(),
+        lambda: unfitted.save(ad_ok.uns.get("_nonexistent", "/tmp/pv_unfitted_should_fail.pt")),
         lambda: unfitted.annotate(),
         lambda: unfitted.to_program_adata(),
         lambda: unfitted.fit_residual_programs(1),
@@ -501,6 +504,18 @@ def test_user_audit_guardrails_raw_counts_unfitted_mismatches_and_ux():
     ):
         with pytest.raises(RuntimeError, match="not been fitted"):
             call()
+
+    # Running preprocess() a second time on already-preprocessed data emits an explicit warning
+    with pytest.warns(UserWarning, match="already been preprocessed"):
+        pv.pp.preprocess(
+            ad_ok.copy(),
+            gmt,
+            batch_key="batch",
+            min_shared_counts=1,
+            min_genes_per_program=10,
+            n_neighbors=15,
+            k=10,
+        )
 
     # Out-of-order plot/metric calls before annotate() hint to run model.annotate()
     with pytest.raises(KeyError, match="annotate"):
@@ -535,3 +550,23 @@ def test_user_audit_guardrails_raw_counts_unfitted_mismatches_and_ux():
     assert len(axes_multi) == 2
     with pytest.raises(KeyError, match="Unknown gene"):
         pv.pl.phase_plane(ad_ok, "NO_SUCH_GENE")
+
+    # 5. simulate(..., raw_counts=True) and labeling-mode default layer fallback in metrics & pl
+    sim_raw = pv.datasets.simulate(n_cells=60, n_genes=30, n_programs=3, raw_counts=True, seed=0)
+    assert "unspliced" in sim_raw.layers and "spliced" in sim_raw.layers
+
+    sim_lab = pv.datasets.simulate_labeling(n_cells=90, n_genes=30, n_programs=3, seed=0)
+    m_l = pv.PathVelo(
+        sim_lab,
+        mode="labeling",
+        batch_key="pulse_condition",
+        labeling_time_key="labeling_time",
+        n_hidden=16,
+        device="cpu",
+    )
+    m_l.fit(epochs_vae=2, epochs_velocity=2)
+    m_l.annotate()
+    cb_lab = pv.metrics.cross_boundary_correctness(sim_lab, "stage", [("early", "mid")])
+    assert np.isfinite(cb_lab["net"].iloc[0])
+    ax_lab = pv.pl.phase_plane(sim_lab, "gene_0")
+    assert ax_lab.get_xlabel() == "total" and ax_lab.get_ylabel() == "new"

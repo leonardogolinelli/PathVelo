@@ -17,6 +17,7 @@ def simulate(
     induced_fraction: float = 0.5,
     k: int = 20,
     noise: float = 0.02,
+    raw_counts: bool = False,
     seed: int = 0,
 ) -> AnnData:
     """Simulate cells along one trajectory with splicing kinetics.
@@ -38,7 +39,9 @@ def simulate(
     names in ``uns['terms']`` and neighbours in ``obsm['knn_indices']``. The
     ground truth is kept in ``obs['time']``, ``obs['stage']`` (four consecutive
     time bins), ``layers['true_velocity']`` (spliced) and
-    ``layers['true_velocity_u']`` (unspliced).
+    ``layers['true_velocity_u']`` (unspliced). When ``raw_counts=True``, also
+    populates integer Poisson ``layers['unspliced']`` and ``layers['spliced']``
+    for testing :func:`pathvelo.pp.preprocess`.
     """
     rng = np.random.default_rng(seed)
     time = np.sort(rng.uniform(0, 10, n_cells))
@@ -76,18 +79,23 @@ def simulate(
     stage = pd.Categorical.from_codes(
         np.minimum((time / 2.5).astype(int), 3), categories=["early", "mid", "late", "end"]
     )
+    layers: dict[str, object] = {
+        "Mu": u.astype(np.float32),
+        "Ms": s.astype(np.float32),
+        "true_velocity": true_velocity.astype(np.float32),
+        "true_velocity_u": true_velocity_u.astype(np.float32),
+    }
+    if raw_counts:
+        layers["unspliced"] = sp.csr_matrix(rng.poisson(10.0 * u).astype(np.float32))
+        layers["spliced"] = sp.csr_matrix(rng.poisson(10.0 * s).astype(np.float32))
+
     adata = AnnData(
         X=(u + s).astype(np.float32),
         obs=pd.DataFrame(
             {"time": time, "stage": stage}, index=[f"cell_{i}" for i in range(n_cells)]
         ),
         var=pd.DataFrame(index=[f"gene_{j}" for j in range(n_genes)]),
-        layers={
-            "Mu": u.astype(np.float32),
-            "Ms": s.astype(np.float32),
-            "true_velocity": true_velocity.astype(np.float32),
-            "true_velocity_u": true_velocity_u.astype(np.float32),
-        },
+        layers=layers,
     )
     adata.varm["mask"] = mask
     adata.uns["terms"] = [f"program_{p}" for p in range(n_programs)]

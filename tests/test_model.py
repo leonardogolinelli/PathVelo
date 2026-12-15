@@ -341,7 +341,13 @@ def test_degradation_is_cell_specific_by_default_and_can_be_shared(adata, tmp_pa
     assert cell_out["gamma"].std(axis=0).max() > 0
 
     gene_model = pv.PathVelo(adata, n_hidden=32, degradation="gene", device="cpu")
-    before = gene_model.get_outputs()["gamma"]
+    before = (
+        torch.nn.functional.softplus(gene_model.module.rate_decoder.log_gamma)
+        .detach()
+        .cpu()
+        .numpy()
+        .copy()
+    )
     gene_model.fit(**FAST)
     gene_out = gene_model.get_outputs()
     assert gene_out["gamma"].shape == adata.shape
@@ -361,6 +367,7 @@ def test_degradation_is_cell_specific_by_default_and_can_be_shared(adata, tmp_pa
 def test_legacy_pre_v010_checkpoints_still_load(adata, tmp_path):
     """Checkpoints saved before v0.10.0 lacked decoder.signs, u_scale, and s_scale."""
     model = pv.PathVelo(adata, n_hidden=32, device="cpu")
+    model.fit(epochs_vae=1, epochs_velocity=1)
     model.save(tmp_path / "legacy.pt")
     checkpoint = torch.load(tmp_path / "legacy.pt", weights_only=True)
     del checkpoint["hparams"]["sign_ridge"]
@@ -451,11 +458,13 @@ def test_autoencoder_sees_every_gene_on_the_same_scale(adata):
     rescaled = adata.copy()
     rescaled.layers["Mu"][:, 0] *= 50  # one gene on a much larger scale
     rescaled.layers["Ms"][:, 0] *= 50
-    a = pv.PathVelo(adata, n_hidden=32, device="cpu")
-    b = pv.PathVelo(rescaled, n_hidden=32, device="cpu")
+    a = pv.PathVelo(adata, n_hidden=32, seed=0, device="cpu")
+    b = pv.PathVelo(rescaled, n_hidden=32, seed=0, device="cpu")
     total = adata.layers["Mu"] + adata.layers["Ms"]
     np.testing.assert_allclose(a.gene_scale, total.std(0), rtol=1e-5)
     assert b.gene_scale[0] == pytest.approx(50 * a.gene_scale[0], rel=1e-4)
+    a.fit(epochs_vae=1, epochs_velocity=1, seed=0)
+    b.fit(epochs_vae=1, epochs_velocity=1, seed=0)
     np.testing.assert_allclose(a.get_outputs()["latent"], b.get_outputs()["latent"], atol=1e-4)
     ratio = b.get_outputs()["reconstruction"][:, 0] / a.get_outputs()["reconstruction"][:, 0]
     np.testing.assert_allclose(ratio, 50, rtol=1e-3)

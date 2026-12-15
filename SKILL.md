@@ -38,6 +38,7 @@ Useful flags:
 - `--transitions "Ductal->Ngn3 low EP" "Pre-endocrine->Beta"` to score net cross-boundary direction in both gene and program spaces.
 - `--n-unannotated 16` for sparse/focused GMTs (e.g., WikiPathways).
 - `--skip-preprocess` if `Mu`/`Ms` (or `Mn`/`Mt`), `varm["mask"]`, and `obsm["knn_indices"]` already exist.
+- `--no-save-adata` (and `--no-plots`) to skip writing `annotated.h5ad` on disk-constrained batch sweeps.
 
 ### Python API — Splicing mode (default)
 

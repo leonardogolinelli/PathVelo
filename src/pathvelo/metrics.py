@@ -75,6 +75,8 @@ def cross_boundary_correctness(
             f"adata.obsm[{neighbors_key!r}] not found; run pathvelo.pp.preprocess(adata) "
             "or pathvelo.pp.knn_indices(adata) first."
         )
+    if state == "Ms" and "Ms" not in adata.layers and "Mt" in adata.layers:
+        state = "Mt"
     x, _ = get_matrix(adata, state)
     v, _ = get_matrix(adata, velocity)
     neighbors = np.asarray(adata.obsm[neighbors_key])
@@ -244,6 +246,10 @@ def steady_state_agreement(
     near -1 for most cells are a strong sign that a model has learned the
     reversed solution.
     """
+    if unspliced_layer == "Mu" and "Mu" not in adata.layers and "Mn" in adata.layers:
+        unspliced_layer = "Mn"
+    if spliced_layer == "Ms" and "Ms" not in adata.layers and "Mt" in adata.layers:
+        spliced_layer = "Mt"
     u = get_matrix(adata, unspliced_layer)[0]
     s = get_matrix(adata, spliced_layer)[0]
     _, _, gamma = steady_state_rates(u, s)
