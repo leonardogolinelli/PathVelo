@@ -8,7 +8,7 @@
 
 ## Documentation & Guides
 
-- [README.md](README.md): Overview, method summary, 15-dataset benchmark results, installation, and limitations.
+- [README.md](README.md): Overview, architecture, capabilities, installation, quick start, and package layout.
 - [SKILL.md](SKILL.md): Concise agent workflow guide, AnnData I/O contract, and scientific guardrails.
 - [tutorials/pancreas_quickstart.ipynb](tutorials/pancreas_quickstart.ipynb): Executed end-to-end walkthrough on mouse pancreatic endocrinogenesis.
 - [tutorials/metabolic_labeling.ipynb](tutorials/metabolic_labeling.ipynb): Executed end-to-end walkthrough for `mode="labeling"` pulse-chase assays.
