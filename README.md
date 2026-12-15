@@ -88,8 +88,8 @@ pv.metrics.cross_boundary_correctness(
 # Native root/terminal detection and Helmholtz-Hodge velocity pseudotime
 pv.tl.pseudotime(adata)
 
-# Gene attribution and in-silico perturbation
-contrib = model.program_contributions("program_1")  # filter contrib[contrib["member"]] for direct members
+# Gene attribution (filter contrib[contrib["member"]] for direct pathway members)
+contrib = model.program_contributions("program_1")
 knockout = model.perturb_programs("program_1", mode="clamp_low", groupby="stage", group="mid")
 
 # Plot program activity and velocity along pseudotime
@@ -163,7 +163,7 @@ pv.pp.list_builtin_gene_sets()  # ['reactome', 'hallmark', 'go_bp']
 pv.pp.preprocess(adata, "hallmark", max_genes_per_program=300, max_program_overlap=0.5)
 pv.pp.program_summary(adata)
 
-pv.pp.shuffle_gene_programs(adata)  # control with identical sizes/overlaps and random membership
+pv.pp.shuffle_gene_programs(adata)  # control: same sizes/overlaps, random membership
 control = pv.PathVelo(adata, mask_key="mask_shuffled")
 ```
 
