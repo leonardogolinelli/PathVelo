@@ -52,7 +52,7 @@ pv.pp.preprocess(adata, "reactome", n_top_genes=2000)  # mutates adata in place
 print(pv.pp.program_summary(adata))
 
 model = pv.PathVelo(adata, seed=0)
-history = model.fit(epochs_vae=400, epochs_velocity=250, seed=0)
+history = model.fit(epochs_vae=400, epochs_velocity=150, seed=0)
 model.annotate()
 model.fit_residual_programs("auto")  # strictly orthogonal (W_ann^T W_res = 0)
 pv.tl.pseudotime(adata, space="program")
