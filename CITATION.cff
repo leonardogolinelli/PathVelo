@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+message: "If you use PathVelo, please cite the preprint below."
+type: software
+title: "PathVelo: RNA velocity resolved at the level of gene programs"
+version: "0.15.0"
+date-released: "2026-12-16"
+license: MIT
+repository-code: "https://github.com/leonardogolinelli/PathVelo"
+authors:
+  - family-names: Golinelli
+    given-names: Leonardo
+    affiliation: "VarnaOps LLC"
+    orcid: "https://orcid.org/0009-0006-6298-8634"
+preferred-citation:
+  type: article
+  title: "Mapping program-level transcriptional dynamics across development with PathVelo"
+  authors:
+    - family-names: Golinelli
+      given-names: Leonardo
+      affiliation: "VarnaOps LLC"
+      orcid: "https://orcid.org/0009-0006-6298-8634"
+  year: 2026
+  month: 12
+  publisher:
+    name: Zenodo
+  doi: "10.5281/zenodo.25304640"
+  url: "https://doi.org/10.5281/zenodo.25304640"

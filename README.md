@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/leonardogolinelli/PathVelo/actions/workflows/ci.yml/badge.svg)](https://github.com/leonardogolinelli/PathVelo/actions/workflows/ci.yml)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/leonardogolinelli/PathVelo/blob/main/tutorials/pancreas_quickstart.ipynb)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25304640.svg)](https://doi.org/10.5281/zenodo.25304640)
 
 RNA velocity resolved at the level of **gene programs**.
 
@@ -195,6 +196,24 @@ Exact development package versions are pinned in [`requirements-lock.txt`](requi
 ## Related work
 
 PathVelo builds on masked gene-program autoencoders from VEGA (Seninge et al., 2021) and expiMap (Lotfollahi et al., 2023), cell-specific kinetic modeling as in cellDancer (Li et al., 2024), posterior-sampling uncertainty from veloVI (Gayoso et al., 2024), and single-cell conventions from Scanpy and scVelo (Wolf et al., 2018; Bergen et al., 2020).
+
+## Citation
+
+If you use PathVelo in your research, please cite the preprint:
+
+> Golinelli, L. (2026). *Mapping program-level transcriptional dynamics across development with PathVelo*. Zenodo. https://doi.org/10.5281/zenodo.25304640
+
+```bibtex
+@misc{golinelli2026pathvelo,
+  author       = {Golinelli, Leonardo},
+  title        = {Mapping program-level transcriptional dynamics across development with {PathVelo}},
+  year         = {2026},
+  month        = dec,
+  publisher    = {Zenodo},
+  doi          = {10.5281/zenodo.25304640},
+  url          = {https://doi.org/10.5281/zenodo.25304640}
+}
+```
 
 ## License
 
