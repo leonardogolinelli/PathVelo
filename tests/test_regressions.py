@@ -570,3 +570,51 @@ def test_user_audit_guardrails_raw_counts_unfitted_mismatches_and_ux():
     assert np.isfinite(cb_lab["net"].iloc[0])
     ax_lab = pv.pl.phase_plane(sim_lab, "gene_0")
     assert ax_lab.get_xlabel() == "total" and ax_lab.get_ylabel() == "new"
+
+
+def test_usability_polish_n_top_genes_none_repr_and_hints():
+    """n_top_genes=None skips HVG filtering, PerturbationResult repr is concise, hints are clear."""
+    sim = pv.datasets.simulate(n_cells=80, n_genes=36, n_programs=3, raw_counts=True, seed=7)
+    gene_sets = {f"p{k}": list(sim.var_names[k * 12 : (k + 1) * 12]) for k in range(3)}
+    ad_raw = ad.AnnData(
+        X=sim.layers["spliced"].copy(),
+        obs=sim.obs.copy(),
+        var=sim.var.copy(),
+        layers={
+            "unspliced": sim.layers["unspliced"].copy(),
+            "spliced": sim.layers["spliced"].copy(),
+        },
+    )
+    ad_bad = ad_raw.copy()
+    pv.pp.preprocess(
+        ad_raw,
+        gene_sets,
+        n_top_genes=None,
+        min_shared_counts=1,
+        min_genes_per_program=6,
+        n_pcs=10,
+        n_neighbors=10,
+        k=8,
+    )
+    assert "Mu" in ad_raw.layers and ad_raw.n_vars == 36
+
+    with pytest.raises(ValueError, match="n_top_genes"):
+        pv.pp.preprocess(
+            ad_bad,
+            gene_sets,
+            n_top_genes=0,
+            min_shared_counts=1,
+            min_genes_per_program=6,
+        )
+
+    with pytest.raises(FileNotFoundError, match="reactome"):
+        pv.pp.add_gene_programs(ad_bad, "kegg_nonexistent")
+
+    with pytest.raises(KeyError, match="mode='labeling'"):
+        pv.PathVelo(ad_raw, mode="labeling", n_hidden=16, device="cpu")
+
+    model = pv.PathVelo(ad_raw, n_hidden=16, device="cpu")
+    model.fit(epochs_vae=2, epochs_velocity=2)
+    res = model.perturb_genes(ad_raw.var_names[0], 0.0)
+    n_prog = ad_raw.varm["mask"].shape[1]
+    assert repr(res) == f"PerturbationResult(n_cells=80, n_programs={n_prog}, n_genes=36)"

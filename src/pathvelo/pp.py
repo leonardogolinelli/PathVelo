@@ -82,7 +82,14 @@ def _resolve_gene_sets(
         key = gene_sets.strip().lower()
         if key in BUILTIN_GENE_SETS and not Path(gene_sets).is_file():
             return load_builtin_gene_sets(key)
-        return read_gmt(gene_sets)
+        path = Path(gene_sets)
+        if not path.is_file():
+            avail = ", ".join(repr(k) for k in BUILTIN_GENE_SETS)
+            raise FileNotFoundError(
+                f"Gene-set file {gene_sets!r} not found. Pass a path to an existing GMT "
+                f"file or one of the built-in panels: {avail}."
+            )
+        return read_gmt(path)
     if isinstance(gene_sets, Path):
         return read_gmt(gene_sets)
     return gene_sets
@@ -667,7 +674,7 @@ def preprocess(
     gene_sets: Mapping[str, Iterable[str]] | str | Path = "reactome",
     *,
     mode: str = "splicing",
-    n_top_genes: int = 2000,
+    n_top_genes: int | None = 2000,
     min_shared_counts: int = 20,
     min_genes_per_program: int = 12,
     max_genes_per_program: int | None = None,
@@ -724,7 +731,8 @@ def preprocess(
         ``'splicing'`` (default, ``unspliced``/``spliced``) or ``'labeling'``
         (``new``/``total`` metabolic-labelling counts).
     n_top_genes
-        Number of highly variable genes to keep.
+        Number of highly variable genes to keep, or ``None`` to skip HVG
+        subsetting and keep all genes surviving ``min_shared_counts``.
     min_shared_counts
         Minimum counts of a gene in cells where both layers are detected.
     min_genes_per_program, max_genes_per_program
@@ -761,6 +769,8 @@ def preprocess(
         raise ValueError("mode must be 'splicing' or 'labeling'.")
     if n_unannotated < 0:
         raise ValueError("n_unannotated must be non-negative.")
+    if n_top_genes is not None and n_top_genes <= 0:
+        raise ValueError("n_top_genes must be a positive integer or None.")
     if batch_key is None and n_neighbors <= k:
         raise ValueError(
             f"n_neighbors ({n_neighbors}) must exceed k ({k}) when batch_key is None "
@@ -858,8 +868,9 @@ def preprocess(
             adata.layers[key] = _scale_rows(adata.layers[key], factors)
 
     sc.pp.log1p(adata)
-    sc.pp.highly_variable_genes(adata, n_top_genes=min(n_top_genes, adata.n_vars))
-    adata._inplace_subset_var(adata.var["highly_variable"].to_numpy())
+    if n_top_genes is not None:
+        sc.pp.highly_variable_genes(adata, n_top_genes=min(n_top_genes, adata.n_vars))
+        adata._inplace_subset_var(adata.var["highly_variable"].to_numpy())
 
     if n_unannotated == 0:
         filter_genes_in_programs(adata, min_genes=min_genes_per_program)

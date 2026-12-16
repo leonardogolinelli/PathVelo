@@ -426,6 +426,7 @@ def _build_random_walk_csr(
     p_mat = (sp.diags(1.0 / np.maximum(deg, 1.0)) @ g).tocsr()
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="Sparse CSR tensor support is in beta")
+        warnings.filterwarnings("ignore", message="Sparse invariant checks are implicitly disabled")
         return torch.sparse_csr_tensor(
             torch.from_numpy(p_mat.indptr.astype(np.int64)),
             torch.from_numpy(p_mat.indices.astype(np.int64)),

@@ -191,6 +191,12 @@ class PerturbationResult:
     before: dict[str, np.ndarray]
     after: dict[str, np.ndarray]
 
+    def __repr__(self) -> str:
+        return (
+            f"PerturbationResult(n_cells={len(self.cells)}, "
+            f"n_programs={len(self.programs)}, n_genes={len(self.genes)})"
+        )
+
 
 def _effect_table(before: np.ndarray, after: np.ndarray, names: Sequence[str]) -> pd.DataFrame:
     """Mean velocity before and after a perturbation with a paired test, strongest first."""
@@ -329,11 +335,14 @@ class PathVelo:
             unspliced_layer = "Mu" if mode == "splicing" else "Mn"
         if spliced_layer is None:
             spliced_layer = "Ms" if mode == "splicing" else "Mt"
+        pre_hint = (
+            "pathvelo.pp.preprocess(adata, mode='labeling')"
+            if mode == "labeling"
+            else "pathvelo.pp.preprocess(adata)"
+        )
         for layer in (unspliced_layer, spliced_layer):
             if layer not in adata.layers:
-                raise KeyError(
-                    f"adata.layers[{layer!r}] not found; run pathvelo.pp.preprocess(adata) first."
-                )
+                raise KeyError(f"adata.layers[{layer!r}] not found; run {pre_hint} first.")
         if mask_key not in adata.varm:
             raise KeyError(
                 f"adata.varm[{mask_key!r}] not found; run pathvelo.pp.preprocess(adata) or "
