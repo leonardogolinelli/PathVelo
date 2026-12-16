@@ -1,7 +1,9 @@
-"""Quantitative checks of a velocity field against known biology.
+"""Quantitative checks of a velocity field against known biology and internal consistency.
 
-Both metrics follow Qiao & Huang (2021). They are computed in whatever space
-the velocities live in (genes or gene programs), not in a 2-D embedding.
+``cross_boundary_correctness`` and ``in_cluster_coherence`` follow Qiao & Huang
+(2021) and are computed in whatever space the velocities live in (genes or gene
+programs), not in a 2-D embedding. Also includes ``steady_state_agreement``
+(La Manno et al., 2018), ``trend_consistency``, and ``velocity_agreement``.
 """
 
 from __future__ import annotations

@@ -194,7 +194,7 @@ Exact development package versions are pinned in [`requirements-lock.txt`](requi
 
 ## Related work
 
-PathVelo builds on masked gene-program autoencoders from VEGA (Seninge et al., 2021) and expiMap (Lotfollahi et al., 2023), cell-specific kinetic modeling as in cellDancer (Li et al., 2023), posterior-sampling uncertainty from veloVI (Gayoso et al., 2024), and single-cell conventions from Scanpy and scVelo (Wolf et al., 2018; Bergen et al., 2020).
+PathVelo builds on masked gene-program autoencoders from VEGA (Seninge et al., 2021) and expiMap (Lotfollahi et al., 2023), cell-specific kinetic modeling as in cellDancer (Li et al., 2024), posterior-sampling uncertainty from veloVI (Gayoso et al., 2024), and single-cell conventions from Scanpy and scVelo (Wolf et al., 2018; Bergen et al., 2020).
 
 ## License
 
