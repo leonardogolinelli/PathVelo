@@ -11,15 +11,7 @@ Most RNA velocity tools return one rate of change per gene and cell, leaving bio
 
 ## Overview & Capabilities
 
-```mermaid
-flowchart LR
-    X["shared-normalized<br/>unspliced + spliced"] --> E["encoder"] --> Z["z<br/>gene-program activity"]
-    Z --> D["masked linear decoder<br/>(Convex1S fixed signs)"] --> R["reconstruction"]
-    Z --> K["rate decoder<br/>(random init)"] --> P["capture-calibrated<br/>α, β, γ per cell & gene"]
-    P --> V["gene velocity<br/>du/dt, ds/dt"]
-    V --> G["program velocity<br/>(v / σ) · W⁺"]
-    D -. "signed weights W" .-> G
-```
+![Overview of PathVelo](https://raw.githubusercontent.com/leonardogolinelli/PathVelo/main/docs/overview.png)
 
 PathVelo runs in three stages:
 
