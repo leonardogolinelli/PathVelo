@@ -1,6 +1,7 @@
 # PathVelo
 
 [![CI](https://github.com/leonardogolinelli/PathVelo/actions/workflows/ci.yml/badge.svg)](https://github.com/leonardogolinelli/PathVelo/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/pathvelo.svg)](https://pypi.org/project/pathvelo/)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/leonardogolinelli/PathVelo/blob/main/tutorials/pancreas_quickstart.ipynb)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25304640.svg)](https://doi.org/10.5281/zenodo.25304640)
 
@@ -40,14 +41,19 @@ Reproducibility scripts and environment lockfiles for the companion benchmark su
 ## Installation
 
 ```bash
-git clone https://github.com/leonardogolinelli/PathVelo.git
-cd PathVelo
-
-# CPU-only laptops or Linux containers (avoids PyPI's ~3 GB CUDA wheel download):
+# CPU-only laptops or Linux containers (optional — avoids PyPI's ~3 GB CUDA wheel):
 pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.1"
 
-pip install -e .              # core package (includes offline gene-set panels)
-pip install -e ".[examples]"  # + scVelo to download example datasets (e.g. mouse pancreas)
+pip install pathvelo              # core package (includes offline gene-set panels)
+pip install "pathvelo[examples]"  # + scVelo to download example datasets (e.g. mouse pancreas)
+```
+
+Or install from source for development:
+
+```bash
+git clone https://github.com/leonardogolinelli/PathVelo.git
+cd PathVelo
+pip install -e ".[dev]"
 ```
 
 Or build a container image (CUDA 12.1 or lightweight CPU):
