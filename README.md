@@ -3,7 +3,7 @@
 [![CI](https://github.com/leonardogolinelli/PathVelo/actions/workflows/ci.yml/badge.svg)](https://github.com/leonardogolinelli/PathVelo/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/pathvelo.svg)](https://pypi.org/project/pathvelo/)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/leonardogolinelli/PathVelo/blob/main/tutorials/pancreas_quickstart.ipynb)
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25304640.svg)](https://doi.org/10.5281/zenodo.25304640)
+[![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.25304640-blue.svg)](https://doi.org/10.5281/zenodo.25304640)
 
 RNA velocity resolved at the level of **gene programs**.
 
