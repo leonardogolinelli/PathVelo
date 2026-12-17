@@ -5,7 +5,7 @@ description: Run and interpret PathVelo gene-program RNA velocity on single-cell
 
 # PathVelo Agent Skill
 
-Use this skill whenever analyzing single-cell RNA velocity at the level of **gene programs** with `pathvelo` (`import pathvelo as pv` or the `pathvelo` CLI).
+Use this skill whenever analyzing single-cell RNA velocity at the level of **gene programs** with `pathvelo` (`pip install pathvelo`; `import pathvelo as pv` or the `pathvelo` CLI).
 
 ## 1. Pre-flight inspection (always run first)
 

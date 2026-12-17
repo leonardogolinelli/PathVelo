@@ -4,7 +4,7 @@ Uses a bundled commercial-safe offline gene-set panel (``"reactome"`` by default
 and native Helmholtz-Hodge velocity pseudotime (``pv.tl.pseudotime``) — zero
 external velocity or gene-set download dependencies required for analysis.
 
-    pip install -e ".[examples]"
+    pip install "pathvelo[examples]"
     python examples/pancreas.py --out outputs/pancreas
 """
 

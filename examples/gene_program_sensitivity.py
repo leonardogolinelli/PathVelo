@@ -9,7 +9,7 @@ membership). It then reports
   control: what the annotation contributes beyond its structure,
 * how well the gene-level velocities of all runs agree with each other.
 
-    pip install -e ".[examples]"
+    pip install "pathvelo[examples]"
     python examples/gene_program_sensitivity.py --panels reactome hallmark go_bp
 
 You can also pass local GMT files with ``--gmt`` or download Enrichr libraries

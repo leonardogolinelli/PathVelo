@@ -2,7 +2,8 @@
 
 > PathVelo estimates single-cell RNA velocity directly at the level of interpretable gene programs (pathways, GO terms, custom gene sets) for both splicing (`unspliced`/`spliced`) and metabolic-labeling (`new`/`total`) datasets, using shared `(u+s)` library-size normalization, deterministic `Convex1S` signed masked VAEs, antisymmetric splicing-directed velocity calibration from random initialization, native Helmholtz–Hodge pseudotime, orthogonal residual program discovery, and counterfactual perturbations.
 
-- Package: `pathvelo` (`import pathvelo as pv`), MIT license, Python >= 3.10
+- Package: `pathvelo` (`pip install pathvelo`, `import pathvelo as pv`), MIT license, Python >= 3.10
+- PyPI: https://pypi.org/project/pathvelo/
 - Repository: https://github.com/leonardogolinelli/PathVelo
 - Built-in offline gene-set panels (commercial-safe, zero network required): `"reactome"` (default, CC0 1.0), `"hallmark"` (CC BY 4.0), `"go_bp"` (CC BY 4.0)
 
