@@ -9,6 +9,8 @@ RNA velocity resolved at the level of **gene programs**.
 
 Most RNA velocity tools return one rate of change per gene and cell, leaving biological interpretation to post-hoc enrichment tests. PathVelo learns a pathway-structured latent space where each coordinate corresponds to an annotated gene set (a pathway, GO term, or custom signature) and estimates velocity at both the gene and program levels, directly answering questions such as *"which pathways turn on or shut down as progenitors commit to beta cells?"*
 
+https://github.com/user-attachments/assets/2ccb1175-627b-4863-b6f3-89eb8b0d8eeb
+
 ## Overview & Capabilities
 
 ![Overview of PathVelo](https://raw.githubusercontent.com/leonardogolinelli/PathVelo/main/docs/overview.png)
