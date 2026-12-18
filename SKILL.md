@@ -78,7 +78,7 @@ model.annotate()
 pv.tl.pseudotime(adata, space="program")
 ```
 
-### Python API — Expression-only mode (no splicing / labeling layers)
+### Python API — Expression-only mode & query-to-reference mapping
 
 ```python
 # Single-cohort or multi-batch atlas (pass batch_key="batch" to both calls for batch integration)
@@ -91,6 +91,12 @@ model.fit_residual_programs("auto")
 diff = pv.tl.differential(adata, "clusters", key="X_pathvelo")
 pv.pl.program_scatter(adata, prog_a, prog_b, color="clusters")
 pv.pl.program_hist(adata, [prog_a, prog_b], groupby="clusters")
+
+# Map an unseen query cohort onto a frozen reference (pass unsubsetted raw counts or matching log1p)
+model.save("ref.pt", include_residual_latent=False)
+ref = pv.PathVelo.load_reference("ref.pt")
+q_model = ref.map_query(query_adata, batch_key="sample", epochs=100, ridge_in_subspace=0.5)
+q_model.annotate()  # writes obsm["X_pathvelo"] and uns["terms"]
 ```
 
 ### Gene attribution & counterfactual perturbation

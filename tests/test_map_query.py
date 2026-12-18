@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import anndata as ad
 import matplotlib
 import numpy as np
 import pandas as pd
 import pytest
+import scanpy as sc
 import scipy.sparse as sp
 from matplotlib import pyplot as plt
 
@@ -485,3 +488,127 @@ def test_map_query_validation_and_kinetic_rejection(tmp_path):
     # Preprocessed query triggers a helpful UserWarning.
     with pytest.warns(UserWarning, match="pp.preprocess"):
         ref.map_query(ref_adata, batch_key="batch", epochs=0)
+
+
+def test_map_query_targeted_panel_and_presubsetted_scaling(tmp_path):
+    """Pre-subsetted and targeted raw-count panels rescale to reference observed-gene mass."""
+    # Reference transcriptome has 300 genes (60 in 4 programs + 240 background => f_ref ~ 0.20).
+    ref_raw, gsets = _make_multibatch_raw_adata(
+        batches=["B0", "B1"],
+        cells_per_batch=60,
+        n_programs=4,
+        genes_per_program=15,
+        extra_genes=240,
+        seed=50,
+    )
+    ref_ad = ref_raw.copy()
+    pv.pp.preprocess(
+        ref_ad,
+        gsets,
+        mode="expression",
+        batch_key="batch",
+        n_top_genes=None,
+        min_counts=5,
+        min_genes_per_program=10,
+    )
+    ref = pv.PathVelo(
+        ref_ad,
+        mode="expression",
+        batch_key="batch",
+        n_hidden=32,
+        n_layers=1,
+        n_prior_components=4,
+        seed=50,
+    )
+    ref.fit(epochs_vae=40, batch_size=64, seed=50)
+    assert ref._ref_gene_lin_mean is not None
+    assert ref._ref_target_sum is not None
+    f_ref_all = float(ref._ref_gene_lin_mean.sum() / ref._ref_target_sum)
+    assert f_ref_all < 0.35
+
+    qry_full, _ = _make_multibatch_raw_adata(
+        batches=["Q0"],
+        cells_per_batch=60,
+        n_programs=4,
+        genes_per_program=15,
+        extra_genes=240,
+        seed=51,
+    )
+    # 1. Whole-transcriptome query uses full ref_target_sum (no panel rescaling warning).
+    q_full = ref.map_query(qry_full, batch_key="batch", epochs=0)
+    assert q_full._query_effective_target_sum == pytest.approx(ref._ref_target_sum)
+    _, s_full, _ = q_full._arrays(qry_full)
+
+    # 2. Pre-subsetted query (strictly ref.var_names) must NOT blow up by ~5x.
+    qry_sub = qry_full[:, ref.var_names].copy()
+    with pytest.warns(UserWarning, match="targeted or pre-subsetted"):
+        q_sub = ref.map_query(qry_sub, batch_key="batch", epochs=0)
+    assert q_sub._query_effective_target_sum is not None
+    assert q_sub._query_effective_target_sum < 0.4 * ref._ref_target_sum
+    _, s_sub, _ = q_sub._arrays(qry_sub)
+    assert abs(float(s_sub.mean()) - float(s_full.mean())) < 0.15
+
+    # 3. Targeted 80-gene panel (50 reference genes + 30 background genes) also rescales cleanly.
+    bg_genes = [g for g in qry_full.var_names if g not in set(ref.var_names)][:30]
+    qry_panel = qry_full[:, list(ref.var_names[:50]) + bg_genes].copy()
+    with pytest.warns(UserWarning, match="targeted or pre-subsetted"):
+        q_panel = ref.map_query(qry_panel, batch_key="batch", epochs=15, seed=0)
+    assert q_panel._query_effective_target_sum is not None
+    assert q_panel._query_effective_target_sum < 0.5 * ref._ref_target_sum
+    _, s_panel, _ = q_panel._arrays(qry_panel)
+    obs_50 = q_panel._query_obs_mask
+    assert obs_50 is not None
+    assert abs(float(s_panel[:, obs_50].mean()) - float(s_full[:, obs_50].mean())) < 0.15
+
+    # 4. Save/load preserves exact pinned effective_target_sum and 1-cell slice invariance.
+    q_ckpt = tmp_path / "panel_q.pt"
+    q_panel.save(q_ckpt)
+    q_rel = pv.PathVelo.load(q_ckpt, qry_panel, device="cpu")
+    z_all = q_rel.get_outputs()["latent"]
+    z_one = q_rel.get_outputs(qry_panel[:1])["latent"]
+    np.testing.assert_allclose(z_one, z_all[:1], rtol=1e-5, atol=1e-5)
+
+
+def test_map_query_post_inplace_log1p_guard_and_nested_metadata(tmp_path):
+    """In-place log1p/norm after map_query fails fast; nested numpy metadata & query_bias work."""
+    ref, _, _ = _fit_reference(batch_key="batch", seed=8)
+    assert ref.query_bias is None
+
+    # Nested numpy scalars + Path in license_metadata must reload cleanly under weights_only=True.
+    ref_ckpt = tmp_path / "ref_nested_meta.pt"
+    nested_lic = {
+        "counts": {"n_cells": np.int64(210), "scales": [np.float32(1.5), np.bool_(True)]},
+        "source_path": Path("/data/reference.h5ad"),
+    }
+    ref.save(ref_ckpt, include_residual_latent=False, license_metadata=nested_lic)
+    ref_loaded = pv.PathVelo.load_reference(ref_ckpt, device="cpu")
+    assert ref_loaded.license_metadata == {
+        "counts": {"n_cells": 210, "scales": [1.5, True]},
+        "source_path": "/data/reference.h5ad",
+    }
+
+    qry_raw, _ = _make_multibatch_raw_adata(batches=["Q0"], cells_per_batch=40, seed=55)
+    q = ref_loaded.map_query(qry_raw, batch_key="batch", epochs=10, seed=0)
+    assert q.query_bias is not None
+    np.testing.assert_allclose(
+        q.query_bias,
+        q.module.effective_query_bias().detach().cpu().numpy(),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    q.annotate()
+
+    # Mutating qry_raw in place via Scanpy normalize_total + log1p must raise ValueError.
+    qry_mut1 = qry_raw.copy()
+    q_mut1 = ref_loaded.map_query(qry_mut1, batch_key="batch", epochs=5, seed=0)
+    sc.pp.normalize_total(qry_mut1, target_sum=1e4)
+    sc.pp.log1p(qry_mut1)
+    with pytest.raises(ValueError, match="log1p-transformed in place"):
+        q_mut1.diagnostics()
+
+    # Mutating qry_raw.X to non-integer floats even without uns['log1p'] also fails fast.
+    qry_mut2 = qry_raw.copy()
+    q_mut2 = ref_loaded.map_query(qry_mut2, batch_key="batch", epochs=5, seed=0)
+    qry_mut2.X = np.log1p(qry_mut2.X.toarray()).astype(np.float32)
+    with pytest.raises(ValueError, match="no longer integer counts"):
+        q_mut2.get_outputs()

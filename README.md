@@ -23,7 +23,7 @@ PathVelo runs in three stages:
 
 Key capabilities included out of the box (requiring only PyTorch, AnnData, Scanpy, SciPy, and scikit-learn):
 
-- **Splicing, metabolic-labeling, and expression-only modes:** classical `unspliced`/`spliced` (`mode="splicing"`), pulse-labeled `new`/`total` assays (`mode="labeling"`, with optional exact pulse-duration supervision via `labeling_time_key`), and Regime-1-only expression matrices (`mode="expression"`, using `adata.X` or a specified `layer`, with built-in multi-batch atlas integration via `batch_key` and depth-conditioned heteroscedastic precision without requiring splicing layers or velocity).
+- **Splicing, metabolic-labeling, and expression-only modes:** classical `unspliced`/`spliced` (`mode="splicing"`), pulse-labeled `new`/`total` assays (`mode="labeling"`, with optional exact pulse-duration supervision via `labeling_time_key`), and Regime-1-only expression matrices (`mode="expression"`, using `adata.X` or a specified `layer`, with built-in multi-batch atlas integration via `batch_key`, depth-conditioned heteroscedastic precision, and frozen-reference query-to-reference mapping via `map_query()` and `PathVelo.load_reference()`).
 - **Bundled offline pathway panels:** ships `"reactome"` (default, CC0 1.0), `"hallmark"` (CC BY 4.0), and `"go_bp"` (CC BY 4.0), plus support for custom `.gmt` files or Python dictionaries.
 - **Native root/terminal states & velocity pseudotime:** `pv.tl.pseudotime` computes velocity-tilted Markov root/terminal scores and global Helmholtz-Hodge pseudotime without `scVelo` or `CellRank`.
 - **Orthogonal *de novo* residual discovery:** `model.fit_residual_programs("auto")` captures structured expression variance missing from the chosen pathway panel without altering the annotated programs.
@@ -115,7 +115,7 @@ lab_model.fit(epochs_vae=50, epochs_velocity=50)
 lab_model.annotate()
 ```
 
-For **standard scRNA-seq without splicing or labeling layers** (`mode="expression"`, raw counts or already `log1p`-normalized `adata.X` / `layer="counts"`, single-cohort or multi-batch atlases via `batch_key`):
+For **standard scRNA-seq without splicing or labeling layers** (`mode="expression"`, raw counts or already `log1p`-normalized `adata.X` / `layer="counts"`, single-cohort or multi-batch atlases via `batch_key`), including **query-to-reference mapping** onto frozen references:
 
 ```python
 pv.pp.preprocess(adata, "reactome", mode="expression", max_program_overlap=0.5)
@@ -126,6 +126,12 @@ model.annotate()  # writes obsm["X_pathvelo"] only
 diff = pv.tl.differential(adata, "cell_type", key="X_pathvelo")
 pv.pl.program_scatter(adata, prog_a, prog_b, color="cell_type")
 pv.pl.program_hist(adata, [prog_a, prog_b], groupby="cell_type")
+
+# Save a compact reference checkpoint and map an unseen query cohort (zero-shot or adapters):
+model.save("ref.pt", include_residual_latent=False)
+ref = pv.PathVelo.load_reference("ref.pt")
+q_model = ref.map_query(query_adata, batch_key="sample", epochs=100)  # epochs=0 for zero-shot
+q_model.annotate()
 ```
 
 ### Tutorials & CLI
@@ -191,7 +197,7 @@ control = pv.PathVelo(adata, mask_key="mask_shuffled")
 
 | Module | Contents |
 | --- | --- |
-| `pv.PathVelo` | `fit`, `fit_residual_programs`, `get_outputs`, `annotate`, `to_program_adata`, `program_weights`, `residual_weights`, `residual_summary`, `program_contributions`, `perturb_genes`, `perturb_programs`, `velocity_uncertainty`, `diagnostics`, `save` / `load` |
+| `pv.PathVelo` | `fit`, `map_query`, `fit_residual_programs`, `get_outputs`, `annotate`, `to_program_adata`, `program_weights`, `residual_weights`, `residual_summary`, `program_contributions`, `perturb_genes`, `perturb_programs`, `velocity_uncertainty`, `diagnostics`, `save` / `load` / `load_reference` |
 | `pv.convex_program_signs` | deterministic `Convex1S` per-membership `+1 / -1` decoder sign rule |
 | `pv.pp` | `preprocess`, `list_builtin_gene_sets`, `load_builtin_gene_sets`, `splicing_signal_quality`, `add_gene_programs`, `moments`, `neighbor_graph`, `knn_indices`, `read_gmt`, Enrichr & redundancy/shuffle helpers |
 | `pv.tl` | `pseudotime` (Markov roots/terminals + Helmholtz-Hodge potential + `gradient_fraction`), `differential` (one-vs-rest test) |

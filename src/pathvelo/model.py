@@ -63,6 +63,14 @@ def _parse_labeling_times(adata: AnnData, key: str) -> np.ndarray:
 def _python_scalar(val):
     if isinstance(val, np.generic):
         return val.item()
+    if isinstance(val, Path):
+        return str(val)
+    if isinstance(val, dict):
+        return {str(k): _python_scalar(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_python_scalar(v) for v in val]
+    if isinstance(val, tuple):
+        return tuple(_python_scalar(v) for v in val)
     return val
 
 
@@ -83,6 +91,18 @@ def _resolve_scale_genes(scale_genes: bool | str | None, mode: str) -> bool | st
     raise ValueError("scale_genes must be a bool, 'gene', 'rms', 'none', or None.")
 
 
+def _sample_has_non_integers(src, max_rows: int = 256) -> bool:
+    """Fast check whether a matrix slice contains non-integer floating values."""
+    n = min(src.shape[0], max_rows)
+    if n == 0:
+        return False
+    sl = src[:n]
+    vals = sl.data if sp.issparse(sl) else np.asarray(sl).ravel()
+    if vals.size == 0:
+        return False
+    return not bool(np.allclose(vals, np.rint(vals), atol=1e-4, rtol=0.0))
+
+
 def _prepare_query_matrix(
     adata: AnnData,
     *,
@@ -91,9 +111,13 @@ def _prepare_query_matrix(
     neutral_baseline: np.ndarray,
     layer: str | None = None,
     ref_target_sum: float | None = None,
+    ref_gene_lin_mean: np.ndarray | None = None,
     normalize: bool | None = None,
     log_transform: bool | None = None,
-) -> tuple[np.ndarray, bool, bool]:
+    effective_target_sum: float | None = None,
+    orig_has_log1p: bool | None = None,
+    orig_is_int: bool | None = None,
+) -> tuple[np.ndarray, bool, bool, float | None, bool, bool]:
     """Normalize (if raw counts) and align ``adata`` to reference ``var_names``."""
     if layer is None:
         if adata.X is None:
@@ -104,14 +128,37 @@ def _prepare_query_matrix(
             raise KeyError(f"query_adata.layers[{layer!r}] not found.")
         src = adata.layers[layer]
 
+    has_log1p = layer is None and "log1p" in adata.uns
+
     # Classify input scale on ALL measured query genes BEFORE aligning to ref var_names.
     if normalize is None and log_transform is None:
         scale_kind, _ = pp._classify_expression_scale(src, adata.uns, from_x=(layer is None))
         do_norm = scale_kind in ("raw_counts", "non_integer_counts")
         do_log = scale_kind in ("raw_counts", "non_integer_counts", "normalized_linear")
+        is_int = scale_kind == "raw_counts"
     else:
         do_norm = bool(normalize) if normalize is not None else False
         do_log = do_norm if log_transform is None else bool(log_transform)
+        is_int = (
+            orig_is_int
+            if orig_is_int is not None
+            else (not _sample_has_non_integers(src) if do_norm else False)
+        )
+        # Guard against post-map_query in-place normalization / log1p on query_adata.X.
+        if do_log:
+            if layer is None and orig_has_log1p is False and has_log1p:
+                raise ValueError(
+                    "query_adata appears to have been log1p-transformed in place after "
+                    "map_query() (adata.uns['log1p'] is now present). Pass raw counts via "
+                    "layer='counts' to map_query(), or call get_outputs()/diagnostics()/"
+                    "fit_residual_programs() before modifying query_adata.X in place."
+                )
+            if orig_is_int is True and _sample_has_non_integers(src):
+                raise ValueError(
+                    "query_adata values are no longer integer counts as seen during map_query() "
+                    "(was query_adata.X normalized or log1p-transformed in place?). Pass raw "
+                    "counts via layer='counts' to map_query(), or keep query_adata.X unmodified."
+                )
 
     if adata.var_names.has_duplicates:
         raise ValueError(
@@ -128,14 +175,49 @@ def _prepare_query_matrix(
         )
     src_cols = [q_map[var_names[j]] for j in obs_pos]
 
+    eff_ts: float | None = None
     if do_norm:
-        target_sum = 1e4 if ref_target_sum is None else float(ref_target_sum)
+        base_ts = 1e4 if ref_target_sum is None else float(ref_target_sum)
         tot = np.asarray(src.sum(axis=1)).ravel().astype(np.float64)
-        factors = (target_sum / np.where(tot > 0, tot, 1.0)).astype(np.float32)
         if sp.issparse(src):
             sub = sp.csr_matrix(src, dtype=np.float32)[:, src_cols].toarray()
         else:
             sub = np.asarray(src, dtype=np.float32)[:, src_cols].copy()
+
+        if effective_target_sum is not None:
+            eff_ts = float(effective_target_sum)
+        else:
+            eff_ts = base_ts
+            if ref_gene_lin_mean is not None:
+                ref_obs_mass = float(
+                    np.asarray(ref_gene_lin_mean, dtype=np.float64)[obs_mask].sum()
+                )
+                f_ref = ref_obs_mass / max(base_ts, 1e-6)
+                if 0.0 < f_ref < 0.98:
+                    tot_obs = sub.astype(np.float64).sum(axis=1)
+                    pos_m = tot > 0
+                    f_qry = (
+                        float(np.median(tot_obs[pos_m] / tot[pos_m])) if bool(pos_m.any()) else 1.0
+                    )
+                    gene_panel_frac = len(obs_pos) / max(adata.n_vars, 1)
+                    mass_ratio = f_qry / max(f_ref, 1e-6)
+                    is_strict_subset = len(obs_pos) == adata.n_vars
+                    is_targeted_panel = (
+                        gene_panel_frac >= 0.35 and mass_ratio >= 1.40 and f_ref < 0.90
+                    ) or (f_qry >= 0.70 and mass_ratio >= 2.0 and f_ref < 0.90)
+                    if (is_strict_subset or is_targeted_panel) and f_qry > 1e-6:
+                        eff_ts = ref_obs_mass / f_qry
+                        warnings.warn(
+                            f"query_adata appears to be a targeted or pre-subsetted gene panel "
+                            f"({len(obs_pos)}/{adata.n_vars} genes match the reference, capturing "
+                            f"{f_qry:.0%} of query counts vs {f_ref:.0%} in the reference); "
+                            f"scaling normalization target_sum from {base_ts:.0f} to {eff_ts:.0f} "
+                            "to match the reference expression scale.",
+                            UserWarning,
+                            stacklevel=3,
+                        )
+
+        factors = (eff_ts / np.where(tot > 0, tot, 1.0)).astype(np.float32)
         sub *= factors[:, None]
         if do_log:
             if (sub < 0).any():
@@ -158,7 +240,7 @@ def _prepare_query_matrix(
     if len(obs_pos) < len(var_names):
         aligned[:, ~obs_mask] = neutral_baseline[~obs_mask][None, :]
     aligned[:, obs_pos] = sub
-    return aligned, do_norm, do_log
+    return aligned, do_norm, do_log, eff_ts, has_log1p, is_int
 
 
 def _subtract_batch_offset(
@@ -887,11 +969,27 @@ class PathVelo:
         self._query_reuse_ref_batches: bool = False
         self._query_do_norm: bool = False
         self._query_do_log: bool = False
+        self._query_effective_target_sum: float | None = None
+        self._query_orig_has_log1p: bool = False
+        self._query_orig_is_int: bool = False
         self._ref_target_sum: float | None = (
             float(pre_meta["target_sum"])
             if isinstance(pre_meta, dict) and pre_meta.get("target_sum") is not None
             else None
         )
+        ref_gene_lin_mean: np.ndarray | None = None
+        if (
+            mode == "expression"
+            and s.size > 0
+            and float(s.min()) >= -1e-6
+            and float(s.max()) <= 20.0
+        ):
+            lin_sum = np.zeros(s.shape[1], dtype=np.float64)
+            for start in range(0, len(s), 8192):
+                blk = np.maximum(s[start : start + 8192].astype(np.float64), 0.0)
+                lin_sum += np.expm1(blk).sum(axis=0)
+            ref_gene_lin_mean = (lin_sum / float(len(s))).astype(np.float32)
+        self._ref_gene_lin_mean: np.ndarray | None = ref_gene_lin_mean
         self._last_kl_weight: float = 1.0
         self.license_metadata: dict[str, object] | None = None
         self._init_fp: str = self._weights_fingerprint()
@@ -916,6 +1014,12 @@ class PathVelo:
     def batch_bias(self) -> np.ndarray | None:
         """Zero-centered per-batch gene bias ``(n_batches, n_genes)`` in scaled units, or None."""
         delta = self.module.centered_batch_bias()
+        return None if delta is None else delta.detach().cpu().numpy()
+
+    @property
+    def query_bias(self) -> np.ndarray | None:
+        """Observed-gene masked per-query-batch bias ``(n_query_batches, n_genes)``, or None."""
+        delta = self.module.effective_query_bias()
         return None if delta is None else delta.detach().cpu().numpy()
 
     def __repr__(self) -> str:
@@ -1303,13 +1407,14 @@ class PathVelo:
             tol = 1e-5 * max(float(s_q[0].item()), 1.0) if len(s_q) else 0.0
             q_basis_cpu = u_q[:, s_q > tol].contiguous()
 
-        aligned_s, do_norm, do_log = _prepare_query_matrix(
+        aligned_s, do_norm, do_log, eff_ts, orig_has_log1p, orig_is_int = _prepare_query_matrix(
             query_adata,
             var_names=self.var_names,
             obs_mask=obs_mask,
             neutral_baseline=neutral_baseline,
             layer=layer,
             ref_target_sum=self._ref_target_sum,
+            ref_gene_lin_mean=self._ref_gene_lin_mean,
             normalize=normalize,
         )
 
@@ -1416,7 +1521,13 @@ class PathVelo:
         q_model._query_reuse_ref_batches = bool(reuse_reference_batches)
         q_model._query_do_norm = bool(do_norm)
         q_model._query_do_log = bool(do_log)
+        q_model._query_effective_target_sum = eff_ts
+        q_model._query_orig_has_log1p = bool(orig_has_log1p)
+        q_model._query_orig_is_int = bool(orig_is_int)
         q_model._ref_target_sum = self._ref_target_sum
+        q_model._ref_gene_lin_mean = (
+            None if self._ref_gene_lin_mean is None else self._ref_gene_lin_mean.copy()
+        )
         q_model._last_kl_weight = eff_kl
         q_model.license_metadata = (
             None if self.license_metadata is None else dict(self.license_metadata)
@@ -2700,7 +2811,7 @@ class PathVelo:
         include_residual_latent
             When ``False``, omits cell-level residual arrays (``latent``,
             ``velocity_gp``) from ``residual_`` to keep reference checkpoints compact
-            (~5 MB) for distribution and :meth:`load_reference`.
+            (~10–15 MB) for distribution and :meth:`load_reference`.
         license_metadata
             Optional dictionary of dataset / provenance / license metadata stored in
             the checkpoint (pure Python primitives).
@@ -2742,6 +2853,11 @@ class PathVelo:
             "is_fitted": True,
             "velocity_fitted": bool(self._velocity_fitted),
             "ref_target_sum": None if self._ref_target_sum is None else float(self._ref_target_sum),
+            "ref_gene_lin_mean": (
+                None
+                if self._ref_gene_lin_mean is None
+                else torch.from_numpy(self._ref_gene_lin_mean.copy())
+            ),
             "kl_weight": float(self._last_kl_weight),
             "license_metadata": lic_payload,
         }
@@ -2759,6 +2875,13 @@ class PathVelo:
                 "query_reuse_ref_batches": bool(self._query_reuse_ref_batches),
                 "query_do_norm": bool(self._query_do_norm),
                 "query_do_log": bool(self._query_do_log),
+                "query_effective_target_sum": (
+                    None
+                    if self._query_effective_target_sum is None
+                    else float(self._query_effective_target_sum)
+                ),
+                "query_orig_has_log1p": bool(self._query_orig_has_log1p),
+                "query_orig_is_int": bool(self._query_orig_is_int),
                 "query_strict_orth": bool(self.module.query_orth_basis is not None),
             }
         torch.save(payload, path)
@@ -2882,8 +3005,15 @@ class PathVelo:
         model._query_reuse_ref_batches = False
         model._query_do_norm = False
         model._query_do_log = False
+        model._query_effective_target_sum = None
+        model._query_orig_has_log1p = False
+        model._query_orig_is_int = False
         ref_ts = checkpoint.get("ref_target_sum")
         model._ref_target_sum = None if ref_ts is None else float(ref_ts)
+        ref_lin = checkpoint.get("ref_gene_lin_mean")
+        model._ref_gene_lin_mean = (
+            None if ref_lin is None else ref_lin.cpu().numpy().astype(np.float32)
+        )
         model._last_kl_weight = float(checkpoint.get("kl_weight", 1.0))
         lic = checkpoint.get("license_metadata")
         model.license_metadata = None if lic is None else dict(lic)
@@ -2974,8 +3104,16 @@ class PathVelo:
         model._query_reuse_ref_batches = bool(qmeta.get("query_reuse_ref_batches", False))
         model._query_do_norm = bool(qmeta.get("query_do_norm", False))
         model._query_do_log = bool(qmeta.get("query_do_log", False))
+        q_eff_ts = qmeta.get("query_effective_target_sum")
+        model._query_effective_target_sum = None if q_eff_ts is None else float(q_eff_ts)
+        model._query_orig_has_log1p = bool(qmeta.get("query_orig_has_log1p", False))
+        model._query_orig_is_int = bool(qmeta.get("query_orig_is_int", False))
         ref_ts = checkpoint.get("ref_target_sum")
         model._ref_target_sum = None if ref_ts is None else float(ref_ts)
+        ref_lin = checkpoint.get("ref_gene_lin_mean")
+        model._ref_gene_lin_mean = (
+            None if ref_lin is None else ref_lin.cpu().numpy().astype(np.float32)
+        )
         model._last_kl_weight = float(checkpoint.get("kl_weight", 1.0))
         lic = checkpoint.get("license_metadata")
         model.license_metadata = None if lic is None else dict(lic)
@@ -3066,6 +3204,8 @@ class PathVelo:
             model._init_rate_fp = model._rate_weights_fingerprint()
         if (ref_ts := checkpoint.get("ref_target_sum")) is not None:
             model._ref_target_sum = float(ref_ts)
+        if (ref_lin := checkpoint.get("ref_gene_lin_mean")) is not None:
+            model._ref_gene_lin_mean = ref_lin.cpu().numpy().astype(np.float32)
         if "kl_weight" in checkpoint:
             model._last_kl_weight = float(checkpoint["kl_weight"])
         if (lic := checkpoint.get("license_metadata")) is not None:
@@ -3217,15 +3357,19 @@ class PathVelo:
         """Input expression array(s) and cluster-index array for ``adata``."""
         if self._is_mapped_query:
             assert self._query_obs_mask is not None and self._query_neutral_baseline is not None
-            s, _, _ = _prepare_query_matrix(
+            s, _, _, _, _, _ = _prepare_query_matrix(
                 adata,
                 var_names=self.var_names,
                 obs_mask=self._query_obs_mask,
                 neutral_baseline=self._query_neutral_baseline,
                 layer=self._query_layer,
                 ref_target_sum=self._ref_target_sum,
+                ref_gene_lin_mean=self._ref_gene_lin_mean,
                 normalize=self._query_do_norm,
                 log_transform=self._query_do_log,
+                effective_target_sum=self._query_effective_target_sum,
+                orig_has_log1p=self._query_orig_has_log1p,
+                orig_is_int=self._query_orig_is_int,
             )
             return None, s, None
         if adata is not self.adata and list(adata.var_names) != self.var_names:
