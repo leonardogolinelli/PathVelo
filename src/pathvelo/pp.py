@@ -546,6 +546,7 @@ def _check_counts_raw(matrix: Any, max_rows: int = 500) -> dict[str, Any]:
     row_sums = np.asarray(sub.sum(axis=1)).ravel().astype(np.float64)
     pos_sums = row_sums[row_sums > 0]
     row_sum_cv = float(pos_sums.std() / max(pos_sums.mean(), 1e-12)) if pos_sums.size > 1 else None
+    median_row_sum = float(np.median(pos_sums)) if pos_sums.size > 0 else 0.0
     if min_val < -1e-6:
         return {
             "looks_raw": False,
@@ -553,6 +554,7 @@ def _check_counts_raw(matrix: Any, max_rows: int = 500) -> dict[str, Any]:
             "min_value": min_val,
             "max_value": max_val,
             "row_sum_cv": row_sum_cv,
+            "median_row_sum": median_row_sum,
             "reason": "contains negative values (appears centered or scaled)",
         }
     if max_val <= 0.0:
@@ -561,6 +563,7 @@ def _check_counts_raw(matrix: Any, max_rows: int = 500) -> dict[str, Any]:
             "is_integer": True,
             "max_value": max_val,
             "row_sum_cv": row_sum_cv,
+            "median_row_sum": median_row_sum,
             "reason": "all zeros",
         }
     is_int = bool(np.all(np.abs(sample - np.rint(sample)) <= 1e-3))
@@ -570,6 +573,7 @@ def _check_counts_raw(matrix: Any, max_rows: int = 500) -> dict[str, Any]:
             "is_integer": True,
             "max_value": max_val,
             "row_sum_cv": row_sum_cv,
+            "median_row_sum": median_row_sum,
         }
     if row_sum_cv is not None and row_sum_cv < 1e-2:
         reason = "non-integer with near-constant library sizes (already library-size normalized)"
@@ -582,6 +586,7 @@ def _check_counts_raw(matrix: Any, max_rows: int = 500) -> dict[str, Any]:
         "is_integer": False,
         "max_value": max_val,
         "row_sum_cv": row_sum_cv,
+        "median_row_sum": median_row_sum,
         "reason": reason,
     }
 
@@ -669,13 +674,83 @@ def splicing_signal_quality(
     return q_min
 
 
+def _classify_expression_scale(
+    matrix: Any, adata_uns: Mapping[str, Any], *, from_x: bool
+) -> tuple[str, dict[str, Any]]:
+    """Classify a single expression matrix for ``mode='expression'`` preprocessing."""
+    chk = _check_counts_raw(matrix)
+    reason = chk.get("reason")
+    if reason in ("empty", "all zeros", "contains NaN or Inf"):
+        raise ValueError(f"Expression matrix is invalid ({reason}).")
+    if chk.get("min_value", 0.0) < -1e-6:
+        return "scaled_negative", chk
+    if chk["looks_raw"]:
+        return "raw_counts", chk
+    if from_x and "log1p" in adata_uns:
+        return "log1p", chk
+    row_sum_cv = chk.get("row_sum_cv")
+    median_sum = float(chk.get("median_row_sum") or 0.0)
+    if row_sum_cv is not None and row_sum_cv < 1e-2 and median_sum > 50.0:
+        return "normalized_linear", chk
+    if float(chk.get("max_value") or 0.0) <= 25.0:
+        return "log1p", chk
+    return "non_integer_counts", chk
+
+
+def _finalize_program_mask(
+    adata: AnnData,
+    *,
+    min_genes_per_program: int,
+    max_program_overlap: float | None,
+    n_unannotated: int,
+    raw_looks_valid: bool,
+) -> None:
+    """Prune under-populated programs and optionally append block-diagonal orphan factors."""
+    if n_unannotated == 0:
+        filter_genes_in_programs(adata, min_genes=min_genes_per_program)
+        if max_program_overlap is not None:
+            remove_redundant_programs(adata, max_program_overlap)
+            filter_genes_in_programs(adata, min_genes=min_genes_per_program)
+        return
+
+    mask = np.asarray(adata.varm["mask"], dtype=np.int8)
+    keep = mask.sum(axis=0) >= min_genes_per_program
+    if not np.any(keep):
+        hint = (
+            " (input count layers also appeared pre-normalized rather than raw integer counts)"
+            if not raw_looks_valid
+            else ""
+        )
+        raise ValueError(
+            f"No annotated program remained after HVG selection; relax min_genes_per_program{hint}."
+        )
+    adata.uns["terms"] = [n for n, k_ in zip(adata.uns["terms"], keep, strict=True) if k_]
+    adata.varm["mask"] = mask[:, keep]
+    if max_program_overlap is not None:
+        remove_redundant_programs(adata, max_program_overlap)
+    mask = np.asarray(adata.varm["mask"], dtype=np.int8)
+    n_annotated = int(mask.shape[1])
+    orphans = mask.sum(axis=1) == 0
+    n_orph = int(orphans.sum())
+    if n_orph > 0:
+        r = min(n_unannotated, n_orph)
+        extra = np.zeros((adata.n_vars, r), dtype=np.int8)
+        extra[orphans, :] = 1
+        adata.varm["mask"] = np.concatenate([mask, extra], axis=1)
+        adata.uns["terms"] = list(adata.uns["terms"]) + [f"unannotated_{i}" for i in range(r)]
+    _set_n_annotated(adata, "mask", n_annotated)
+
+
 def preprocess(
     adata: AnnData,
     gene_sets: Mapping[str, Iterable[str]] | str | Path = "reactome",
     *,
     mode: str = "splicing",
+    layer: str | None = None,
     n_top_genes: int | None = 2000,
     min_shared_counts: int = 20,
+    min_counts: int | None = None,
+    min_cells: int = 3,
     min_genes_per_program: int = 12,
     max_genes_per_program: int | None = None,
     max_program_overlap: float | None = None,
@@ -688,12 +763,14 @@ def preprocess(
     new_layer: str = "new",
     total_layer: str = "total",
 ) -> AnnData:
-    """Standard pipeline from raw counts to model-ready data.
+    """Standard pipeline from raw counts (or log1p expression) to model-ready data.
 
-    Supports both classical splicing RNA velocity (``mode='splicing'``, default,
-    using ``unspliced``/``spliced`` -> ``Mu``/``Ms``) and metabolic-labelling
-    RNA velocity (``mode='labeling'``, using ``new``/``total`` -> ``Mn``/``Mt``
-    such as scEU-seq, scNT-seq, sci-fate or scSLAM-seq).
+    Supports classical splicing RNA velocity (``mode='splicing'``, default,
+    using ``unspliced``/``spliced`` -> ``Mu``/``Ms``), metabolic-labelling RNA
+    velocity (``mode='labeling'``, using ``new``/``total`` -> ``Mn``/``Mt``),
+    and expression-only Regime-1 gene-program modelling (``mode='expression'``,
+    using ``adata.X`` or ``adata.layers[layer]`` without requiring splicing or
+    kNN moment smoothing).
 
     Steps performed in place:
 
@@ -703,20 +780,23 @@ def preprocess(
        retain all top highly variable genes and represent unannotated HVGs with
        ``n_unannotated`` block-diagonal residual factors (zero overlap with
        annotated programs);
-    2. keep genes with at least ``min_shared_counts`` counts in cells where
-       both layers have positive reads;
-    3. normalise each cell to the median total library size, applying the same
-       per-cell factor to both layers when ``shared_normalization=True``
-       (default), preserving biological shifts in ``u / (u + s)`` or
-       ``new / total``;
+    2. filter lowly expressed genes: in kinetic modes keep genes with at least
+       ``min_shared_counts`` counts in cells where both layers have positive
+       reads; in ``mode='expression'`` filter raw counts by ``min_counts``
+       (defaulting to ``min_shared_counts``) or already-log1p matrices by
+       ``min_cells`` detected cells;
+    3. normalise each cell to the median total library size (applying the same
+       per-cell factor to both layers when ``shared_normalization=True`` in
+       kinetic modes; in ``mode='expression'``, automatically detecting
+       pre-normalized or pre-log1p matrices so they are never double-logged);
     4. log-transform total expression and keep the ``n_top_genes`` most
        variable genes;
     5. drop annotated programs left with fewer than ``min_genes_per_program``
        genes (and near-duplicates if ``max_program_overlap`` is set);
-    6. build an exact neighbour graph (:func:`neighbor_graph`) on ``n_pcs``
-       principal components (within-batch when ``batch_key`` is set) and smooth
-       into ``Mu``/``Ms`` (splicing) or ``Mn``/``Mt`` (labeling);
-    7. store the ``k`` nearest neighbours of every cell (:func:`knn_indices`).
+    6. in kinetic modes only: build an exact neighbour graph
+       (:func:`neighbor_graph`) on ``n_pcs`` principal components (within-batch
+       when ``batch_key`` is set), smooth into ``Mu``/``Ms`` or ``Mn``/``Mt``,
+       and store the ``k`` nearest neighbours (:func:`knn_indices`).
 
     Only scanpy and scikit-learn are required.
 
@@ -728,29 +808,41 @@ def preprocess(
         :func:`list_builtin_gene_sets`), path to a local GMT file, or a
         mapping from program name to genes.
     mode
-        ``'splicing'`` (default, ``unspliced``/``spliced``) or ``'labeling'``
-        (``new``/``total`` metabolic-labelling counts).
+        ``'splicing'`` (default, ``unspliced``/``spliced``), ``'labeling'``
+        (``new``/``total``), or ``'expression'`` (single expression matrix for
+        Regime-1 gene-program inference without RNA velocity).
+    layer
+        Optional layer in ``adata.layers`` used as input when
+        ``mode='expression'`` (for example ``layer='counts'``). Processed
+        log1p-normalised expression is written to ``adata.X`` while leaving
+        ``adata.layers[layer]`` untouched.
     n_top_genes
         Number of highly variable genes to keep, or ``None`` to skip HVG
-        subsetting and keep all genes surviving ``min_shared_counts``.
+        subsetting.
     min_shared_counts
-        Minimum counts of a gene in cells where both layers are detected.
+        Minimum counts of a gene in cells where both layers are detected
+        (kinetic modes), and fallback for ``min_counts`` in ``mode='expression'``.
+    min_counts
+        Minimum total counts per gene for raw-count inputs in
+        ``mode='expression'`` (defaults to ``min_shared_counts``).
+    min_cells
+        Minimum number of expressing cells per gene for pre-normalized or
+        pre-log1p inputs in ``mode='expression'`` (default ``3``).
     min_genes_per_program, max_genes_per_program
         Size limits of a program, counted on the genes present in the data.
     max_program_overlap
         Highest Jaccard overlap allowed between two programs; ``None`` keeps all.
     n_unannotated
         Optional number of block-diagonal unannotated residual factors covering
-        highly variable genes absent from ``gene_sets`` (default ``0``). Use
-        ``8``–``16`` with sparse or narrow pathway libraries so Regime 2 retains
-        all ``n_top_genes`` dynamic HVGs without distorting annotated programs.
+        highly variable genes absent from ``gene_sets`` (default ``0``).
     n_pcs, n_neighbors
-        Principal components and neighbours used for the graph and the smoothing.
+        Principal components and neighbours used for the graph and the smoothing
+        (kinetic modes only).
     k
-        Nearest neighbours stored for training.
+        Nearest neighbours stored for training (kinetic modes only).
     shared_normalization
         If ``True`` (default), normalise both layers by the same total-count
-        library-size factor per cell.
+        library-size factor per cell (kinetic modes only).
     batch_key
         Optional column of ``adata.obs`` identifying technical replicate
         batches (or pulse/chase conditions). Do **not** pass confounded
@@ -765,12 +857,136 @@ def preprocess(
     """
     import scanpy as sc
 
-    if mode not in ("splicing", "labeling"):
-        raise ValueError("mode must be 'splicing' or 'labeling'.")
+    if mode not in ("splicing", "labeling", "expression"):
+        raise ValueError("mode must be 'splicing', 'labeling', or 'expression'.")
     if n_unannotated < 0:
         raise ValueError("n_unannotated must be non-negative.")
     if n_top_genes is not None and n_top_genes <= 0:
         raise ValueError("n_top_genes must be a positive integer or None.")
+    if batch_key is not None and batch_key not in adata.obs:
+        raise KeyError(f"adata.obs[{batch_key!r}] not found.")
+
+    if mode == "expression":
+        if layer is not None and layer not in adata.layers:
+            raise KeyError(f"adata.layers[{layer!r}] not found.")
+        src = adata.layers[layer] if layer is not None else adata.X
+        if src is None:
+            raise ValueError("adata.X is None; pass layer=... or populate adata.X.")
+
+        prev_meta = adata.uns.get("pathvelo_preprocess")
+        input_scale, chk = _classify_expression_scale(src, adata.uns, from_x=(layer is None))
+        if (
+            isinstance(prev_meta, dict)
+            and prev_meta.get("mode") == "expression"
+            and input_scale == "log1p"
+            and layer is None
+        ):
+            warnings.warn(
+                "adata appears to have already been preprocessed in mode='expression'; "
+                "skipping library-size normalization and log1p.",
+                UserWarning,
+                stacklevel=2,
+            )
+        if input_scale == "scaled_negative":
+            warnings.warn(
+                "Expression matrix contains negative values (appears scaled/centered); "
+                "skipping library-size normalization and log1p.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+        adata.X = (
+            src.astype(np.float32).copy()
+            if sp.issparse(src)
+            else np.asarray(src, dtype=np.float32).copy()
+        )
+        total_size = (
+            np.asarray(adata.X.sum(axis=1)).ravel()
+            if input_scale in ("raw_counts", "non_integer_counts")
+            else None
+        )
+
+        add_gene_programs(
+            adata, gene_sets, min_genes=min_genes_per_program, max_genes=max_genes_per_program
+        )
+        if n_unannotated == 0:
+            adata._inplace_subset_var(adata.varm["mask"].sum(axis=1) > 0)
+
+        if input_scale in ("raw_counts", "non_integer_counts"):
+            count_thresh = min_shared_counts if min_counts is None else min_counts
+            gene_totals = np.asarray(adata.X.sum(axis=0)).ravel()
+            keep_genes = gene_totals >= count_thresh if count_thresh > 0 else gene_totals > 0
+            adata._inplace_subset_var(keep_genes)
+            if adata.n_vars == 0:
+                raise ValueError(
+                    f"No genes survived min_counts={count_thresh}; "
+                    "lower min_counts or check gene symbols."
+                )
+        elif input_scale in ("log1p", "normalized_linear"):
+            cell_thresh = min(max(int(min_cells), 1), adata.n_obs)
+            detected = np.asarray((adata.X > 0).sum(axis=0)).ravel()
+            adata._inplace_subset_var(detected >= cell_thresh)
+            if adata.n_vars == 0:
+                raise ValueError(
+                    f"No genes survived min_cells={cell_thresh}; "
+                    "lower min_cells or check gene symbols."
+                )
+        else:
+            dense_x = to_dense(adata.X)
+            adata._inplace_subset_var(dense_x.std(axis=0) > 1e-8)
+            if adata.n_vars == 0:
+                raise ValueError("No non-constant genes remained in expression matrix.")
+
+        normalized = False
+        logged = False
+        if input_scale in ("raw_counts", "non_integer_counts"):
+            assert total_size is not None
+            factors = np.median(total_size) / np.where(total_size > 0, total_size, 1.0)
+            adata.X = _scale_rows(adata.X, factors)
+            adata.uns.pop("log1p", None)
+            sc.pp.log1p(adata)
+            normalized = True
+            logged = True
+        elif input_scale == "normalized_linear":
+            adata.uns.pop("log1p", None)
+            sc.pp.log1p(adata)
+            logged = True
+
+        if n_top_genes is not None and adata.n_vars > n_top_genes:
+            if input_scale == "scaled_negative":
+                gene_var = to_dense(adata.X).var(axis=0)
+                top_idx = np.argsort(-gene_var)[:n_top_genes]
+                keep_hvg = np.zeros(adata.n_vars, dtype=bool)
+                keep_hvg[top_idx] = True
+                adata.var["highly_variable"] = keep_hvg
+                adata._inplace_subset_var(keep_hvg)
+            else:
+                sc.pp.highly_variable_genes(adata, n_top_genes=n_top_genes)
+                adata._inplace_subset_var(adata.var["highly_variable"].to_numpy())
+
+        _finalize_program_mask(
+            adata,
+            min_genes_per_program=min_genes_per_program,
+            max_program_overlap=max_program_overlap,
+            n_unannotated=n_unannotated,
+            raw_looks_valid=True,
+        )
+        adata.uns["pathvelo_preprocess"] = {
+            "mode": "expression",
+            "batch_key": batch_key,
+            "source_layer": layer,
+            "input_scale": input_scale,
+            "normalized": normalized,
+            "logged": logged,
+            "raw_looks_valid": bool(chk["looks_raw"]),
+        }
+        return adata
+
+    if layer is not None:
+        raise ValueError(
+            "layer is only used with mode='expression'; kinetic modes use unspliced/spliced "
+            "or new_layer/total_layer."
+        )
     if batch_key is None and n_neighbors <= k:
         raise ValueError(
             f"n_neighbors ({n_neighbors}) must exceed k ({k}) when batch_key is None "
@@ -779,11 +995,9 @@ def preprocess(
 
     first_layer = "unspliced" if mode == "splicing" else new_layer
     second_layer = "spliced" if mode == "splicing" else total_layer
-    for layer in (first_layer, second_layer):
-        if layer not in adata.layers:
-            raise KeyError(f"adata.layers[{layer!r}] with raw counts is required.")
-    if batch_key is not None and batch_key not in adata.obs:
-        raise KeyError(f"adata.obs[{batch_key!r}] not found.")
+    for req_layer in (first_layer, second_layer):
+        if req_layer not in adata.layers:
+            raise KeyError(f"adata.layers[{req_layer!r}] with raw counts is required.")
 
     # Warn if input count layers appear already preprocessed, library-size normalized, or scaled.
     already_preprocessed = (
@@ -872,41 +1086,13 @@ def preprocess(
         sc.pp.highly_variable_genes(adata, n_top_genes=min(n_top_genes, adata.n_vars))
         adata._inplace_subset_var(adata.var["highly_variable"].to_numpy())
 
-    if n_unannotated == 0:
-        filter_genes_in_programs(adata, min_genes=min_genes_per_program)
-        if max_program_overlap is not None:
-            remove_redundant_programs(adata, max_program_overlap)
-            filter_genes_in_programs(adata, min_genes=min_genes_per_program)
-    else:
-        # Keep all selected HVGs; prune only under-populated annotated programs, then add
-        # block-diagonal orphan-only residual factors covering genes outside all programs.
-        mask = np.asarray(adata.varm["mask"], dtype=np.int8)
-        keep = mask.sum(axis=0) >= min_genes_per_program
-        if not np.any(keep):
-            hint = (
-                " (input count layers also appeared pre-normalized rather than raw integer counts)"
-                if not raw_looks_valid
-                else ""
-            )
-            raise ValueError(
-                "No annotated program remained after HVG selection; "
-                f"relax min_genes_per_program{hint}."
-            )
-        adata.uns["terms"] = [n for n, k_ in zip(adata.uns["terms"], keep, strict=True) if k_]
-        adata.varm["mask"] = mask[:, keep]
-        if max_program_overlap is not None:
-            remove_redundant_programs(adata, max_program_overlap)
-        mask = np.asarray(adata.varm["mask"], dtype=np.int8)
-        n_annotated = int(mask.shape[1])
-        orphans = mask.sum(axis=1) == 0
-        n_orph = int(orphans.sum())
-        if n_orph > 0:
-            r = min(n_unannotated, n_orph)
-            extra = np.zeros((adata.n_vars, r), dtype=np.int8)
-            extra[orphans, :] = 1
-            adata.varm["mask"] = np.concatenate([mask, extra], axis=1)
-            adata.uns["terms"] = list(adata.uns["terms"]) + [f"unannotated_{i}" for i in range(r)]
-        _set_n_annotated(adata, "mask", n_annotated)
+    _finalize_program_mask(
+        adata,
+        min_genes_per_program=min_genes_per_program,
+        max_program_overlap=max_program_overlap,
+        n_unannotated=n_unannotated,
+        raw_looks_valid=raw_looks_valid,
+    )
 
     n_pcs = min(n_pcs, adata.n_vars - 1, adata.n_obs - 1)
     sc.pp.pca(adata, n_comps=n_pcs)

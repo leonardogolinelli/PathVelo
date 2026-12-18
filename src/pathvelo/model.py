@@ -20,6 +20,7 @@ from .module import PathVeloModule
 
 _PROGRAM_PROJECTIONS = ("pinv", "jvp", "dual")
 _KINETIC_MODES = ("splicing", "labeling")
+_MODES = ("splicing", "labeling", "expression")
 
 #: Model outputs that are averaged over posterior samples when ``n_samples > 0``.
 _SAMPLED_OUTPUTS = (
@@ -222,9 +223,23 @@ class PathVelo:
     ----------
     adata
         Annotated data with smoothed unspliced and spliced abundances in
-        ``adata.layers``, a binary gene x program mask in ``adata.varm`` and
+        ``adata.layers`` (or single-matrix expression in ``adata.X`` /
+        ``adata.layers[layer]`` when ``mode='expression'``), a binary
+        gene x program mask in ``adata.varm`` and, in kinetic modes,
         nearest-neighbour indices in ``adata.obsm``. See
-        :func:`pathvelo.pp.preprocess` for a pipeline that produces all three.
+        :func:`pathvelo.pp.preprocess` for a pipeline that produces these.
+    mode
+        ``'splicing'`` (default, ``unspliced``/``spliced``), ``'labeling'``
+        (``new``/``total`` metabolic-labelling kinetics), or ``'expression'``
+        (Regime-1 gene-program VAE on a single expression matrix without
+        splicing layers or velocity).
+    layer
+        Optional key in ``adata.layers`` read when ``mode='expression'``
+        (default ``None`` reads ``adata.X``). Note that
+        ``pp.preprocess(..., mode='expression', layer='counts')`` writes
+        processed log1p-normalised expression to ``adata.X`` while preserving
+        raw counts in ``adata.layers['counts']``; leave ``layer=None`` here
+        after calling ``pp.preprocess``.
     n_hidden, n_layers, dropout
         Size of the encoder and rate-decoder MLPs.
     cluster_key
@@ -293,6 +308,7 @@ class PathVelo:
         adata: AnnData,
         *,
         mode: str = "splicing",
+        layer: str | None = None,
         n_hidden: int = 128,
         n_layers: int = 1,
         dropout: float = 0.0,
@@ -315,44 +331,76 @@ class PathVelo:
         _saved_program_names: list[str] | None = None,
         _saved_cluster_categories: list[str] | None = None,
     ):
-        if mode not in _KINETIC_MODES:
-            raise ValueError(f"mode must be one of {_KINETIC_MODES}.")
+        if mode not in _MODES:
+            raise ValueError(f"mode must be one of {_MODES}.")
         if program_projection not in _PROGRAM_PROJECTIONS:
             raise ValueError(f"program_projection must be one of {_PROGRAM_PROJECTIONS}.")
         if degradation not in ("gene", "cell"):
             raise ValueError("degradation must be 'gene' or 'cell'.")
-        if cluster_key is not None and cluster_key not in adata.obs:
-            raise KeyError(f"adata.obs[{cluster_key!r}] not found.")
-        if batch_key is not None and batch_key not in adata.obs:
-            raise KeyError(f"adata.obs[{batch_key!r}] not found.")
-        if labeling_time_key is not None:
-            if mode != "labeling":
-                raise ValueError("labeling_time_key can only be used with mode='labeling'.")
-            if labeling_time_key not in adata.obs:
-                raise KeyError(f"adata.obs[{labeling_time_key!r}] not found.")
 
-        if unspliced_layer is None:
-            unspliced_layer = "Mu" if mode == "splicing" else "Mn"
-        if spliced_layer is None:
-            spliced_layer = "Ms" if mode == "splicing" else "Mt"
-        pre_hint = (
-            "pathvelo.pp.preprocess(adata, mode='labeling')"
-            if mode == "labeling"
-            else "pathvelo.pp.preprocess(adata)"
-        )
-        for layer in (unspliced_layer, spliced_layer):
-            if layer not in adata.layers:
-                raise KeyError(f"adata.layers[{layer!r}] not found; run {pre_hint} first.")
-        if mask_key not in adata.varm:
-            raise KeyError(
-                f"adata.varm[{mask_key!r}] not found; run pathvelo.pp.preprocess(adata) or "
-                "pathvelo.pp.add_gene_programs(adata, ...) first."
+        if mode == "expression":
+            if cluster_key is not None:
+                raise ValueError(
+                    "cluster_key is only used by the kinetic rate decoder and cannot be set in "
+                    "mode='expression'."
+                )
+            if labeling_time_key is not None:
+                raise ValueError("labeling_time_key can only be used with mode='labeling'.")
+            if unspliced_layer is not None or spliced_layer is not None:
+                raise ValueError(
+                    "unspliced_layer and spliced_layer are not used in mode='expression'; "
+                    "pass layer=... (or leave layer=None to use adata.X)."
+                )
+            if batch_key is not None and batch_key not in adata.obs:
+                raise KeyError(f"adata.obs[{batch_key!r}] not found.")
+            if layer is not None and layer not in adata.layers:
+                raise KeyError(f"adata.layers[{layer!r}] not found.")
+            if layer is None and adata.X is None:
+                raise ValueError("adata.X is None; pass layer=... or populate adata.X.")
+            if mask_key not in adata.varm:
+                raise KeyError(
+                    f"adata.varm[{mask_key!r}] not found; run "
+                    "pathvelo.pp.preprocess(adata, mode='expression') or "
+                    "pathvelo.pp.add_gene_programs(adata, ...) first."
+                )
+        else:
+            if layer is not None:
+                raise ValueError(
+                    "layer is only used with mode='expression'; use unspliced_layer and "
+                    "spliced_layer for kinetic modes."
+                )
+            if cluster_key is not None and cluster_key not in adata.obs:
+                raise KeyError(f"adata.obs[{cluster_key!r}] not found.")
+            if batch_key is not None and batch_key not in adata.obs:
+                raise KeyError(f"adata.obs[{batch_key!r}] not found.")
+            if labeling_time_key is not None:
+                if mode != "labeling":
+                    raise ValueError("labeling_time_key can only be used with mode='labeling'.")
+                if labeling_time_key not in adata.obs:
+                    raise KeyError(f"adata.obs[{labeling_time_key!r}] not found.")
+
+            if unspliced_layer is None:
+                unspliced_layer = "Mu" if mode == "splicing" else "Mn"
+            if spliced_layer is None:
+                spliced_layer = "Ms" if mode == "splicing" else "Mt"
+            pre_hint = (
+                "pathvelo.pp.preprocess(adata, mode='labeling')"
+                if mode == "labeling"
+                else "pathvelo.pp.preprocess(adata)"
             )
-        if neighbors_key not in adata.obsm:
-            raise KeyError(
-                f"adata.obsm[{neighbors_key!r}] not found; run pathvelo.pp.preprocess(adata) or "
-                "pathvelo.pp.knn_indices(adata) first."
-            )
+            for req_layer in (unspliced_layer, spliced_layer):
+                if req_layer not in adata.layers:
+                    raise KeyError(f"adata.layers[{req_layer!r}] not found; run {pre_hint} first.")
+            if mask_key not in adata.varm:
+                raise KeyError(
+                    f"adata.varm[{mask_key!r}] not found; run pathvelo.pp.preprocess(adata) or "
+                    "pathvelo.pp.add_gene_programs(adata, ...) first."
+                )
+            if neighbors_key not in adata.obsm:
+                raise KeyError(
+                    f"adata.obsm[{neighbors_key!r}] not found; run "
+                    "pathvelo.pp.preprocess(adata) or pathvelo.pp.knn_indices(adata) first."
+                )
 
         pre_meta = adata.uns.get("pathvelo_preprocess")
         if _saved_program_names is None and isinstance(pre_meta, dict):
@@ -364,7 +412,11 @@ class PathVelo:
                     UserWarning,
                     stacklevel=2,
                 )
-            if "batch_key" in pre_meta and pre_meta.get("batch_key") != batch_key:
+            if (
+                mode != "expression"
+                and "batch_key" in pre_meta
+                and pre_meta.get("batch_key") != batch_key
+            ):
                 warnings.warn(
                     f"adata was preprocessed with batch_key={pre_meta.get('batch_key')!r}, but "
                     f"PathVelo was initialized with batch_key={batch_key!r}; pass the same "
@@ -398,17 +450,58 @@ class PathVelo:
                 if names is not None and len(names) == mask.shape[1]
                 else [f"GP_{i}" for i in range(mask.shape[1])]
             )
-        u = to_dense(adata.layers[unspliced_layer])
-        s = to_dense(adata.layers[spliced_layer])
-        if not np.isfinite(u).all():
-            raise ValueError(f"adata.layers[{unspliced_layer!r}] contains NaN or infinite values.")
-        if not np.isfinite(s).all():
-            raise ValueError(f"adata.layers[{spliced_layer!r}] contains NaN or infinite values.")
-        total = u + s if mode == "splicing" else s
-        scale = total.std(axis=0) if scale_genes else np.ones(adata.n_vars)
-        scale = np.where(scale > 0, scale, 1.0).astype(np.float32)
-        u_scale = np.where((u_std := u.std(axis=0)) > 0, u_std, 1.0).astype(np.float32)
-        s_scale = np.where((s_std := s.std(axis=0)) > 0, s_std, 1.0).astype(np.float32)
+
+        if mode == "expression":
+            expr_src = adata.X if layer is None else adata.layers[layer]
+            if _saved_program_names is None and layer is not None:
+                if (
+                    isinstance(pre_meta, dict)
+                    and pre_meta.get("mode") == "expression"
+                    and pre_meta.get("source_layer") == layer
+                ):
+                    warnings.warn(
+                        f"adata was preprocessed with mode='expression' from layer={layer!r}, "
+                        "which wrote log1p-normalized expression to adata.X while preserving raw "
+                        f"counts in adata.layers[{layer!r}]; omit layer= (use default layer=None) "
+                        "to train on the preprocessed adata.X.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                elif pp._check_counts_raw(expr_src)["looks_raw"]:
+                    warnings.warn(
+                        f"adata.layers[{layer!r}] looks like raw integer counts; Gaussian MSE "
+                        "training works best on log1p library-normalized expression (run "
+                        f"pathvelo.pp.preprocess(adata, mode='expression', layer={layer!r}) and "
+                        "pass layer=None to PathVelo).",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+            s = to_dense(expr_src)
+            if not np.isfinite(s).all():
+                src_label = "adata.X" if layer is None else f"adata.layers[{layer!r}]"
+                raise ValueError(f"{src_label} contains NaN or infinite values.")
+            total = s
+            scale = total.std(axis=0) if scale_genes else np.ones(adata.n_vars)
+            scale = np.where(scale > 0, scale, 1.0).astype(np.float32)
+            u_scale = np.ones(adata.n_vars, dtype=np.float32)
+            s_scale = np.where((s_std := s.std(axis=0)) > 0, s_std, 1.0).astype(np.float32)
+        else:
+            assert unspliced_layer is not None and spliced_layer is not None
+            u = to_dense(adata.layers[unspliced_layer])
+            s = to_dense(adata.layers[spliced_layer])
+            if not np.isfinite(u).all():
+                raise ValueError(
+                    f"adata.layers[{unspliced_layer!r}] contains NaN or infinite values."
+                )
+            if not np.isfinite(s).all():
+                raise ValueError(
+                    f"adata.layers[{spliced_layer!r}] contains NaN or infinite values."
+                )
+            total = u + s if mode == "splicing" else s
+            scale = total.std(axis=0) if scale_genes else np.ones(adata.n_vars)
+            scale = np.where(scale > 0, scale, 1.0).astype(np.float32)
+            u_scale = np.where((u_std := u.std(axis=0)) > 0, u_std, 1.0).astype(np.float32)
+            s_scale = np.where((s_std := s.std(axis=0)) > 0, s_std, 1.0).astype(np.float32)
 
         time_scale = 1.0
         if labeling_time_key is not None:
@@ -442,6 +535,7 @@ class PathVelo:
             k: _python_scalar(v)
             for k, v in dict(
                 mode=str(mode),
+                layer=None if layer is None else str(layer),
                 n_hidden=int(n_hidden),
                 n_layers=int(n_layers),
                 dropout=float(dropout),
@@ -449,8 +543,8 @@ class PathVelo:
                 cluster_embedding_dim=int(cluster_embedding_dim),
                 batch_key=batch_key,
                 labeling_time_key=labeling_time_key,
-                unspliced_layer=str(unspliced_layer),
-                spliced_layer=str(spliced_layer),
+                unspliced_layer=None if unspliced_layer is None else str(unspliced_layer),
+                spliced_layer=None if spliced_layer is None else str(spliced_layer),
                 mask_key=str(mask_key),
                 program_names_key=str(program_names_key),
                 neighbors_key=str(neighbors_key),
@@ -485,7 +579,9 @@ class PathVelo:
         self.residual_: dict[str, object] | None = None
         self._mask_hash: str = _mask_sha256(mask)
         self._is_fitted: bool = False
+        self._velocity_fitted: bool = False
         self._init_fp: str = self._weights_fingerprint()
+        self._init_rate_fp: str = self._rate_weights_fingerprint()
 
     @property
     def gene_scale(self) -> np.ndarray:
@@ -515,7 +611,7 @@ class PathVelo:
         self,
         *,
         epochs_vae: int = 400,
-        epochs_velocity: int = 150,
+        epochs_velocity: int | None = None,
         batch_size: int = 256,
         lr_vae: float = 1e-2,
         lr_velocity: float = 5e-3,
@@ -591,60 +687,78 @@ class PathVelo:
         One row per epoch with the training (and validation) losses. The
         history of all calls is kept in :attr:`history`.
         """
-        u, s, cluster = self._arrays(self.adata)
-        neighbors = np.asarray(self.adata.obsm[self._hparams["neighbors_key"]])
-        if neighbors.min() < 0 or neighbors.max() >= self.adata.n_obs:
-            raise ValueError("Neighbour indices must lie in [0, n_cells).")
-        # Guard against reordered/subsetted AnnData where positional knn_indices went stale.
-        if "distances" in self.adata.obsp and neighbors.shape[1] > 0:
-            dist_csr = sp.csr_matrix(self.adata.obsp["distances"])
-            if dist_csr.shape == (self.adata.n_obs, self.adata.n_obs):
-                check_rows = np.linspace(
-                    0, self.adata.n_obs - 1, min(32, self.adata.n_obs), dtype=int
-                )
-                for row_i in check_rows:
-                    nb_first = int(neighbors[row_i, 0])
-                    if nb_first == row_i:
-                        continue
-                    row_cols = dist_csr.indices[dist_csr.indptr[row_i] : dist_csr.indptr[row_i + 1]]
-                    if row_cols.size > 0 and nb_first not in row_cols:
-                        raise ValueError(
-                            f"adata.obsm[{self._hparams['neighbors_key']!r}] is inconsistent with "
-                            "adata.obsp['distances'] (was adata reordered or subsetted after "
-                            "preprocessing? Rebuild indices via pathvelo.pp.knn_indices)."
-                        )
-        batch_key = self._hparams["batch_key"]
-        batch_t: torch.Tensor | None = None
-        if batch_key is not None:
-            codes = pd.Categorical(self.adata.obs[batch_key].astype(str)).codes.astype(np.int64)
-            batch_t = torch.from_numpy(codes).to(self.device)
-        raw_first, raw_second = self._raw_layer_names()
-        quality = pp.splicing_signal_quality(
-            self.adata,
-            raw_unspliced_layer=raw_first,
-            raw_spliced_layer=raw_second,
-            unspliced_layer=self._hparams["unspliced_layer"],
-            spliced_layer=self._hparams["spliced_layer"],
-            batch_key=batch_key,
-        )
-        labeling_time_t: torch.Tensor | None = None
-        if (lt_key := self._hparams["labeling_time_key"]) is not None:
-            t_raw = _parse_labeling_times(self.adata, lt_key)
-            t_norm = np.where(np.isfinite(t_raw) & (t_raw > 0), t_raw, 0.0) / float(
-                self.module.time_scale.item()
+        if epochs_velocity is None:
+            epochs_velocity = 0 if self.module.mode == "expression" else 150
+        if self.module.mode == "expression" and epochs_velocity > 0:
+            raise ValueError(
+                "Velocity training (epochs_velocity > 0) is not available in mode='expression'; "
+                "initialize PathVelo with mode='splicing' or mode='labeling'."
             )
-            labeling_time_t = torch.from_numpy(t_norm.astype(np.float32)).to(self.device)
+
+        u, s, cluster = self._arrays(self.adata)
         fit_seed = int(self._hparams["seed"] if seed is None else seed)
-        data = training.TrainingData(
-            unspliced=torch.from_numpy(u).to(self.device),
-            spliced=torch.from_numpy(s).to(self.device),
-            neighbors=torch.from_numpy(neighbors.astype(np.int64)).to(self.device),
-            cluster=None if cluster is None else torch.from_numpy(cluster).to(self.device),
-            gene_quality=torch.from_numpy(quality).to(self.device),
-            batch=batch_t,
-            connectivities=self.adata.obsp.get("connectivities"),
-            labeling_time=labeling_time_t,
-        )
+        if self.module.mode == "expression":
+            data = training.TrainingData(
+                unspliced=None,
+                spliced=torch.from_numpy(s).to(self.device),
+                neighbors=None,
+            )
+        else:
+            assert u is not None
+            neighbors = np.asarray(self.adata.obsm[self._hparams["neighbors_key"]])
+            if neighbors.min() < 0 or neighbors.max() >= self.adata.n_obs:
+                raise ValueError("Neighbour indices must lie in [0, n_cells).")
+            # Guard against reordered/subsetted AnnData where positional knn_indices went stale.
+            if "distances" in self.adata.obsp and neighbors.shape[1] > 0:
+                dist_csr = sp.csr_matrix(self.adata.obsp["distances"])
+                if dist_csr.shape == (self.adata.n_obs, self.adata.n_obs):
+                    check_rows = np.linspace(
+                        0, self.adata.n_obs - 1, min(32, self.adata.n_obs), dtype=int
+                    )
+                    for row_i in check_rows:
+                        nb_first = int(neighbors[row_i, 0])
+                        if nb_first == row_i:
+                            continue
+                        row_cols = dist_csr.indices[
+                            dist_csr.indptr[row_i] : dist_csr.indptr[row_i + 1]
+                        ]
+                        if row_cols.size > 0 and nb_first not in row_cols:
+                            raise ValueError(
+                                f"adata.obsm[{self._hparams['neighbors_key']!r}] is inconsistent "
+                                "with adata.obsp['distances'] (was adata reordered or subsetted "
+                                "after preprocessing? Rebuild indices via pathvelo.pp.knn_indices)."
+                            )
+            batch_key = self._hparams["batch_key"]
+            batch_t: torch.Tensor | None = None
+            if batch_key is not None:
+                codes = pd.Categorical(self.adata.obs[batch_key].astype(str)).codes.astype(np.int64)
+                batch_t = torch.from_numpy(codes).to(self.device)
+            raw_first, raw_second = self._raw_layer_names()
+            quality = pp.splicing_signal_quality(
+                self.adata,
+                raw_unspliced_layer=raw_first,
+                raw_spliced_layer=raw_second,
+                unspliced_layer=self._hparams["unspliced_layer"],
+                spliced_layer=self._hparams["spliced_layer"],
+                batch_key=batch_key,
+            )
+            labeling_time_t: torch.Tensor | None = None
+            if (lt_key := self._hparams["labeling_time_key"]) is not None:
+                t_raw = _parse_labeling_times(self.adata, lt_key)
+                t_norm = np.where(np.isfinite(t_raw) & (t_raw > 0), t_raw, 0.0) / float(
+                    self.module.time_scale.item()
+                )
+                labeling_time_t = torch.from_numpy(t_norm.astype(np.float32)).to(self.device)
+            data = training.TrainingData(
+                unspliced=torch.from_numpy(u).to(self.device),
+                spliced=torch.from_numpy(s).to(self.device),
+                neighbors=torch.from_numpy(neighbors.astype(np.int64)).to(self.device),
+                cluster=None if cluster is None else torch.from_numpy(cluster).to(self.device),
+                gene_quality=torch.from_numpy(quality).to(self.device),
+                batch=batch_t,
+                connectivities=self.adata.obsp.get("connectivities"),
+                labeling_time=labeling_time_t,
+            )
         history = training.fit(
             self.module,
             data,
@@ -666,7 +780,10 @@ class PathVelo:
             verbose=verbose,
         )
         self.history = pd.concat([self.history, history], ignore_index=True)
-        self._is_fitted = True
+        if epochs_vae > 0 or epochs_velocity > 0:
+            self._is_fitted = True
+        if epochs_velocity > 0:
+            self._velocity_fitted = True
         return history
 
     # ------------------------------------------------------------ inference
@@ -722,7 +839,8 @@ class PathVelo:
                     self._decode(u, s, self.module.sample(mean, logvar, generator), cluster)
                     for _ in range(n_samples)
                 ]
-                out = {k: torch.stack([d[k] for d in draws]).mean(0) for k in _SAMPLED_OUTPUTS}
+                sampled_keys = [k for k in _SAMPLED_OUTPUTS if k in draws[0]]
+                out = {k: torch.stack([d[k] for d in draws]).mean(0) for k in sampled_keys}
             out |= {"latent": mean, "latent_logvar": logvar}
             for key, value in out.items():
                 chunks.setdefault(key, []).append(value.cpu())
@@ -741,10 +859,11 @@ class PathVelo:
         self._check_fitted()
         adata = self.adata if adata is None else adata
         out = self.get_outputs(adata, n_samples=n_samples, seed=seed)
-        for key in ("velocity", "velocity_u", "alpha", "beta", "gamma"):
-            adata.layers[key] = out[key]
         adata.obsm["X_pathvelo"] = out["latent"]
-        adata.obsm["velocity_gp"] = out["velocity_gp"]
+        if self._has_velocity:
+            for key in ("velocity", "velocity_u", "alpha", "beta", "gamma"):
+                adata.layers[key] = out[key]
+            adata.obsm["velocity_gp"] = out["velocity_gp"]
         if n_samples == 0:
             adata.uns["_pathvelo_annot_fp"] = self._weights_fingerprint()
         else:
@@ -756,10 +875,14 @@ class PathVelo:
     ) -> AnnData:
         """AnnData whose variables are gene programs instead of genes.
 
-        ``X`` and ``layers['Ms']`` hold program activities and
-        ``layers['velocity']`` the program velocities, so the object can be
-        passed directly to scVelo's graph and plotting functions. ``n_samples``
-        and ``seed`` have the same meaning as in :meth:`get_outputs`.
+        ``X`` holds program activities. When velocity has been fitted (kinetic
+        modes), ``layers['Ms']`` also holds program activities and
+        ``layers['velocity']`` holds program velocities, so the object can be
+        passed directly to scVelo's graph and plotting functions. Existing
+        cell embeddings (such as ``X_umap``) in ``adata.obsm`` and categorical
+        colour palettes in ``adata.uns`` are carried over so Scanpy plotting
+        functions work immediately. ``n_samples`` and ``seed`` have the same
+        meaning as in :meth:`get_outputs`.
 
         ``var['sign_coherence']`` is the share of a program's decoder weight
         magnitude that is positive; values below 1 indicate programs with
@@ -770,11 +893,35 @@ class PathVelo:
         self._check_fitted()
         adata = self.adata if adata is None else adata
         out = self.get_outputs(adata, n_samples=n_samples, seed=seed)
+        prog_layers: dict[str, np.ndarray] = {}
+        if self._has_velocity:
+            prog_layers = {"Ms": out["latent"].copy(), "velocity": out["velocity_gp"]}
+        skip_obsm = {
+            "X_pathvelo",
+            "X_pathvelo_residual",
+            "X_pathvelo_full",
+            "velocity_gp",
+            "velocity_gp_residual",
+            "velocity_gp_full",
+            self._hparams["neighbors_key"],
+        }
+        prog_obsm = {
+            k: (v.copy() if hasattr(v, "copy") else v)
+            for k, v in adata.obsm.items()
+            if k not in skip_obsm and getattr(v, "shape", (None,))[0] == adata.n_obs
+        }
+        prog_uns = {
+            f"{col}_colors": list(adata.uns[f"{col}_colors"])
+            for col in adata.obs.columns
+            if f"{col}_colors" in adata.uns
+        }
         programs = AnnData(
             X=out["latent"],
             obs=adata.obs.copy(),
             var=pd.DataFrame(index=pd.Index(self.program_names, name="program")),
-            layers={"Ms": out["latent"].copy(), "velocity": out["velocity_gp"]},
+            layers=prog_layers,
+            obsm=prog_obsm,
+            uns=prog_uns,
         )
         programs.var_names_make_unique()
         weights = self.module.decoder.weight.detach().abs().cpu().numpy()
@@ -888,32 +1035,43 @@ class PathVelo:
             raise ValueError("ridge must be strictly positive.")
 
         # Reuse annotations only if they match this model's current weights (n_samples=0).
-        have_annotated = (
+        has_vel = self._has_velocity
+        fp_ok = (
             self.adata.uns.get("_pathvelo_annot_fp") == self._weights_fingerprint()
             and "X_pathvelo" in self.adata.obsm
-            and "velocity_gp" in self.adata.obsm
-            and "velocity" in self.adata.layers
-            and (self.module.mode == "labeling" or "velocity_u" in self.adata.layers)
         )
+        have_annotated = fp_ok and (
+            not has_vel
+            or (
+                "velocity_gp" in self.adata.obsm
+                and "velocity" in self.adata.layers
+                and (self.module.mode == "labeling" or "velocity_u" in self.adata.layers)
+            )
+        )
+        v_ann: np.ndarray | None = None
+        v_s: np.ndarray | None = None
+        v_u: np.ndarray | None = None
         if have_annotated:
             z_ann = np.asarray(self.adata.obsm["X_pathvelo"], dtype=np.float32)
-            v_ann = np.asarray(self.adata.obsm["velocity_gp"], dtype=np.float32)
-            v_s = to_dense(self.adata.layers["velocity"])
-            v_u = (
-                None
-                if self.module.mode == "labeling"
-                else to_dense(self.adata.layers["velocity_u"])
-            )
+            if has_vel:
+                v_ann = np.asarray(self.adata.obsm["velocity_gp"], dtype=np.float32)
+                v_s = to_dense(self.adata.layers["velocity"])
+                v_u = (
+                    None
+                    if self.module.mode == "labeling"
+                    else to_dense(self.adata.layers["velocity_u"])
+                )
         else:
             out = self.get_outputs()
             z_ann = np.asarray(out.pop("latent"), dtype=np.float32)
-            v_ann = np.asarray(out.pop("velocity_gp"), dtype=np.float32)
-            v_s = np.asarray(out.pop("velocity"), dtype=np.float32)
-            v_u = (
-                None
-                if self.module.mode == "labeling"
-                else np.asarray(out.pop("velocity_u"), dtype=np.float32)
-            )
+            if has_vel:
+                v_ann = np.asarray(out.pop("velocity_gp"), dtype=np.float32)
+                v_s = np.asarray(out.pop("velocity"), dtype=np.float32)
+                v_u = (
+                    None
+                    if self.module.mode == "labeling"
+                    else np.asarray(out.pop("velocity_u"), dtype=np.float32)
+                )
             del out
 
         u, s, _ = self._arrays(self.adata)
@@ -928,7 +1086,9 @@ class PathVelo:
         for start in range(0, n_cells, chunk):
             stop = min(start + chunk, n_cells)
             blk = (
-                s[start:stop] if self.module.mode == "labeling" else (u[start:stop] + s[start:stop])
+                s[start:stop]
+                if self.module.mode in ("labeling", "expression")
+                else (u[start:stop] + s[start:stop])
             )
             blk = blk / gscale[None, :]
             buf[start:stop] = blk
@@ -1031,22 +1191,24 @@ class PathVelo:
             cand = min(int(keep.sum()), int(max_residual), max_orth_rank)
             sigma_null = sigma_null_sm
 
-            # When unsmoothed raw count layers are present, verify each candidate factor
-            # against Horn's parallel analysis on the unsmoothed orthogonal residual so
-            # kNN-graph smoothing noise never passes as biological structure.
-            raw_first, raw_second = self._raw_layer_names()
-            have_raw = (
-                cand > 0
-                and raw_second in self.adata.layers
-                and raw_second != self._hparams["spliced_layer"]
-                and (
-                    self.module.mode == "labeling"
-                    or (
-                        raw_first in self.adata.layers
-                        and raw_first != self._hparams["unspliced_layer"]
+            # When unsmoothed raw count layers are present (kinetic modes), verify each
+            # candidate factor against Horn's parallel analysis on the unsmoothed orthogonal
+            # residual so kNN-graph smoothing noise never passes as biological structure.
+            have_raw = False
+            if self.module.mode != "expression":
+                raw_first, raw_second = self._raw_layer_names()
+                have_raw = (
+                    cand > 0
+                    and raw_second in self.adata.layers
+                    and raw_second != self._hparams["spliced_layer"]
+                    and (
+                        self.module.mode == "labeling"
+                        or (
+                            raw_first in self.adata.layers
+                            and raw_first != self._hparams["unspliced_layer"]
+                        )
                     )
                 )
-            )
             if have_raw:
                 rows_raw = slice(None) if (not use_val_split and n_train <= 8192) else sub_idx
                 s_raw_sub = to_dense(self.adata.layers[raw_second][rows_raw], dtype=np.float32)
@@ -1076,7 +1238,7 @@ class PathVelo:
             result: dict[str, object] = {
                 "names": [],
                 "latent": empty_z,
-                "velocity_gp": empty_z.copy(),
+                "velocity_gp": empty_z.copy() if has_vel else None,
                 "loadings": empty_w,
                 "r2_before": r2_before,
                 "r2_after": r2_before,
@@ -1084,7 +1246,7 @@ class PathVelo:
                 "r2_val_after": r2_before,
                 "max_orth_err": 0.0,
                 "variance_explained": np.zeros(0, dtype=np.float32),
-                "velocity_coherence": np.zeros(0, dtype=np.float32),
+                "velocity_coherence": np.zeros(0, dtype=np.float32) if has_vel else None,
                 "n_residual": 0,
                 "n_residual_mode": "auto" if auto_mode else "fixed",
                 "sigma_null": None if np.isnan(sigma_null) else sigma_null,
@@ -1194,21 +1356,26 @@ class PathVelo:
                 w_res[:, k] *= -1.0
                 z_res[:, k] *= -1.0
 
-        # Primal pseudoinverse velocity on W_res (chunked, zero full-matrix copy)
-        gram_w = w_res.T @ w_res + ridge_val * np.eye(r, dtype=np.float32)
-        w_pinv = (w_res @ np.linalg.inv(gram_w)).astype(np.float32)
-        v_res = np.empty((n_cells, r), dtype=np.float32)
-        for start in range(0, n_cells, chunk):
-            stop = min(start + chunk, n_cells)
-            vt = v_s[start:stop] if v_u is None else (v_u[start:stop] + v_s[start:stop])
-            v_res[start:stop] = (vt / gscale[None, :]) @ w_pinv
+        # Primal pseudoinverse velocity on W_res (chunked, kinetic modes with fitted velocity)
+        v_res: np.ndarray | None = None
+        if has_vel:
+            assert v_s is not None
+            gram_w = w_res.T @ w_res + ridge_val * np.eye(r, dtype=np.float32)
+            w_pinv = (w_res @ np.linalg.inv(gram_w)).astype(np.float32)
+            v_res = np.empty((n_cells, r), dtype=np.float32)
+            for start in range(0, n_cells, chunk):
+                stop = min(start + chunk, n_cells)
+                vt = v_s[start:stop] if v_u is None else (v_u[start:stop] + v_s[start:stop])
+                v_res[start:stop] = (vt / gscale[None, :]) @ w_pinv
 
         # Median gene R^2 after Stage 2 (chunked directly from u, s — zero extra (N, G) copy)
         mse_after = np.zeros(n_genes, dtype=np.float64)
         for start in range(0, n_cells, chunk):
             stop = min(start + chunk, n_cells)
             blk = (
-                s[start:stop] if self.module.mode == "labeling" else (u[start:stop] + s[start:stop])
+                s[start:stop]
+                if self.module.mode in ("labeling", "expression")
+                else (u[start:stop] + s[start:stop])
             )
             err = (
                 blk / gscale[None, :]
@@ -1228,7 +1395,9 @@ class PathVelo:
         r2_val_after: float | None = None
         if use_val_split:
             blk_val = (
-                s[val_idx] if self.module.mode == "labeling" else (u[val_idx] + s[val_idx])
+                s[val_idx]
+                if self.module.mode in ("labeling", "expression")
+                else (u[val_idx] + s[val_idx])
             ) / gscale[None, :]
             xv_val = np.maximum(blk_val.astype(np.float64).var(axis=0), 1e-12)
             r_val_full = blk_val - b_ann[None, :] - z_ann[val_idx] @ w_ann.T
@@ -1250,14 +1419,16 @@ class PathVelo:
 
         max_orth_err = float(np.max(np.abs(w_ann.T @ w_res))) if w_ann.size > 0 else 0.0
 
-        # Per-factor spatial velocity coherence on kNN graph
-        knn = np.asarray(self.adata.obsm[self._hparams["neighbors_key"]], dtype=np.int64)
-        vel_coh = np.zeros(r, dtype=np.float32)
-        for k in range(r):
-            vk = v_res[:, k].astype(np.float64)
-            v_nb = vk[knn].mean(axis=1)
-            if vk.std() > 1e-12 and v_nb.std() > 1e-12:
-                vel_coh[k] = float(np.corrcoef(vk, v_nb)[0, 1])
+        # Per-factor spatial velocity coherence on kNN graph (kinetic modes only)
+        vel_coh: np.ndarray | None = None
+        if has_vel and v_res is not None and self._hparams["neighbors_key"] in self.adata.obsm:
+            knn = np.asarray(self.adata.obsm[self._hparams["neighbors_key"]], dtype=np.int64)
+            vel_coh = np.zeros(r, dtype=np.float32)
+            for k in range(r):
+                vk = v_res[:, k].astype(np.float64)
+                v_nb = vk[knn].mean(axis=1)
+                if vk.std() > 1e-12 and v_nb.std() > 1e-12:
+                    vel_coh[k] = float(np.corrcoef(vk, v_nb)[0, 1])
 
         names = [f"{key_prefix}_{k}" for k in range(r)]
         result = {
@@ -1282,16 +1453,18 @@ class PathVelo:
         return result
 
     def _store_residual(
-        self, result: dict[str, object], z_ann: np.ndarray, v_ann: np.ndarray
+        self, result: dict[str, object], z_ann: np.ndarray, v_ann: np.ndarray | None
     ) -> None:
         z_res = np.asarray(result["latent"], dtype=np.float32)
-        v_res = np.asarray(result["velocity_gp"], dtype=np.float32)
         w_res = np.asarray(result["loadings"], dtype=np.float32)
         self.adata.obsm["X_pathvelo_residual"] = z_res
-        self.adata.obsm["velocity_gp_residual"] = v_res
         self.adata.obsm["X_pathvelo_full"] = np.concatenate([z_ann, z_res], axis=1)
-        self.adata.obsm["velocity_gp_full"] = np.concatenate([v_ann, v_res], axis=1)
+        if result.get("velocity_gp") is not None and v_ann is not None:
+            v_res = np.asarray(result["velocity_gp"], dtype=np.float32)
+            self.adata.obsm["velocity_gp_residual"] = v_res
+            self.adata.obsm["velocity_gp_full"] = np.concatenate([v_ann, v_res], axis=1)
         self.adata.varm["residual_loadings"] = w_res
+        vel_coh = result.get("velocity_coherence")
         self.adata.uns["residual_programs"] = {
             "names": list(result["names"]),
             "n_residual": int(result["n_residual"]),
@@ -1304,9 +1477,9 @@ class PathVelo:
             "variance_explained": np.asarray(
                 result["variance_explained"], dtype=np.float32
             ).tolist(),
-            "velocity_coherence": np.asarray(
-                result["velocity_coherence"], dtype=np.float32
-            ).tolist(),
+            "velocity_coherence": (
+                None if vel_coh is None else np.asarray(vel_coh, dtype=np.float32).tolist()
+            ),
             "sigma_null": result["sigma_null"],
         }
 
@@ -1327,34 +1500,28 @@ class PathVelo:
         names: list[str] = list(self.residual_["names"])
         w_res = np.asarray(self.residual_["loadings"], dtype=np.float32)
         var_exp = np.asarray(self.residual_["variance_explained"], dtype=np.float32)
-        vel_coh = np.asarray(self.residual_["velocity_coherence"], dtype=np.float32)
+        raw_vel_coh = self.residual_.get("velocity_coherence")
+        vel_coh = None if raw_vel_coh is None else np.asarray(raw_vel_coh, dtype=np.float32)
         rows = []
         top_n = min(int(n_top_genes), len(self.var_names))
         for k, name in enumerate(names):
             wk = w_res[:, k]
             pos_idx = [i for i in np.argsort(-wk)[:top_n] if wk[i] > 0]
             neg_idx = [i for i in np.argsort(wk)[:top_n] if wk[i] < 0]
-            rows.append(
-                {
-                    "program": name,
-                    "variance_explained": float(var_exp[k]),
-                    "velocity_coherence": float(vel_coh[k]),
-                    "top_pos_genes": ", ".join(self.var_names[i] for i in pos_idx),
-                    "top_neg_genes": ", ".join(self.var_names[i] for i in neg_idx),
-                }
-            )
-        return (
-            pd.DataFrame(rows).set_index("program")
-            if rows
-            else pd.DataFrame(
-                columns=[
-                    "variance_explained",
-                    "velocity_coherence",
-                    "top_pos_genes",
-                    "top_neg_genes",
-                ]
-            )
-        )
+            row: dict[str, object] = {
+                "program": name,
+                "variance_explained": float(var_exp[k]),
+            }
+            if vel_coh is not None:
+                row["velocity_coherence"] = float(vel_coh[k])
+            row["top_pos_genes"] = ", ".join(self.var_names[i] for i in pos_idx)
+            row["top_neg_genes"] = ", ".join(self.var_names[i] for i in neg_idx)
+            rows.append(row)
+        cols = ["variance_explained"]
+        if vel_coh is not None:
+            cols.append("velocity_coherence")
+        cols += ["top_pos_genes", "top_neg_genes"]
+        return pd.DataFrame(rows).set_index("program") if rows else pd.DataFrame(columns=cols)
 
     # ------------------------------------------------------------- analyses
 
@@ -1394,7 +1561,7 @@ class PathVelo:
         ``program`` in the mask) and ``share`` of the summed absolute
         contributions, largest first.
         """
-        self._check_fitted()
+        self._check_velocity("program_contributions")
         cells = self._select_cells(groupby, group)
         column = positions(self.program_names, program, "programs")[0]
         out = self._run(cells)
@@ -1455,7 +1622,7 @@ class PathVelo:
         perturbed abundances pass through the whole model, so the effect
         reaches other genes via the latent gene-program state.
         """
-        self._check_fitted()
+        self._check_velocity("perturb_genes")
         cells = self._select_cells(groupby, group)
         columns = positions(self.var_names, genes, "genes")
         if self.module.mode == "labeling" and unspliced and not spliced:
@@ -1522,7 +1689,7 @@ class PathVelo:
         ``result.after['velocity_total']`` (``du/dt + ds/dt``) when evaluating
         transcription-factor or pathway knock-outs.
         """
-        self._check_fitted()
+        self._check_velocity("perturb_programs")
         resolved_mode = mode if mode is not None else ("clamp_low" if value is None else "set")
         if resolved_mode not in ("clamp_low", "clamp_high", "set", "shift"):
             raise ValueError("mode must be 'clamp_low', 'clamp_high', 'set', or 'shift'.")
@@ -1580,7 +1747,7 @@ class PathVelo:
         direction with their mean, following the intrinsic uncertainty of
         veloVI (Gayoso et al., 2024).
         """
-        self._check_fitted()
+        self._check_velocity("velocity_uncertainty")
         if space not in ("gene", "program"):
             raise ValueError("space must be 'gene' or 'program'.")
         output = "velocity" if space == "gene" else "velocity_gp"
@@ -1629,6 +1796,11 @@ class PathVelo:
         from . import metrics
 
         self._check_fitted()
+        if transitions is not None and not self._has_velocity:
+            raise ValueError(
+                "transitions requires a kinetic model ('splicing' or 'labeling') with fitted "
+                "velocity."
+            )
         if transitions is not None and cluster_key is None:
             raise ValueError("transitions requires cluster_key.")
         if cluster_key is not None and cluster_key not in self.adata.obs:
@@ -1646,68 +1818,70 @@ class PathVelo:
             "genes_r2_above_0.5": float((r2 > 0.5).mean()),
         }
 
-        # Lightweight container avoids copying unused layers/graphs on 100k+ atlases.
-        u_layer = self._hparams["unspliced_layer"]
-        s_layer = self._hparams["spliced_layer"]
-        nbr_key = self._hparams["neighbors_key"]
-        obs = (
-            self.adata.obs[[cluster_key]].copy()
-            if cluster_key is not None
-            else pd.DataFrame(index=self.adata.obs_names)
-        )
-        obsm: dict[str, np.ndarray] = {
-            "X_pathvelo": out["latent"],
-            "velocity_gp": out["velocity_gp"],
-        }
-        if nbr_key in self.adata.obsm:
-            obsm[nbr_key] = self.adata.obsm[nbr_key]
-        light = AnnData(
-            obs=obs,
-            var=pd.DataFrame(index=self.adata.var_names),
-            layers={u_layer: u, s_layer: s, "velocity": out["velocity"]},
-            obsm=obsm,
-        )
-
-        agreement = metrics.steady_state_agreement(
-            light,
-            unspliced_layer=u_layer,
-            spliced_layer=s_layer,
-        )
-        report["steady_state_agreement"] = float(agreement.median())
-        report["cells_agreeing_with_steady_state"] = float((agreement > 0).mean())
-
-        if cluster_key is not None and nbr_key in light.obsm:
-            report["coherence_gene"] = float(
-                metrics.in_cluster_coherence(
-                    light, cluster_key, velocity="velocity", neighbors_key=nbr_key
-                ).mean()
+        if self._has_velocity:
+            assert u is not None
+            # Lightweight container avoids copying unused layers/graphs on 100k+ atlases.
+            u_layer = self._hparams["unspliced_layer"]
+            s_layer = self._hparams["spliced_layer"]
+            nbr_key = self._hparams["neighbors_key"]
+            obs = (
+                self.adata.obs[[cluster_key]].copy()
+                if cluster_key is not None
+                else pd.DataFrame(index=self.adata.obs_names)
             )
-            report["coherence_program"] = float(
-                metrics.in_cluster_coherence(
-                    light, cluster_key, velocity="velocity_gp", neighbors_key=nbr_key
-                ).mean()
+            obsm: dict[str, np.ndarray] = {
+                "X_pathvelo": out["latent"],
+                "velocity_gp": out["velocity_gp"],
+            }
+            if nbr_key in self.adata.obsm:
+                obsm[nbr_key] = self.adata.obsm[nbr_key]
+            light = AnnData(
+                obs=obs,
+                var=pd.DataFrame(index=self.adata.var_names),
+                layers={u_layer: u, s_layer: s, "velocity": out["velocity"]},
+                obsm=obsm,
             )
 
-        if cluster_key is not None and transitions is not None:
-            scores = metrics.cross_boundary_correctness(
+            agreement = metrics.steady_state_agreement(
                 light,
-                cluster_key,
-                transitions,
-                state=s_layer,
-                neighbors_key=nbr_key,
-            )["net"]
-            report["direction_mean"] = float(scores.mean())
-            report["direction_min"] = float(scores.min())
-            prog_scores = metrics.cross_boundary_correctness(
-                light,
-                cluster_key,
-                transitions,
-                state="X_pathvelo",
-                velocity="velocity_gp",
-                neighbors_key=nbr_key,
-            )["net"]
-            report["direction_program_mean"] = float(prog_scores.mean())
-            report["direction_program_min"] = float(prog_scores.min())
+                unspliced_layer=u_layer,
+                spliced_layer=s_layer,
+            )
+            report["steady_state_agreement"] = float(agreement.median())
+            report["cells_agreeing_with_steady_state"] = float((agreement > 0).mean())
+
+            if cluster_key is not None and nbr_key in light.obsm:
+                report["coherence_gene"] = float(
+                    metrics.in_cluster_coherence(
+                        light, cluster_key, velocity="velocity", neighbors_key=nbr_key
+                    ).mean()
+                )
+                report["coherence_program"] = float(
+                    metrics.in_cluster_coherence(
+                        light, cluster_key, velocity="velocity_gp", neighbors_key=nbr_key
+                    ).mean()
+                )
+
+            if cluster_key is not None and transitions is not None:
+                scores = metrics.cross_boundary_correctness(
+                    light,
+                    cluster_key,
+                    transitions,
+                    state=s_layer,
+                    neighbors_key=nbr_key,
+                )["net"]
+                report["direction_mean"] = float(scores.mean())
+                report["direction_min"] = float(scores.min())
+                prog_scores = metrics.cross_boundary_correctness(
+                    light,
+                    cluster_key,
+                    transitions,
+                    state="X_pathvelo",
+                    velocity="velocity_gp",
+                    neighbors_key=nbr_key,
+                )["net"]
+                report["direction_program_mean"] = float(prog_scores.mean())
+                report["direction_program_min"] = float(prog_scores.min())
 
         if self.residual_ is not None:
             report["n_residual_programs"] = int(self.residual_["n_residual"])
@@ -1763,6 +1937,7 @@ class PathVelo:
                 "history": self.history.to_dict(orient="list"),
                 "residual": residual_payload,
                 "is_fitted": True,
+                "velocity_fitted": bool(self._velocity_fitted),
             },
             path,
         )
@@ -1795,6 +1970,7 @@ class PathVelo:
         raw_hparams.setdefault("degradation", "cell")
         raw_hparams.setdefault("program_projection", "dual")
         raw_hparams.setdefault("mode", "splicing")
+        raw_hparams.setdefault("layer", None)
         raw_hparams.setdefault("labeling_time_key", None)
         if "decoder.signs" not in state:
             state["decoder.signs"] = torch.ones_like(state["decoder.mask"])
@@ -1840,6 +2016,17 @@ class PathVelo:
         model.module.load_state_dict(state)
         model.history = pd.DataFrame(checkpoint["history"])
         model._is_fitted = bool(checkpoint.get("is_fitted", True))
+        if "velocity_fitted" in checkpoint:
+            model._velocity_fitted = bool(checkpoint["velocity_fitted"])
+        else:
+            has_vel_hist = (
+                "regime" in model.history and "velocity" in set(model.history["regime"])
+                if len(model.history)
+                else True
+            )
+            model._velocity_fitted = model.module.mode != "expression" and has_vel_hist
+        if not model._velocity_fitted:
+            model._init_rate_fp = model._rate_weights_fingerprint()
         if (res_payload := checkpoint.get("residual")) is not None:
             model.residual_ = {
                 k: (v.cpu().numpy() if isinstance(v, torch.Tensor) else v)
@@ -1849,7 +2036,28 @@ class PathVelo:
 
     # ------------------------------------------------------------ internals
 
+    @property
+    def _has_velocity(self) -> bool:
+        if self.module.mode == "expression" or self.module.rate_decoder is None:
+            return False
+        return self._velocity_fitted or self._rate_weights_fingerprint() != self._init_rate_fp
+
+    def _check_velocity(self, method_name: str) -> None:
+        self._check_fitted()
+        if self.module.mode == "expression":
+            raise RuntimeError(
+                f"{method_name}() requires a kinetic mode ('splicing' or 'labeling'); "
+                "not available in mode='expression'."
+            )
+        if not self._has_velocity:
+            raise RuntimeError(
+                f"{method_name}() requires fitted velocity weights; "
+                "run model.fit(epochs_velocity=...) first."
+            )
+
     def _raw_layer_names(self) -> tuple[str, str]:
+        if self.module.mode == "expression":
+            raise RuntimeError("_raw_layer_names() is only valid for kinetic modes.")
         meta = self.adata.uns.get("pathvelo_raw_layers")
         if isinstance(meta, dict) and meta.get("mode") == self.module.mode:
             u_name = meta.get("unspliced")
@@ -1868,6 +2076,16 @@ class PathVelo:
         h = hashlib.sha256()
         h.update(self._mask_hash.encode("ascii"))
         for name, tensor in self.module.state_dict().items():
+            h.update(name.encode("ascii"))
+            arr = tensor.detach().cpu().contiguous().numpy()
+            h.update(arr.tobytes())
+        return h.hexdigest()
+
+    def _rate_weights_fingerprint(self) -> str:
+        if self.module.rate_decoder is None:
+            return ""
+        h = hashlib.sha256()
+        for name, tensor in self.module.rate_decoder.state_dict().items():
             h.update(name.encode("ascii"))
             arr = tensor.detach().cpu().contiguous().numpy()
             h.update(arr.tobytes())
@@ -1921,16 +2139,24 @@ class PathVelo:
         )
 
     def _decode(
-        self, u: torch.Tensor, s: torch.Tensor, z: torch.Tensor, cluster: torch.Tensor | None
+        self,
+        u: torch.Tensor | None,
+        s: torch.Tensor,
+        z: torch.Tensor,
+        cluster: torch.Tensor | None,
     ) -> dict[str, torch.Tensor]:
         """Everything downstream of a latent state ``z`` for cells with abundances ``u, s``."""
+        recon = self.module.decode(z) * self.module.gene_scale
+        if not self._has_velocity:
+            return {"reconstruction": recon}
+        assert u is not None
         v = self.module.velocity(u, s, z, cluster)
         inv_t = 1.0 / self.module.time_scale
         x_tot = self.module.total_expression(u, s)
         vs = v.spliced * inv_t
         vu = v.unspliced * inv_t
         return {
-            "reconstruction": self.module.decode(z) * self.module.gene_scale,
+            "reconstruction": recon,
             "velocity": vs,
             "velocity_u": vu,
             "velocity_total": vu + vs,
@@ -1940,10 +2166,21 @@ class PathVelo:
             "gamma": v.gamma * inv_t,
         }
 
-    def _arrays(self, adata: AnnData) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-        """Unspliced, spliced and cluster-index arrays for ``adata``."""
+    def _arrays(self, adata: AnnData) -> tuple[np.ndarray | None, np.ndarray, np.ndarray | None]:
+        """Input expression array(s) and cluster-index array for ``adata``."""
         if adata is not self.adata and list(adata.var_names) != self.var_names:
             raise ValueError("adata.var_names do not match the genes the model was built with.")
+        if self.module.mode == "expression":
+            layer = self._hparams["layer"]
+            if layer is None:
+                if adata.X is None:
+                    raise ValueError("adata.X is None.")
+                s = to_dense(adata.X)
+            else:
+                if layer not in adata.layers:
+                    raise KeyError(f"adata.layers[{layer!r}] not found.")
+                s = to_dense(adata.layers[layer])
+            return None, s, None
         u = to_dense(adata.layers[self._hparams["unspliced_layer"]])
         s = to_dense(adata.layers[self._hparams["spliced_layer"]])
         cluster = None
@@ -1961,16 +2198,17 @@ class PathVelo:
         adata: AnnData | None = None,
         cells: np.ndarray | None = None,
         batch_size: int = 2048,
-    ) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]]:
+    ) -> Iterator[tuple[torch.Tensor | None, torch.Tensor, torch.Tensor | None]]:
         """Yield ``(unspliced, spliced, cluster)`` tensors on the model device."""
         u, s, cluster = self._arrays(self.adata if adata is None else adata)
         if cells is not None:
-            u, s = u[cells], s[cells]
+            u = None if u is None else u[cells]
+            s = s[cells]
             cluster = None if cluster is None else cluster[cells]
-        for start in range(0, len(u), batch_size):
+        for start in range(0, len(s), batch_size):
             stop = start + batch_size
             yield (
-                torch.from_numpy(u[start:stop]).to(self.device),
+                None if u is None else torch.from_numpy(u[start:stop]).to(self.device),
                 torch.from_numpy(s[start:stop]).to(self.device),
                 None if cluster is None else torch.from_numpy(cluster[start:stop]).to(self.device),
             )

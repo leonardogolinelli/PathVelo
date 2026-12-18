@@ -1,6 +1,6 @@
 ---
 name: pathvelo
-description: Run and interpret PathVelo gene-program RNA velocity on single-cell splicing (unspliced/spliced) or metabolic-labeling (new/total) AnnData datasets via CLI or Python API, while respecting raw-count normalization, batching, deconvolution, and negative-control guardrails.
+description: Run and interpret PathVelo gene-program RNA velocity (splicing or metabolic-labeling) or expression-only Regime-1 gene-program models on AnnData datasets via CLI or Python API, while respecting raw-count normalization, batching, deconvolution, and negative-control guardrails.
 ---
 
 # PathVelo Agent Skill
@@ -16,8 +16,8 @@ pathvelo inspect data.h5ad --json
 ```
 
 Check the JSON fields:
-- `detected_mode`: `"splicing"` (`unspliced`/`spliced`) or `"labeling"` (`new`/`total`) or `"preprocessed_*"`.
-- `raw_counts_check.looks_raw`: must be `true` before calling `pv.pp.preprocess`.
+- `detected_mode`: `"splicing"` (`unspliced`/`spliced`), `"labeling"` (`new`/`total`), `"expression"` (`adata.X` only, no kinetic layers), or `"preprocessed_*"`.
+- `raw_counts_check.looks_raw`: must be `true` before calling `pv.pp.preprocess` in kinetic modes (`mode="expression"` automatically handles raw counts, `layer="counts"`, and already-`log1p` matrices).
 - `panel_coverage`: compare `"reactome"` (default, CC0 1.0), `"hallmark"` (CC BY 4.0), and `"go_bp"` (CC BY 4.0). If `matched_expressed_gene_fraction < 0.25` (or using a small custom GMT), pass `n_unannotated=16`.
 - `obs_columns`: pick `--cluster-key` (cell types) and — **only if technical replicates exist** — `--batch-key`.
 
@@ -34,6 +34,7 @@ pathvelo run data.h5ad --out outputs/run1 \
 
 Useful flags:
 - `--mode labeling --labeling-time-key time` for metabolic-labeling assays (scEU-seq, scNT-seq, sci-fate).
+- `--mode expression` (with optional `--layer counts`) for standard scRNA-seq without splicing or labeling layers (Regime 1 only; writes `differential_program_activity.csv`, `program_hist.png`, `program_scatter.png`).
 - `--batch-key sample` for technical replicate batches / pulse-chase conditions only.
 - `--transitions "Ductal->Ngn3 low EP" "Pre-endocrine->Beta"` to score net cross-boundary direction in both gene and program spaces.
 - `--n-unannotated 16` for sparse/focused GMTs (e.g., WikiPathways).
@@ -77,6 +78,20 @@ model.annotate()
 pv.tl.pseudotime(adata, space="program")
 ```
 
+### Python API — Expression-only mode (no splicing / labeling layers)
+
+```python
+pv.pp.preprocess(adata, "reactome", mode="expression", max_program_overlap=0.5)
+model = pv.PathVelo(adata, mode="expression", seed=0)
+model.fit(epochs_vae=250, kl_weight=0.1, seed=0)  # epochs_velocity defaults to 0
+model.annotate()  # writes obsm["X_pathvelo"] only
+model.fit_residual_programs("auto")
+
+diff = pv.tl.differential(adata, "clusters", key="X_pathvelo")
+pv.pl.program_scatter(adata, prog_a, prog_b, color="clusters")
+pv.pl.program_hist(adata, [prog_a, prog_b], groupby="clusters")
+```
+
 ### Gene attribution & counterfactual perturbation
 
 ```python
@@ -106,6 +121,7 @@ ctrl.fit()
 | --- | --- | --- | --- |
 | Input (`splicing`) | `layers` | `unspliced`, `spliced` | Raw integer counts |
 | Input (`labeling`) | `layers` | `new`, `total` | Raw integer counts (`total = new + old`) |
+| Input (`expression`) | `X` or `layers[layer]` | `adata.X` (or `layer="counts"`) | Raw counts or already-`log1p` normalized expression |
 | `pp.preprocess` | `layers` | `Mu`, `Ms` (or `Mn`, `Mt`) | Shared-normalized, kNN-smoothed abundances |
 | `pp.preprocess` | `varm` / `uns` | `varm["mask"]`, `uns["terms"]` | Binary `n_vars × n_programs` mask and program names |
 | `pp.preprocess` | `obsm` / `obsp` | `obsm["knn_indices"]`, `obsm["X_pca"]`, `obsp["distances"]`, `obsp["connectivities"]` | Exact kNN graph (`knn_indices` excludes self) |

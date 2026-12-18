@@ -30,9 +30,9 @@ from .module import (
 class TrainingData:
     """Tensors needed for training, all on the same device."""
 
-    unspliced: torch.Tensor  #: (n_cells, n_genes) unspliced (splicing) or new RNA (labeling)
-    spliced: torch.Tensor  #: (n_cells, n_genes) spliced (splicing) or total RNA (labeling)
-    neighbors: torch.Tensor  #: (n_cells, k) indices of nearest neighbours, self excluded
+    unspliced: torch.Tensor | None  #: (n_cells, n_genes) unspliced/new RNA (None in expression)
+    spliced: torch.Tensor  #: (n_cells, n_genes) spliced, total (labeling), or expression matrix
+    neighbors: torch.Tensor | None = None  #: (n_cells, k) neighbour indices (kinetic modes)
     cluster: torch.Tensor | None = None  #: (n_cells,) cluster index per cell
     gene_quality: torch.Tensor | None = None  #: (n_genes,) signal-to-noise weight in [0, 1]
     batch: torch.Tensor | None = None  #: (n_cells,) replicate batch index per cell
@@ -41,7 +41,7 @@ class TrainingData:
 
     @property
     def n_cells(self) -> int:
-        return self.unspliced.shape[0]
+        return self.spliced.shape[0]
 
     def cluster_of(self, idx: torch.Tensor) -> torch.Tensor | None:
         return None if self.cluster is None else self.cluster[idx]
@@ -103,7 +103,8 @@ def train_vae(
     optimizer = torch.optim.Adam(params, lr=lr)
 
     def step(idx: torch.Tensor, weight: float) -> tuple[torch.Tensor, dict[str, float]]:
-        u, s = data.unspliced[idx], data.spliced[idx]
+        u = None if data.unspliced is None else data.unspliced[idx]
+        s = data.spliced[idx]
         mean, logvar = module.encode(u, s)
         z = module.sample(mean, logvar, noise_generator)
         target = module.total_expression(u, s) / module.gene_scale
@@ -170,6 +171,11 @@ def train_velocity(
     random initialisation to align its capture-calibrated kinetic velocities
     with those targets in both gene-equal (scale-normalised) and raw units.
     """
+    if module.rate_decoder is None or data.unspliced is None or data.neighbors is None:
+        raise RuntimeError(
+            "Velocity training requires a kinetic mode ('splicing' or 'labeling') with "
+            "unspliced/new abundances and neighbor indices."
+        )
     k_available = data.neighbors.shape[1]
     k_use = min(20, k_available) if n_neighbors is None else n_neighbors
     if k_use < 1 or k_use > k_available:
@@ -280,7 +286,7 @@ def fit(
     data: TrainingData,
     *,
     epochs_vae: int = 400,
-    epochs_velocity: int = 150,
+    epochs_velocity: int | None = None,
     batch_size: int = 256,
     lr_vae: float = 1e-2,
     lr_velocity: float = 5e-3,
@@ -300,10 +306,14 @@ def fit(
 
     Either regime can be skipped by setting its number of epochs to zero, for
     example to retrain only the velocity head on top of an existing VAE.
+    When ``epochs_velocity`` is ``None`` it defaults to ``0`` in
+    ``mode='expression'`` and ``150`` in kinetic modes.
     """
     if not 0 < train_size <= 1:
         raise ValueError("train_size must be in (0, 1].")
-    device = data.unspliced.device
+    if epochs_velocity is None:
+        epochs_velocity = 0 if module.mode == "expression" else 150
+    device = data.spliced.device
     generator = torch.Generator().manual_seed(seed)
     noise_generator = torch.Generator(device=device).manual_seed(seed)
 

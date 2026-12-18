@@ -1,6 +1,6 @@
 # PathVelo
 
-> PathVelo estimates single-cell RNA velocity directly at the level of interpretable gene programs (pathways, GO terms, custom gene sets) for both splicing (`unspliced`/`spliced`) and metabolic-labeling (`new`/`total`) datasets, using shared `(u+s)` library-size normalization, deterministic `Convex1S` signed masked VAEs, antisymmetric splicing-directed velocity calibration from random initialization, native Helmholtz–Hodge pseudotime, orthogonal residual program discovery, and counterfactual perturbations.
+> PathVelo estimates single-cell RNA velocity and static expression activities directly at the level of interpretable gene programs (pathways, GO terms, custom gene sets) for splicing (`unspliced`/`spliced`), metabolic-labeling (`new`/`total`), and expression-only (`mode="expression"`, Regime 1 without velocity) datasets, using shared `(u+s)` library-size normalization, deterministic `Convex1S` signed masked VAEs, antisymmetric splicing-directed velocity calibration from random initialization, native Helmholtz–Hodge pseudotime, orthogonal residual program discovery, and counterfactual perturbations.
 
 - Package: `pathvelo` (`pip install pathvelo`, `import pathvelo as pv`), MIT license, Python >= 3.10
 - PyPI: https://pypi.org/project/pathvelo/
@@ -13,6 +13,7 @@
 - [SKILL.md](SKILL.md): Concise agent workflow guide, AnnData I/O contract, and scientific guardrails.
 - [tutorials/pancreas_quickstart.ipynb](tutorials/pancreas_quickstart.ipynb): Executed end-to-end walkthrough on mouse pancreatic endocrinogenesis.
 - [tutorials/metabolic_labeling.ipynb](tutorials/metabolic_labeling.ipynb): Executed end-to-end walkthrough for `mode="labeling"` pulse-chase assays.
+- [tutorials/expression_programs.ipynb](tutorials/expression_programs.ipynb): Executed end-to-end walkthrough for `mode="expression"` (PBMC 3k, no splicing layers) with `program_scatter` and `program_hist`.
 - [examples/pancreas.py](examples/pancreas.py): Headless CLI-style script on pancreas.
 - [examples/direction_of_time.py](examples/direction_of_time.py): Direction-of-time benchmark from random rate initialization on simulated trajectories.
 - [examples/gene_program_sensitivity.py](examples/gene_program_sensitivity.py): Multi-panel + `mask_shuffled` sensitivity comparison.
@@ -21,7 +22,7 @@
 
 - `pathvelo panels [--json]`: List bundled offline gene-set panels and licenses.
 - `pathvelo inspect input.h5ad [--panel NAME|GMT] [--json]`: Pre-flight check of layers, raw-count status, `obs` columns, and gene-set coverage.
-- `pathvelo run input.h5ad --out dir [--panel reactome] [--mode splicing|labeling] [--cluster-key COL] [--batch-key COL] [--transitions "A->B" ...] [--json]`: End-to-end run writing `summary.json`, `model.pt`, `annotated.h5ad`, CSV tables, and diagnostic plots.
+- `pathvelo run input.h5ad --out dir [--panel reactome] [--mode splicing|labeling|expression] [--layer LAYER] [--cluster-key COL] [--batch-key COL] [--transitions "A->B" ...] [--json]`: End-to-end run writing `summary.json`, `model.pt`, `annotated.h5ad`, CSV tables, and diagnostic plots.
 
 ## Core Python API
 
@@ -29,7 +30,7 @@
 - [src/pathvelo/model.py](src/pathvelo/model.py): `PathVelo` (`fit`, `annotate`, `get_outputs`, `to_program_adata`, `program_weights`, `fit_residual_programs`, `residual_weights`, `residual_summary`, `program_contributions`, `perturb_genes`, `perturb_programs`, `velocity_uncertainty`, `diagnostics`, `save`, `load`), `convex_program_signs`, `PerturbationResult`.
 - [src/pathvelo/tl.py](src/pathvelo/tl.py): `pseudotime` (native Markov root/terminal detection + Helmholtz–Hodge scalar potential + `gradient_fraction`/`backflow_fraction`/`wrap_fraction`), `differential` (one-vs-rest Mann-Whitney U).
 - [src/pathvelo/metrics.py](src/pathvelo/metrics.py): `cross_boundary_correctness` (`score`, `reverse`, `net`), `in_cluster_coherence`, `steady_state_agreement`, `trend_consistency`, `velocity_agreement`.
-- [src/pathvelo/pl.py](src/pathvelo/pl.py): `loss_curves`, `phase_plane`, `program_trends`.
+- [src/pathvelo/pl.py](src/pathvelo/pl.py): `loss_curves`, `phase_plane`, `program_trends`, `program_scatter`, `program_hist`.
 - [src/pathvelo/datasets.py](src/pathvelo/datasets.py): `simulate` (splicing ground truth), `simulate_labeling` (metabolic pulse ground truth).
 - [src/pathvelo/cli.py](src/pathvelo/cli.py): `pathvelo` command-line interface (`panels`, `inspect`, `run`).
 

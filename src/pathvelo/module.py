@@ -219,8 +219,8 @@ class PathVeloModule(nn.Module):
             raise ValueError("program_projection must be 'pinv', 'jvp' or 'dual'.")
         if projection_ridge <= 0:
             raise ValueError("projection_ridge must be strictly positive.")
-        if mode not in ("splicing", "labeling"):
-            raise ValueError("mode must be 'splicing' or 'labeling'.")
+        if mode not in ("splicing", "labeling", "expression"):
+            raise ValueError("mode must be 'splicing', 'labeling', or 'expression'.")
         if time_scale <= 0:
             raise ValueError("time_scale must be strictly positive.")
         n_genes, n_latent = mask.shape
@@ -241,14 +241,16 @@ class PathVeloModule(nn.Module):
         self.decoder = MaskedLinearDecoder(mask, signs=decoder_signs)
 
         self.cluster_embedding: nn.Embedding | None = None
-        n_rate_input = n_latent
-        if n_clusters > 0:
-            self.cluster_embedding = nn.Embedding(n_clusters, cluster_embedding_dim)
-            nn.init.normal_(self.cluster_embedding.weight, std=0.01)
-            n_rate_input += cluster_embedding_dim
-        self.rate_decoder = RateDecoder(
-            n_rate_input, n_genes, n_hidden, n_layers, dropout, degradation
-        )
+        self.rate_decoder: RateDecoder | None = None
+        if mode != "expression":
+            n_rate_input = n_latent
+            if n_clusters > 0:
+                self.cluster_embedding = nn.Embedding(n_clusters, cluster_embedding_dim)
+                nn.init.normal_(self.cluster_embedding.weight, std=0.01)
+                n_rate_input += cluster_embedding_dim
+            self.rate_decoder = RateDecoder(
+                n_rate_input, n_genes, n_hidden, n_layers, dropout, degradation
+            )
         # Per-gene labeling capture efficiency c_g = sigmoid(logit_capture) in (0, 1)
         # used in metabolic-labelling pulse-ODE supervision when labeling_time is provided.
         self.logit_capture: nn.Parameter | None = (
@@ -262,12 +264,16 @@ class PathVeloModule(nn.Module):
 
     # ------------------------------------------------------------------ VAE
 
-    def total_expression(self, u: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-        """Total abundance entering the VAE: ``u + s`` in splicing mode, ``s`` in labeling mode."""
-        return u + s if self.mode == "splicing" else s
+    def total_expression(self, u: torch.Tensor | None, s: torch.Tensor) -> torch.Tensor:
+        """Total abundance entering the VAE: ``u + s`` in splicing mode, ``s`` otherwise."""
+        if self.mode == "splicing":
+            if u is None:
+                raise ValueError("unspliced tensor `u` is required in mode='splicing'.")
+            return u + s
+        return s
 
-    def encode(self, u: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Posterior mean and log-variance given the two input layers."""
+    def encode(self, u: torch.Tensor | None, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Posterior mean and log-variance given the input expression tensor(s)."""
         return self.encoder(self.total_expression(u, s) / self.gene_scale)
 
     @staticmethod
@@ -309,6 +315,11 @@ class PathVeloModule(nn.Module):
         returned in ``Velocity.spliced`` (with ``Velocity.unspliced = 0`` so
         ``unspliced + spliced == dr/dt`` with zero double-counting).
         """
+        if self.rate_decoder is None:
+            raise RuntimeError(
+                "Velocity is not available in mode='expression'; initialize PathVelo with "
+                "mode='splicing' or mode='labeling'."
+            )
         h = z
         if self.cluster_embedding is not None:
             if cluster is None:

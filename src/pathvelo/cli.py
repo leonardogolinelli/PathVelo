@@ -144,7 +144,19 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     layers = sorted(k for k in adata.layers.keys() if k is not None)  # anndata>=0.13: X is None
     layer_set = set(layers)
 
-    if {"unspliced", "spliced"} <= layer_set:
+    inspect_layer = getattr(args, "layer", None)
+    if inspect_layer is not None:
+        if inspect_layer not in adata.layers:
+            raise KeyError(f"adata.layers[{inspect_layer!r}] not found.")
+        pre_meta = adata.uns.get("pathvelo_preprocess")
+        if "mask" in adata.varm or (
+            isinstance(pre_meta, dict) and pre_meta.get("mode") == "expression"
+        ):
+            detected_mode = "preprocessed_expression"
+        else:
+            detected_mode = "expression"
+        check_layer = inspect_layer
+    elif {"unspliced", "spliced"} <= layer_set:
         detected_mode = "splicing"
         check_layer = "spliced"
     elif {"new", "total"} <= layer_set:
@@ -156,15 +168,27 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     elif {"Mn", "Mt"} <= layer_set:
         detected_mode = "preprocessed_labeling"
         check_layer = "Mt"
+    elif adata.X is not None and adata.n_vars > 0:
+        pre_meta = adata.uns.get("pathvelo_preprocess")
+        if "mask" in adata.varm or (
+            isinstance(pre_meta, dict) and pre_meta.get("mode") == "expression"
+        ):
+            detected_mode = "preprocessed_expression"
+        else:
+            detected_mode = "expression"
+        check_layer = "X"
     else:
         detected_mode = "unknown"
         check_layer = None
 
-    raw_check = (
-        _check_counts_raw(adata.layers[check_layer])
-        if check_layer in ("spliced", "total")
-        else None
-    )
+    if check_layer in ("spliced", "total"):
+        raw_check = _check_counts_raw(adata.layers[check_layer])
+    elif detected_mode == "expression" and inspect_layer is not None:
+        raw_check = _check_counts_raw(adata.layers[inspect_layer])
+    elif check_layer == "X" and detected_mode == "expression":
+        raw_check = _check_counts_raw(adata.X)
+    else:
+        raw_check = None
 
     obs_summary: list[dict[str, Any]] = []
     for col in adata.obs.columns:
@@ -196,6 +220,15 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         expr_mask = shared >= 20
         if int(expr_mask.sum()) >= 50:
             expressed_names = list(adata.var_names[expr_mask])
+    elif detected_mode == "expression":
+        expr_mat = adata.layers[inspect_layer] if inspect_layer is not None else adata.X
+        if expr_mat is not None:
+            if raw_check is not None and raw_check["looks_raw"]:
+                expr_mask = np.asarray(expr_mat.sum(axis=0)).ravel() >= 20
+            else:
+                expr_mask = np.asarray((expr_mat > 0).sum(axis=0)).ravel() >= min(3, adata.n_obs)
+            if int(expr_mask.sum()) >= 50:
+                expressed_names = list(adata.var_names[expr_mask])
 
     panels_to_check: list[str] = list(pp.list_builtin_gene_sets())
     if args.panel and args.panel not in panels_to_check:
@@ -213,10 +246,15 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     warnings_list: list[str] = []
     if detected_mode == "unknown":
         warnings_list.append(
-            "No standard count layers found; expected raw ('unspliced', 'spliced') for "
-            "splicing or ('new', 'total') for metabolic labeling."
+            "No standard count layers or expression matrix found; expected raw "
+            "('unspliced', 'spliced') for splicing, ('new', 'total') for metabolic labeling, "
+            "or an expression matrix in adata.X for expression mode."
         )
-    if raw_check is not None and not raw_check["looks_raw"]:
+    if (
+        detected_mode in ("splicing", "labeling")
+        and raw_check is not None
+        and not raw_check["looks_raw"]
+    ):
         warnings_list.append(
             f"Layer {check_layer!r} does not look like raw integer counts "
             f"({raw_check.get('reason', 'non-integer')}); pass raw counts so shared "
@@ -255,7 +293,15 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     rec_parts = ["pathvelo", "run", str(path), "--out", "outputs/pathvelo"]
     if detected_mode in ("labeling", "preprocessed_labeling"):
         rec_parts.extend(["--mode", "labeling"])
-    if detected_mode in ("preprocessed_splicing", "preprocessed_labeling"):
+    elif detected_mode in ("expression", "preprocessed_expression"):
+        rec_parts.extend(["--mode", "expression"])
+        if inspect_layer is not None:
+            rec_parts.extend(["--layer", str(inspect_layer)])
+    if detected_mode in (
+        "preprocessed_splicing",
+        "preprocessed_labeling",
+        "preprocessed_expression",
+    ):
         rec_parts.append("--skip-preprocess")
     if args.panel:
         rec_parts.extend(["--panel", str(args.panel)])
@@ -376,43 +422,68 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     if transitions and not args.cluster_key:
         raise ValueError("--transitions requires --cluster-key.")
+    if transitions and args.mode == "expression":
+        raise ValueError("--transitions requires a kinetic mode ('splicing' or 'labeling').")
+
+    epochs_velocity = (
+        (0 if args.mode == "expression" else 250)
+        if args.epochs_velocity is None
+        else int(args.epochs_velocity)
+    )
 
     adata = ad.read_h5ad(in_path)
     pre_warnings: list[str] = []
     if not args.skip_preprocess:
-        first_l = "unspliced" if args.mode == "splicing" else args.new_layer
-        second_l = "spliced" if args.mode == "splicing" else args.total_layer
-        for layer_name in (first_l, second_l):
-            if layer_name in adata.layers:
-                chk = _check_counts_raw(adata.layers[layer_name])
-                if not chk["looks_raw"] and chk.get("reason") not in ("empty", "all zeros"):
-                    pre_warnings.append(
-                        f"adata.layers[{layer_name!r}] does not look like raw integer counts "
-                        f"({chk.get('reason', 'non-integer')}); pass raw counts so shared "
-                        "normalization preserves cellular intron/new-RNA fractions."
-                    )
-        pp.preprocess(
-            adata,
-            args.panel,
-            mode=args.mode,
-            n_top_genes=args.n_top_genes,
-            min_shared_counts=args.min_shared_counts,
-            min_genes_per_program=args.min_genes_per_program,
-            max_genes_per_program=args.max_genes_per_program,
-            max_program_overlap=args.max_program_overlap,
-            n_unannotated=args.n_unannotated,
-            n_neighbors=args.n_neighbors,
-            k=args.k,
-            batch_key=args.batch_key,
-            new_layer=args.new_layer,
-            total_layer=args.total_layer,
-        )
+        if args.mode == "expression":
+            pp.preprocess(
+                adata,
+                args.panel,
+                mode="expression",
+                layer=args.layer,
+                n_top_genes=args.n_top_genes,
+                min_shared_counts=args.min_shared_counts,
+                min_genes_per_program=args.min_genes_per_program,
+                max_genes_per_program=args.max_genes_per_program,
+                max_program_overlap=args.max_program_overlap,
+                n_unannotated=args.n_unannotated,
+                batch_key=args.batch_key,
+            )
+        else:
+            first_l = "unspliced" if args.mode == "splicing" else args.new_layer
+            second_l = "spliced" if args.mode == "splicing" else args.total_layer
+            for layer_name in (first_l, second_l):
+                if layer_name in adata.layers:
+                    chk = _check_counts_raw(adata.layers[layer_name])
+                    if not chk["looks_raw"] and chk.get("reason") not in ("empty", "all zeros"):
+                        pre_warnings.append(
+                            f"adata.layers[{layer_name!r}] does not look like raw integer counts "
+                            f"({chk.get('reason', 'non-integer')}); pass raw counts so shared "
+                            "normalization preserves cellular intron/new-RNA fractions."
+                        )
+            pp.preprocess(
+                adata,
+                args.panel,
+                mode=args.mode,
+                n_top_genes=args.n_top_genes,
+                min_shared_counts=args.min_shared_counts,
+                min_genes_per_program=args.min_genes_per_program,
+                max_genes_per_program=args.max_genes_per_program,
+                max_program_overlap=args.max_program_overlap,
+                n_unannotated=args.n_unannotated,
+                n_neighbors=args.n_neighbors,
+                k=args.k,
+                batch_key=args.batch_key,
+                new_layer=args.new_layer,
+                total_layer=args.total_layer,
+            )
 
     prog_summary = pp.program_summary(adata) if "mask" in adata.varm else None
 
+    model_layer = args.layer if (args.mode == "expression" and args.skip_preprocess) else None
     model = pv_model.PathVelo(
         adata,
         mode=args.mode,
+        layer=model_layer,
         batch_key=args.batch_key,
         labeling_time_key=args.labeling_time_key,
         program_projection=args.program_projection,
@@ -421,7 +492,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
     history = model.fit(
         epochs_vae=args.epochs_vae,
-        epochs_velocity=args.epochs_velocity,
+        epochs_velocity=epochs_velocity,
         batch_size=args.batch_size,
         seed=args.seed,
         verbose=args.verbose,
@@ -456,7 +527,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             artifacts["residual_summary"] = str(res_csv)
 
     pt_meta: dict[str, Any] | None = None
-    if not args.no_pseudotime:
+    if not args.no_pseudotime and model._has_velocity:
         pt_df = tl.pseudotime(adata, space=args.pseudotime_space)
         pt_csv = out_dir / "pseudotime.csv"
         pt_df.to_csv(pt_csv)
@@ -468,10 +539,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
     top_diff: dict[str, list[dict[str, Any]]] | None = None
     diff_df: pd.DataFrame | None = None
     if args.cluster_key is not None:
-        diff_df = tl.differential(adata, args.cluster_key, key="velocity_gp")
-        diff_csv = out_dir / "differential_program_velocity.csv"
+        if model._has_velocity:
+            diff_df = tl.differential(adata, args.cluster_key, key="velocity_gp")
+            diff_csv = out_dir / "differential_program_velocity.csv"
+            diff_key = "differential_program_velocity"
+        else:
+            diff_df = tl.differential(adata, args.cluster_key, key="X_pathvelo")
+            diff_csv = out_dir / "differential_program_activity.csv"
+            diff_key = "differential_program_activity"
         diff_df.to_csv(diff_csv, index=False)
-        artifacts["differential_program_velocity"] = str(diff_csv)
+        artifacts[diff_key] = str(diff_csv)
         top_diff = {}
         for grp, part in diff_df.groupby("group", sort=False):
             pos = part[part["difference"] > 0].head(5)
@@ -521,7 +598,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         plt.close("all")
         artifacts["loss_curves"] = str(loss_png)
 
-        if not args.no_pseudotime and len(model.program_names) > 0:
+        if model._has_velocity and not args.no_pseudotime and len(model.program_names) > 0:
             if diff_df is not None and len(diff_df):
                 top_progs = list(dict.fromkeys(diff_df["feature"].head(12).tolist()))[:4]
             else:
@@ -538,6 +615,24 @@ def _cmd_run(args: argparse.Namespace) -> int:
             plt.savefig(trends_png, dpi=150)
             plt.close("all")
             artifacts["program_trends"] = str(trends_png)
+        elif not model._has_velocity and len(model.program_names) > 0:
+            if diff_df is not None and len(diff_df):
+                top_progs = list(dict.fromkeys(diff_df["feature"].head(12).tolist()))[:4]
+            else:
+                z_var = np.var(adata.obsm["X_pathvelo"], axis=0)
+                top_idx = np.argsort(-z_var)[: min(4, len(model.program_names))]
+                top_progs = [model.program_names[int(i)] for i in top_idx]
+            pl.program_hist(adata, top_progs, groupby=args.cluster_key)
+            hist_png = out_dir / "program_hist.png"
+            plt.savefig(hist_png, dpi=150)
+            plt.close("all")
+            artifacts["program_hist"] = str(hist_png)
+            if len(top_progs) >= 2:
+                pl.program_scatter(adata, top_progs[0], top_progs[1], color=args.cluster_key)
+                scatter_png = out_dir / "program_scatter.png"
+                plt.savefig(scatter_png, dpi=150)
+                plt.close("all")
+                artifacts["program_scatter"] = str(scatter_png)
 
     run_warnings, run_notes = _collect_run_messages(diag, adata, residual_res)
     if pre_warnings:
@@ -550,6 +645,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             "out_dir": str(out_dir),
             "params": {
                 "mode": args.mode,
+                "layer": args.layer,
                 "panel": args.panel,
                 "skip_preprocess": bool(args.skip_preprocess),
                 "cluster_key": args.cluster_key,
@@ -557,7 +653,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 "labeling_time_key": args.labeling_time_key,
                 "program_projection": args.program_projection,
                 "epochs_vae": args.epochs_vae,
-                "epochs_velocity": args.epochs_velocity,
+                "epochs_velocity": epochs_velocity,
                 "seed": args.seed,
             },
             "data": {
@@ -591,10 +687,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
             f"PathVelo v{__version__} finished: "
             f"{adata.n_obs} cells, {adata.n_vars} genes, {len(model.program_names)} programs"
         )
-        print(
-            f"  median_gene_r2={diag['median_gene_r2']:.3f}  "
-            f"steady_state_agreement={diag['steady_state_agreement']:.3f}"
-        )
+        if "steady_state_agreement" in diag:
+            print(
+                f"  median_gene_r2={diag['median_gene_r2']:.3f}  "
+                f"steady_state_agreement={diag['steady_state_agreement']:.3f}"
+            )
+        else:
+            print(
+                f"  median_gene_r2={diag['median_gene_r2']:.3f}  "
+                f"programs_in_use={int(diag['programs_in_use'])}/{int(diag['n_programs'])}"
+            )
         if "coherence_program" in diag:
             print(
                 f"  coherence_gene={diag['coherence_gene']:.3f}  "
@@ -656,6 +758,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=12,
         help="Minimum genes per program for coverage count (default: 12).",
     )
+    p_inspect.add_argument(
+        "--layer",
+        default=None,
+        help="Optional adata.layers key to inspect for mode='expression' (e.g. 'counts').",
+    )
     p_inspect.add_argument("--json", action="store_true", help="Emit JSON to stdout.")
     p_inspect.set_defaults(func=_cmd_inspect)
 
@@ -672,14 +779,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument(
         "--mode",
-        choices=("splicing", "labeling"),
+        choices=("splicing", "labeling", "expression"),
         default="splicing",
-        help="Kinetic mode: 'splicing' (unspliced/spliced) or 'labeling' (new/total).",
+        help="Model mode: 'splicing' (unspliced/spliced), 'labeling' (new/total), "
+        "or 'expression' (single expression matrix, Regime 1 only).",
+    )
+    p_run.add_argument(
+        "--layer",
+        default=None,
+        help="Optional adata.layers key to read in mode='expression' (defaults to adata.X).",
     )
     p_run.add_argument(
         "--skip-preprocess",
         action="store_true",
-        help="Skip pp.preprocess (use if Mu/Ms or Mn/Mt, varm['mask'], and knn_indices exist).",
+        help="Skip pp.preprocess (use if layers/X and varm['mask'] are already prepared).",
     )
     p_run.add_argument("--cluster-key", default=None, help="obs column with cell-type labels.")
     p_run.add_argument(
@@ -719,7 +832,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="pinv",
     )
     p_run.add_argument("--epochs-vae", type=int, default=400)
-    p_run.add_argument("--epochs-velocity", type=int, default=250)
+    p_run.add_argument(
+        "--epochs-velocity",
+        type=int,
+        default=None,
+        help="Velocity epochs (default: 250 in kinetic modes, 0 in mode='expression').",
+    )
     p_run.add_argument("--batch-size", type=int, default=256)
     p_run.add_argument("--seed", type=int, default=0)
     p_run.add_argument("--device", default=None, help="Torch device ('cuda', 'cpu', or auto).")

@@ -21,7 +21,7 @@ PathVelo runs in three stages:
 
 Key capabilities included out of the box (requiring only PyTorch, AnnData, Scanpy, SciPy, and scikit-learn):
 
-- **Splicing and metabolic-labeling modes:** classical `unspliced`/`spliced` (`mode="splicing"`) and pulse-labeled `new`/`total` assays (`mode="labeling"`, with optional exact pulse-duration supervision via `labeling_time_key`).
+- **Splicing, metabolic-labeling, and expression-only modes:** classical `unspliced`/`spliced` (`mode="splicing"`), pulse-labeled `new`/`total` assays (`mode="labeling"`, with optional exact pulse-duration supervision via `labeling_time_key`), and Regime-1-only expression matrices (`mode="expression"`, using `adata.X` or a specified `layer` without requiring splicing layers or velocity).
 - **Bundled offline pathway panels:** ships `"reactome"` (default, CC0 1.0), `"hallmark"` (CC BY 4.0), and `"go_bp"` (CC BY 4.0), plus support for custom `.gmt` files or Python dictionaries.
 - **Native root/terminal states & velocity pseudotime:** `pv.tl.pseudotime` computes velocity-tilted Markov root/terminal scores and global Helmholtz-Hodge pseudotime without `scVelo` or `CellRank`.
 - **Orthogonal *de novo* residual discovery:** `model.fit_residual_programs("auto")` captures structured expression variance missing from the chosen pathway panel without altering the annotated programs.
@@ -113,12 +113,26 @@ lab_model.fit(epochs_vae=50, epochs_velocity=50)
 lab_model.annotate()
 ```
 
+For **standard scRNA-seq without splicing or labeling layers** (`mode="expression"`, raw counts or already `log1p`-normalized `adata.X` / `layer="counts"`):
+
+```python
+pv.pp.preprocess(adata, "reactome", mode="expression", max_program_overlap=0.5)
+model = pv.PathVelo(adata, mode="expression")
+model.fit(epochs_vae=250, kl_weight=0.1)  # Regime 1 only (epochs_velocity defaults to 0)
+model.annotate()  # writes obsm["X_pathvelo"] only
+
+diff = pv.tl.differential(adata, "cell_type", key="X_pathvelo")
+pv.pl.program_scatter(adata, prog_a, prog_b, color="cell_type")
+pv.pl.program_hist(adata, [prog_a, prog_b], groupby="cell_type")
+```
+
 ### Tutorials & CLI
 
 Interactive notebooks with rendered figures:
 
 - **Mouse pancreas quickstart (splicing):** [`tutorials/pancreas_quickstart.ipynb`](tutorials/pancreas_quickstart.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/leonardogolinelli/PathVelo/blob/main/tutorials/pancreas_quickstart.ipynb)
 - **Metabolic labeling (`mode="labeling"`):** [`tutorials/metabolic_labeling.ipynb`](tutorials/metabolic_labeling.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/leonardogolinelli/PathVelo/blob/main/tutorials/metabolic_labeling.ipynb)
+- **Expression-only gene programs (PBMC 3k, `mode="expression"`):** [`tutorials/expression_programs.ipynb`](tutorials/expression_programs.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/leonardogolinelli/PathVelo/blob/main/tutorials/expression_programs.ipynb)
 
 Command-line interface and standalone scripts:
 
@@ -175,7 +189,7 @@ control = pv.PathVelo(adata, mask_key="mask_shuffled")
 | `pv.pp` | `preprocess`, `list_builtin_gene_sets`, `load_builtin_gene_sets`, `splicing_signal_quality`, `add_gene_programs`, `moments`, `neighbor_graph`, `knn_indices`, `read_gmt`, Enrichr & redundancy/shuffle helpers |
 | `pv.tl` | `pseudotime` (Markov roots/terminals + Helmholtz-Hodge potential + `gradient_fraction`), `differential` (one-vs-rest test) |
 | `pv.metrics` | `cross_boundary_correctness` (`score`, `reverse`, `net`), `steady_state_agreement`, `in_cluster_coherence`, `trend_consistency`, `velocity_agreement` |
-| `pv.pl` | `phase_plane`, `program_trends`, `loss_curves` |
+| `pv.pl` | `phase_plane`, `program_trends`, `program_scatter`, `program_hist`, `loss_curves` |
 | `pv.datasets` | `simulate` (splicing) and `simulate_labeling` (metabolic pulse labeling) with analytic ground truth |
 | `pv.cli` | `pathvelo` CLI (`panels`, `inspect`, `run`) |
 | `pv.module`, `pv.training` | PyTorch network, antisymmetric kinetic objectives, and two-stage training loop |
