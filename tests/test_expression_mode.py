@@ -997,3 +997,116 @@ def test_expression_mode_aware_defaults_scale_modes_and_mog_sparsity(tmp_path):
     assert float(z_std.max()) < 2.5
     assert m_sp.module.prior_means is not None
     assert float(m_sp.module.prior_means.detach().abs().max()) < 5.0
+
+
+def test_expression_depth_conditioning_auto_gate_query_invariance_and_legacy_load(tmp_path):
+    """Depth conditioning auto-gates on sparse non-negative inputs and preserves 1-cell queries."""
+    import torch
+
+    from pathvelo.module import _cell_positive_q25_torch
+
+    # 1. Exact agreement of _cell_positive_q25_torch with np.quantile including 0/1/2-nnz edge rows
+    arr = np.array(
+        [
+            [0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 2.5, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 3.0, 0.0],
+            [0.5, 0.0, 2.0, 4.0, 1.0],
+            [1.0, 2.0, 3.0, 4.0, 5.0],
+        ],
+        dtype=np.float32,
+    )
+    got = _cell_positive_q25_torch(torch.from_numpy(arr)).numpy()
+    expected = np.array(
+        [float(np.quantile(r[r > 0], 0.25)) if np.any(r > 0) else 0.0 for r in arr],
+        dtype=np.float32,
+    )
+    np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-6)
+
+    # 2. Dense / negative synthetic data auto-disables depth_conditioning
+    ad_dense, _, _, _ = _make_batched_expression_adata([(50, 50), (50, 50)], seed=40)
+    m_dense = pv.PathVelo(ad_dense, mode="expression", batch_key="batch", seed=0, device="cpu")
+    assert m_dense.module.depth_conditioning is False
+    assert m_dense.module.depth_stats is None
+    assert m_dense.module.encoder.body[0].in_features == ad_dense.n_vars + 2
+
+    # 3. Sparse non-negative log1p scRNA-seq with depth variation auto-enables depth_conditioning
+    rng = np.random.default_rng(41)
+    n_cells, n_genes, n_prog = 160, 60, 4
+    mask = np.zeros((n_genes, n_prog), dtype=np.float32)
+    for k in range(n_prog):
+        mask[k * 15 : (k + 1) * 15, k] = 1.0
+    # Vary cell depths across batches (shallow B0 vs deeper B1) with genuine zero-inflation (~70%)
+    depths = np.concatenate([rng.uniform(40, 100, 80), rng.uniform(250, 500, 80)])
+    probs = rng.uniform(0.0005, 0.004, size=(n_cells, n_genes))
+    counts = rng.poisson(depths[:, None] * probs).astype(np.float32)
+    assert float((counts == 0).mean()) > 0.50
+    row_sum = np.maximum(counts.sum(axis=1, keepdims=True), 1.0)
+    x_log = np.log1p(counts / row_sum * 1e4).astype(np.float32)
+    ad_sp = ad.AnnData(
+        X=x_log,
+        obs={"batch": ["B0"] * 80 + ["B1"] * 80},
+        varm={"mask": mask},
+        uns={"terms": [f"P{k}" for k in range(n_prog)]},
+    )
+    ad_sp.var_names = [f"G{i}" for i in range(n_genes)]
+
+    m_sp = pv.PathVelo(
+        ad_sp, mode="expression", batch_key="batch", n_hidden=32, seed=0, device="cpu"
+    )
+    assert m_sp.module.depth_conditioning is True
+    assert m_sp.module.depth_stats is not None
+    assert m_sp.module.encoder.body[0].in_features == n_genes + 2 + 1
+    m_sp.fit(epochs_vae=15, batch_size=64, seed=0)
+    out_full = m_sp.get_outputs()
+
+    # Save / load roundtrip + 1-cell and 1-batch query invariance (buffers must not re-normalize)
+    ckpt = tmp_path / "depth_cond.pt"
+    m_sp.save(ckpt)
+    loaded = pv.PathVelo.load(ckpt, ad_sp, device="cpu")
+    np.testing.assert_array_equal(loaded.get_outputs()["latent"], out_full["latent"])
+
+    q_1cell = ad_sp[[17]].copy()
+    np.testing.assert_allclose(
+        loaded.get_outputs(q_1cell)["latent"], out_full["latent"][[17]], rtol=1e-5, atol=1e-5
+    )
+    loaded_1cell = pv.PathVelo.load(ckpt, q_1cell, device="cpu")
+    np.testing.assert_allclose(
+        loaded_1cell.get_outputs()["latent"], out_full["latent"][[17]], rtol=1e-5, atol=1e-5
+    )
+
+    q_1batch = ad_sp[ad_sp.obs["batch"] == "B0"].copy()
+    loaded_1b = pv.PathVelo.load(ckpt, q_1batch, device="cpu")
+    np.testing.assert_allclose(
+        loaded_1b.get_outputs()["latent"], out_full["latent"][:80], rtol=1e-5, atol=1e-5
+    )
+
+    # 4. Legacy v0.16.0 checkpoint (no depth_conditioning/depth_stats) loads onto sparse adata
+    m_nod = pv.PathVelo(
+        ad_sp,
+        mode="expression",
+        depth_conditioning=False,
+        n_hidden=32,
+        seed=0,
+        device="cpu",
+    )
+    m_nod.fit(epochs_vae=5, batch_size=64, seed=0)
+    legacy_path = tmp_path / "legacy_v016_sparse.pt"
+    m_nod.save(legacy_path)
+    payload = torch.load(legacy_path, map_location="cpu", weights_only=True)
+    payload.pop("batch_categories", None)
+    payload["hparams"].pop("depth_conditioning", None)
+    payload["hparams"].pop("n_prior_components", None)
+    payload["hparams"].pop("scale_genes", None)
+    torch.save(payload, legacy_path)
+    loaded_legacy = pv.PathVelo.load(legacy_path, ad_sp, device="cpu")
+    assert loaded_legacy.module.depth_conditioning is False
+    assert loaded_legacy.module.encoder.body[0].in_features == n_genes
+    np.testing.assert_array_equal(
+        loaded_legacy.get_outputs()["latent"], m_nod.get_outputs()["latent"]
+    )
+
+    # 5. Kinetic modes reject depth_conditioning=True
+    sim = pv.datasets.simulate(n_cells=60, n_genes=36, n_programs=3, seed=0)
+    with pytest.raises(ValueError, match="mode='expression'"):
+        pv.PathVelo(sim, mode="splicing", depth_conditioning=True, device="cpu")

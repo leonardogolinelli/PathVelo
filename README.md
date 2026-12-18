@@ -23,7 +23,7 @@ PathVelo runs in three stages:
 
 Key capabilities included out of the box (requiring only PyTorch, AnnData, Scanpy, SciPy, and scikit-learn):
 
-- **Splicing, metabolic-labeling, and expression-only modes:** classical `unspliced`/`spliced` (`mode="splicing"`), pulse-labeled `new`/`total` assays (`mode="labeling"`, with optional exact pulse-duration supervision via `labeling_time_key`), and Regime-1-only expression matrices (`mode="expression"`, using `adata.X` or a specified `layer` without requiring splicing layers or velocity).
+- **Splicing, metabolic-labeling, and expression-only modes:** classical `unspliced`/`spliced` (`mode="splicing"`), pulse-labeled `new`/`total` assays (`mode="labeling"`, with optional exact pulse-duration supervision via `labeling_time_key`), and Regime-1-only expression matrices (`mode="expression"`, using `adata.X` or a specified `layer`, with built-in multi-batch atlas integration via `batch_key` and depth-conditioned heteroscedastic precision without requiring splicing layers or velocity).
 - **Bundled offline pathway panels:** ships `"reactome"` (default, CC0 1.0), `"hallmark"` (CC BY 4.0), and `"go_bp"` (CC BY 4.0), plus support for custom `.gmt` files or Python dictionaries.
 - **Native root/terminal states & velocity pseudotime:** `pv.tl.pseudotime` computes velocity-tilted Markov root/terminal scores and global Helmholtz-Hodge pseudotime without `scVelo` or `CellRank`.
 - **Orthogonal *de novo* residual discovery:** `model.fit_residual_programs("auto")` captures structured expression variance missing from the chosen pathway panel without altering the annotated programs.
@@ -115,12 +115,12 @@ lab_model.fit(epochs_vae=50, epochs_velocity=50)
 lab_model.annotate()
 ```
 
-For **standard scRNA-seq without splicing or labeling layers** (`mode="expression"`, raw counts or already `log1p`-normalized `adata.X` / `layer="counts"`):
+For **standard scRNA-seq without splicing or labeling layers** (`mode="expression"`, raw counts or already `log1p`-normalized `adata.X` / `layer="counts"`, single-cohort or multi-batch atlases via `batch_key`):
 
 ```python
 pv.pp.preprocess(adata, "reactome", mode="expression", max_program_overlap=0.5)
-model = pv.PathVelo(adata, mode="expression")
-model.fit(epochs_vae=250, kl_weight=0.1)  # Regime 1 only (epochs_velocity defaults to 0)
+model = pv.PathVelo(adata, mode="expression")  # pass batch_key="batch" for multi-batch atlases
+model.fit()  # Regime 1 only (epochs_velocity defaults to 0)
 model.annotate()  # writes obsm["X_pathvelo"] only
 
 diff = pv.tl.differential(adata, "cell_type", key="X_pathvelo")
@@ -158,11 +158,16 @@ python examples/pancreas.py --out outputs/pancreas
 | `uns["terms"]` | program names |
 | `obsm["knn_indices"]` | `k` nearest-neighbor indices per cell (self excluded) |
 
-For datasets spanning multiple **technical replicate batches** (lanes, plates, or pulse/chase conditions), pass the same `batch_key` to both `preprocess` and `PathVelo` (do not pass confounded developmental stages or timepoints as `batch_key`):
+For datasets spanning multiple **technical batches or platforms** (lanes, plates, donors, studies, or pulse/chase conditions), pass the same `batch_key` to both `preprocess` and `PathVelo` (do not pass confounded developmental stages or timepoints as `batch_key`):
 
 ```python
+# Kinetic modes: within-batch kNN smoothing and per-batch k_{g,b} calibration
 pv.pp.preprocess(adata, batch_key="sample")
 model = pv.PathVelo(adata, batch_key="sample")
+
+# Expression mode: batch-aware HVGs, additive batch bias, and batch-shared MoG prior
+pv.pp.preprocess(adata, mode="expression", batch_key="batch")
+model = pv.PathVelo(adata, mode="expression", batch_key="batch")
 ```
 
 PathVelo bundles three offline pathway panels (case-insensitive symbol matching supports both human and mouse data):

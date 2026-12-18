@@ -37,6 +37,8 @@ class TrainingData:
     batch: torch.Tensor | None = None  #: (n_cells,) replicate batch index per cell
     connectivities: sp.spmatrix | None = None  #: (n_cells, n_cells) graph for diffused k_{ij,g}
     labeling_time: torch.Tensor | None = None  #: (n_cells,) normalised pulse duration (labeling)
+    cell_weight: torch.Tensor | None = None  #: (n_cells,) heteroscedastic MSE precision weight
+    cell_logw: torch.Tensor | None = None  #: (n_cells,) standardized log precision weight
 
     @property
     def n_cells(self) -> int:
@@ -141,14 +143,31 @@ def train_vae(
     else:
         optimizer = torch.optim.Adam(params, lr=lr)
 
+    cell_weight = data.cell_weight
+    cell_logw = data.cell_logw
+    if module.depth_conditioning and (cell_weight is None or cell_logw is None):
+        with torch.no_grad():
+            ws, lws = [], []
+            for start in range(0, data.n_cells, 4096):
+                w_c, lw_c = module.cell_depth_features(data.spliced[start : start + 4096])
+                ws.append(w_c)
+                lws.append(lw_c)
+            cell_weight = torch.cat(ws, dim=0)
+            cell_logw = torch.cat(lws, dim=0)
+
     def step(idx: torch.Tensor, weight: float) -> tuple[torch.Tensor, dict[str, float]]:
         u = None if data.unspliced is None else data.unspliced[idx]
         s = data.spliced[idx]
         b = data.batch[idx] if (module.n_batches > 0 and data.batch is not None) else None
-        mean, logvar = module.encode(u, s, batch=b)
+        lw = cell_logw[idx] if (module.depth_conditioning and cell_logw is not None) else None
+        mean, logvar = module.encode(u, s, batch=b, cell_logw=lw)
         z = module.sample(mean, logvar, noise_generator)
         target = module.total_expression(u, s) / module.gene_scale
-        reconstruction = F.mse_loss(module.decode(z, batch=b), target)
+        pred = module.decode(z, batch=b)
+        if module.depth_conditioning and cell_weight is not None:
+            reconstruction = (cell_weight[idx] * (pred - target).pow(2).mean(dim=-1)).mean()
+        else:
+            reconstruction = F.mse_loss(pred, target)
         kl = module.kl_loss(mean, logvar, z)
         # Averaging the squared error over genes divides a unit-variance Gaussian log-likelihood
         # by n_genes / 2, so the KL term gets the same factor: kl_weight = 1 is a standard VAE.

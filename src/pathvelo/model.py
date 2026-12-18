@@ -16,7 +16,7 @@ from anndata import AnnData
 
 from . import pp, training
 from ._utils import bh_adjust, positions, signed_rank_pvalues, to_dense
-from .module import PathVeloModule
+from .module import PathVeloModule, _cell_positive_q25_torch
 
 _PROGRAM_PROJECTIONS = ("pinv", "jvp", "dual")
 _KINETIC_MODES = ("splicing", "labeling")
@@ -297,6 +297,14 @@ class PathVelo:
         used when ``mode='expression'`` and ``batch_key`` has at least 2
         batches (default ``32``; ignored otherwise). Set to ``0`` to fall back
         to a unimodal standard normal prior.
+    depth_conditioning
+        Per-cell heteroscedastic MSE precision weighting and encoder depth
+        conditioning in ``mode='expression'`` (compensating for ``log1p``
+        1-UMI shot-noise inflation in shallow cells). ``None`` (default)
+        automatically enables it on non-negative zero-inflated expression
+        matrices (at least 15% zeros with cell-to-cell depth variation) and
+        disables it on dense/negative inputs and kinetic modes. Pass ``True``
+        or ``False`` to override explicitly in ``mode='expression'``.
     unspliced_layer, spliced_layer
         Keys in ``adata.layers``.
     mask_key
@@ -367,6 +375,7 @@ class PathVelo:
         cluster_embedding_dim: int = 32,
         batch_key: str | None = None,
         n_prior_components: int = 32,
+        depth_conditioning: bool | None = None,
         labeling_time_key: str | None = None,
         unspliced_layer: str | None = None,
         spliced_layer: str | None = None,
@@ -425,6 +434,8 @@ class PathVelo:
                     "layer is only used with mode='expression'; use unspliced_layer and "
                     "spliced_layer for kinetic modes."
                 )
+            if depth_conditioning:
+                raise ValueError("depth_conditioning is only supported in mode='expression'.")
             if cluster_key is not None and cluster_key not in adata.obs:
                 raise KeyError(f"adata.obs[{cluster_key!r}] not found.")
             if batch_key is not None and batch_key not in adata.obs:
@@ -591,17 +602,55 @@ class PathVelo:
                 raw_std = s_wb.std(axis=0)
             else:
                 raw_std = total.astype(np.float64).std(axis=0)
+            pos_std = raw_std[raw_std > 1e-6]
+            rms_std = float(np.sqrt(np.mean(pos_std**2))) if len(pos_std) > 0 else 1.0
             if scale_mode == "rms":
-                pos_std = raw_std[raw_std > 1e-6]
-                rms = float(np.sqrt(np.mean(pos_std**2))) if len(pos_std) > 0 else 1.0
-                scale = np.full(adata.n_vars, max(rms, 1e-6), dtype=np.float32)
+                scale = np.full(adata.n_vars, max(rms_std, 1e-6), dtype=np.float32)
             elif scale_mode is True:
                 scale = np.where(raw_std > 1e-6, raw_std, 1.0).astype(np.float32)
             else:
                 scale = np.ones(adata.n_vars, dtype=np.float32)
             u_scale = np.ones(adata.n_vars, dtype=np.float32)
             s_scale = np.where(raw_std > 1e-6, raw_std, 1.0).astype(np.float32)
+
+            use_depth = False
+            depth_stats: tuple[float, float, float, float, float] = (0.35, 1.0, 1.0, 0.0, 1.0)
+            if depth_conditioning is not False:
+                is_sparse_nonneg = (
+                    s.size > 0 and float(s.min()) >= 0.0 and float((s == 0.0).mean()) >= 0.15
+                )
+                if depth_conditioning is True or is_sparse_nonneg:
+                    q25_chunks = [
+                        _cell_positive_q25_torch(
+                            torch.from_numpy(s[i : i + 4096].astype(np.float32, copy=False))
+                        ).numpy()
+                        for i in range(0, len(s), 4096)
+                    ]
+                    q25 = (
+                        np.concatenate(q25_chunks, axis=0)
+                        if q25_chunks
+                        else np.zeros(0, dtype=np.float32)
+                    )
+                    d_scale = max(rms_std, 1e-6)
+                    c_het = 0.35
+                    w_raw = 1.0 / (1.0 + c_het * (q25 / d_scale) ** 2)
+                    w_mean = float(np.mean(w_raw)) if len(w_raw) > 0 else 1.0
+                    w_norm = w_raw / max(w_mean, 1e-6)
+                    raw_logw = np.log(np.maximum(w_norm, 1e-4))
+                    logw_mean = float(np.mean(raw_logw)) if len(raw_logw) > 0 else 0.0
+                    logw_std = float(np.std(raw_logw)) if len(raw_logw) > 0 else 0.0
+                    if depth_conditioning is True or logw_std > 1e-3:
+                        use_depth = True
+                        depth_stats = (
+                            c_het,
+                            d_scale,
+                            max(w_mean, 1e-6),
+                            logw_mean,
+                            max(logw_std, 1e-6),
+                        )
         else:
+            use_depth = False
+            depth_stats = (0.35, 1.0, 1.0, 0.0, 1.0)
             assert unspliced_layer is not None and spliced_layer is not None
             u = to_dense(adata.layers[unspliced_layer])
             s = to_dense(adata.layers[spliced_layer])
@@ -675,6 +724,7 @@ class PathVelo:
                 cluster_embedding_dim=int(cluster_embedding_dim),
                 batch_key=batch_key,
                 n_prior_components=int(n_prior_components),
+                depth_conditioning=bool(use_depth),
                 labeling_time_key=labeling_time_key,
                 unspliced_layer=None if unspliced_layer is None else str(unspliced_layer),
                 spliced_layer=None if spliced_layer is None else str(spliced_layer),
@@ -699,6 +749,8 @@ class PathVelo:
             cluster_embedding_dim=int(cluster_embedding_dim),
             n_batches=len(self.batch_categories or ()),
             n_prior_components=int(n_prior_components),
+            depth_conditioning=bool(use_depth),
+            depth_stats=depth_stats,
             decoder_signs=sign_tensor,
             gene_scale=torch.from_numpy(scale),
             u_scale=torch.from_numpy(u_scale),
@@ -840,11 +892,25 @@ class PathVelo:
         fit_seed = int(self._hparams["seed"] if seed is None else seed)
         if self.module.mode == "expression":
             b_codes = self._batch_codes(self.adata)
+            s_t = torch.from_numpy(s).to(self.device)
+            c_weight: torch.Tensor | None = None
+            c_logw: torch.Tensor | None = None
+            if self.module.depth_conditioning:
+                with torch.no_grad():
+                    ws, lws = [], []
+                    for start in range(0, len(s_t), 4096):
+                        w_c, lw_c = self.module.cell_depth_features(s_t[start : start + 4096])
+                        ws.append(w_c)
+                        lws.append(lw_c)
+                    c_weight = torch.cat(ws, dim=0)
+                    c_logw = torch.cat(lws, dim=0)
             data = training.TrainingData(
                 unspliced=None,
-                spliced=torch.from_numpy(s).to(self.device),
+                spliced=s_t,
                 neighbors=None,
                 batch=None if b_codes is None else torch.from_numpy(b_codes).to(self.device),
+                cell_weight=c_weight,
+                cell_logw=c_logw,
             )
         else:
             assert u is not None
@@ -2139,6 +2205,8 @@ class PathVelo:
         raw_hparams.setdefault("labeling_time_key", None)
         raw_hparams.setdefault("n_prior_components", 16)
         raw_hparams.setdefault("scale_genes", True)
+        if "depth_conditioning" not in raw_hparams:
+            raw_hparams["depth_conditioning"] = "depth_stats" in state
         if "decoder.signs" not in state:
             state["decoder.signs"] = torch.ones_like(state["decoder.mask"])
         if "u_scale" not in state:

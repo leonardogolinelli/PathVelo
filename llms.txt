@@ -1,6 +1,6 @@
 # PathVelo
 
-> PathVelo estimates single-cell RNA velocity and static expression activities directly at the level of interpretable gene programs (pathways, GO terms, custom gene sets) for splicing (`unspliced`/`spliced`), metabolic-labeling (`new`/`total`), and expression-only (`mode="expression"`, Regime 1 without velocity) datasets, using shared `(u+s)` library-size normalization, deterministic `Convex1S` signed masked VAEs, antisymmetric splicing-directed velocity calibration from random initialization, native Helmholtz–Hodge pseudotime, orthogonal residual program discovery, and counterfactual perturbations.
+> PathVelo estimates single-cell RNA velocity and static/multi-batch expression activities directly at the level of interpretable gene programs (pathways, GO terms, custom gene sets) for splicing (`unspliced`/`spliced`), metabolic-labeling (`new`/`total`), and expression-only (`mode="expression"`, Regime 1 without velocity, with optional multi-batch integration via `batch_key` using zero-centered additive batch offsets, batch-shared MoG prior, RMS scaling, and depth-conditioned heteroscedastic precision) datasets, using shared `(u+s)` library-size normalization, deterministic `Convex1S` signed masked VAEs, antisymmetric splicing-directed velocity calibration from random initialization, native Helmholtz–Hodge pseudotime, orthogonal residual program discovery, and counterfactual perturbations.
 
 - Package: `pathvelo` (`pip install pathvelo`, `import pathvelo as pv`), MIT license, Python >= 3.10
 - PyPI: https://pypi.org/project/pathvelo/

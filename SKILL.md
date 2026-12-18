@@ -34,8 +34,8 @@ pathvelo run data.h5ad --out outputs/run1 \
 
 Useful flags:
 - `--mode labeling --labeling-time-key time` for metabolic-labeling assays (scEU-seq, scNT-seq, sci-fate).
-- `--mode expression` (with optional `--layer counts`) for standard scRNA-seq without splicing or labeling layers (Regime 1 only; writes `differential_program_activity.csv`, `program_hist.png`, `program_scatter.png`).
-- `--batch-key sample` for technical replicate batches / pulse-chase conditions only.
+- `--mode expression` (with optional `--layer counts` and `--batch-key batch`) for standard single-cohort or multi-batch scRNA-seq without splicing or labeling layers (Regime 1 only; writes `differential_program_activity.csv`, `program_hist.png`, `program_scatter.png`).
+- `--batch-key sample` for technical replicate batches / pulse-chase conditions in kinetic modes, or multi-batch/multi-platform integration in `mode="expression"`.
 - `--transitions "Ductal->Ngn3 low EP" "Pre-endocrine->Beta"` to score net cross-boundary direction in both gene and program spaces.
 - `--n-unannotated 16` for sparse/focused GMTs (e.g., WikiPathways).
 - `--skip-preprocess` if `Mu`/`Ms` (or `Mn`/`Mt`), `varm["mask"]`, and `obsm["knn_indices"]` already exist.
@@ -81,9 +81,10 @@ pv.tl.pseudotime(adata, space="program")
 ### Python API — Expression-only mode (no splicing / labeling layers)
 
 ```python
+# Single-cohort or multi-batch atlas (pass batch_key="batch" to both calls for batch integration)
 pv.pp.preprocess(adata, "reactome", mode="expression", max_program_overlap=0.5)
 model = pv.PathVelo(adata, mode="expression", seed=0)
-model.fit(epochs_vae=250, kl_weight=0.1, seed=0)  # epochs_velocity defaults to 0
+model.fit(seed=0)  # epochs_velocity defaults to 0; uses RMS scaling & depth-conditioned precision
 model.annotate()  # writes obsm["X_pathvelo"] only
 model.fit_residual_programs("auto")
 

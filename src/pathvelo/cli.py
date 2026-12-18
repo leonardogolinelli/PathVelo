@@ -693,8 +693,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 f"steady_state_agreement={diag['steady_state_agreement']:.3f}"
             )
         else:
+            wb_str = (
+                f"  median_within_batch_gene_r2={diag['median_within_batch_gene_r2']:.3f}"
+                if "median_within_batch_gene_r2" in diag
+                else ""
+            )
             print(
-                f"  median_gene_r2={diag['median_gene_r2']:.3f}  "
+                f"  median_gene_r2={diag['median_gene_r2']:.3f}{wb_str}  "
                 f"programs_in_use={int(diag['programs_in_use'])}/{int(diag['n_programs'])}"
             )
         if "coherence_program" in diag:
@@ -798,7 +803,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--batch-key",
         default=None,
-        help="obs column with technical replicate batches (do NOT pass developmental timepoints).",
+        help="obs column with technical batches/platforms (in kinetic modes, replicate batches "
+        "only — do NOT pass developmental timepoints; in mode='expression', enables multi-batch "
+        "integration).",
     )
     p_run.add_argument(
         "--labeling-time-key",

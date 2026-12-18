@@ -149,6 +149,22 @@ class Velocity(NamedTuple):
     gamma: torch.Tensor
 
 
+def _cell_positive_q25_torch(s: torch.Tensor) -> torch.Tensor:
+    """Per-cell 25th percentile of strictly positive entries in ``s`` (linear interpolation)."""
+    pos = s > 0
+    counts = pos.sum(dim=-1)
+    masked = torch.where(pos, s, torch.full_like(s, float("inf")))
+    sorted_vals, _ = torch.sort(masked, dim=-1)
+    idx_f = 0.25 * (counts.to(dtype=s.dtype) - 1.0).clamp_min(0.0)
+    lo = idx_f.floor().to(dtype=torch.long)
+    hi = torch.minimum((lo + 1).clamp_max(s.shape[-1] - 1), (counts - 1).clamp_min(0))
+    frac = idx_f - lo.to(dtype=s.dtype)
+    has_pos = counts > 0
+    v_lo = torch.where(has_pos, sorted_vals.gather(-1, lo.unsqueeze(-1)).squeeze(-1), 0.0)
+    v_hi = torch.where(has_pos, sorted_vals.gather(-1, hi.unsqueeze(-1)).squeeze(-1), 0.0)
+    return v_lo + frac * (v_hi - v_lo)
+
+
 class PathVeloModule(nn.Module):
     """Gene-program VAE with a capture-calibrated kinetic velocity head.
 
@@ -206,6 +222,8 @@ class PathVeloModule(nn.Module):
         cluster_embedding_dim: int = 32,
         n_batches: int = 0,
         n_prior_components: int = 32,
+        depth_conditioning: bool = False,
+        depth_stats: tuple[float, float, float, float, float] = (0.35, 1.0, 1.0, 0.0, 1.0),
         decoder_signs: torch.Tensor | None = None,
         gene_scale: torch.Tensor | None = None,
         u_scale: torch.Tensor | None = None,
@@ -229,6 +247,8 @@ class PathVeloModule(nn.Module):
             raise ValueError("n_batches must be 0 or at least 2.")
         if n_batches > 0 and mode != "expression":
             raise ValueError("n_batches > 0 is only supported in mode='expression'.")
+        if depth_conditioning and mode != "expression":
+            raise ValueError("depth_conditioning is only supported in mode='expression'.")
         if n_prior_components < 0:
             raise ValueError("n_prior_components must be non-negative.")
         n_genes, n_latent = mask.shape
@@ -236,6 +256,7 @@ class PathVeloModule(nn.Module):
         self.n_latent = n_latent
         self.n_batches = int(n_batches)
         self.n_prior_components = int(n_prior_components) if self.n_batches > 0 else 0
+        self.depth_conditioning = bool(depth_conditioning)
         self.program_projection = program_projection
         self.projection_ridge = projection_ridge
         self.mode = mode
@@ -246,8 +267,15 @@ class PathVeloModule(nn.Module):
         self.register_buffer("u_scale", u_sc.clamp_min(1e-6))
         self.register_buffer("s_scale", s_sc.clamp_min(1e-6))
         self.register_buffer("time_scale", torch.tensor(float(time_scale), dtype=torch.float32))
+        if self.depth_conditioning:
+            self.register_buffer(
+                "depth_stats", torch.tensor([float(v) for v in depth_stats], dtype=torch.float32)
+            )
+        else:
+            self.depth_stats: torch.Tensor | None = None
 
-        self.encoder = Encoder(n_genes + self.n_batches, n_latent, n_hidden, n_layers, dropout)
+        n_enc_in = n_genes + self.n_batches + (1 if self.depth_conditioning else 0)
+        self.encoder = Encoder(n_enc_in, n_latent, n_hidden, n_layers, dropout)
         self.decoder = MaskedLinearDecoder(mask, signs=decoder_signs)
 
         self.batch_bias: nn.Parameter | None = (
@@ -298,14 +326,30 @@ class PathVeloModule(nn.Module):
             return u + s
         return s
 
+    def cell_depth_features(self, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per-cell heteroscedastic MSE precision ``w_i`` and standardized ``log(w_i)``."""
+        if self.depth_stats is None:
+            ones = torch.ones(s.shape[0], device=s.device, dtype=s.dtype)
+            return ones, torch.zeros_like(ones)
+        c_het, scale, w_mean, logw_mean, logw_std = self.depth_stats.unbind(0)
+        q25 = _cell_positive_q25_torch(s)
+        w_raw = 1.0 / (1.0 + c_het * (q25 / scale.clamp_min(1e-6)).pow(2))
+        w = w_raw / w_mean.clamp_min(1e-6)
+        logw = (torch.log(w.clamp_min(1e-4)) - logw_mean) / logw_std.clamp_min(1e-6)
+        return w, logw
+
     def encode(
         self,
         u: torch.Tensor | None,
         s: torch.Tensor,
         batch: torch.Tensor | None = None,
+        cell_logw: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Posterior mean and log-variance given the input expression tensor(s)."""
         x_sc = self.total_expression(u, s) / self.gene_scale
+        if self.n_batches == 0 and not self.depth_conditioning:
+            return self.encoder(x_sc)
+        parts: list[torch.Tensor] = []
         if self.n_batches > 0:
             if batch is None:
                 raise ValueError("This model was built with batch conditioning; pass `batch`.")
@@ -313,8 +357,14 @@ class PathVeloModule(nn.Module):
             assert delta is not None
             x_in = x_sc - delta[batch]
             oh = F.one_hot(batch, num_classes=self.n_batches).to(dtype=x_sc.dtype)
-            return self.encoder(torch.cat([x_in, oh], dim=-1))
-        return self.encoder(x_sc)
+            parts.extend((x_in, oh))
+        else:
+            parts.append(x_sc)
+        if self.depth_conditioning:
+            if cell_logw is None:
+                _, cell_logw = self.cell_depth_features(s)
+            parts.append(cell_logw.to(dtype=x_sc.dtype).unsqueeze(-1))
+        return self.encoder(torch.cat(parts, dim=-1))
 
     @staticmethod
     def sample(
