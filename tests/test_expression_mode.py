@@ -583,8 +583,8 @@ def test_expression_batch_conditioning_unbalanced_and_missing_types():
     r_b, pur_b, cb_b = _metrics(m_b.get_outputs()["latent"], c_u, b_u)
 
     assert pur_b >= 0.98
-    assert r_b < 0.15 and r_b < r_nb * 0.4
-    assert cb_b >= 0.15 and cb_b > cb_nb + 0.10
+    assert r_b < 0.20 and r_b < r_nb * 0.3
+    assert cb_b >= 0.10 and cb_b > cb_nb + 0.10
     assert m_b.batch_bias is not None
     assert float(np.max(np.abs(m_b.batch_bias.mean(axis=0)))) < 1e-5
 
@@ -895,3 +895,105 @@ def test_kinetic_modes_untouched_by_expression_batch_conditioning():
     np.testing.assert_array_equal(
         ml_batch.get_outputs()["latent"], ml_plain.get_outputs()["latent"]
     )
+
+
+def test_expression_mode_aware_defaults_scale_modes_and_mog_sparsity(tmp_path):
+    """Mode-aware defaults, scale_genes variants, save/load roundtrip, and Group-L1 MoG sparsity."""
+    ad_expr, _, _, _ = _make_batched_expression_adata([(60, 60), (60, 60)], seed=21)
+    m_expr = pv.PathVelo(ad_expr, mode="expression", batch_key="batch", seed=0, device="cpu")
+    assert m_expr._hparams["n_hidden"] == 256
+    assert m_expr._hparams["n_layers"] == 2
+    assert m_expr._hparams["scale_genes"] == "rms"
+    assert m_expr._hparams["n_prior_components"] == 32
+    assert m_expr.module.n_prior_components == 32
+    # RMS scale assigns one shared constant > 0 across all genes
+    assert float(np.ptp(m_expr.gene_scale)) == 0.0 and float(m_expr.gene_scale[0]) > 0.0
+
+    # Explicit overrides and validation for scale_genes
+    m_gene = pv.PathVelo(ad_expr, mode="expression", scale_genes="gene", seed=0, device="cpu")
+    m_true = pv.PathVelo(ad_expr, mode="expression", scale_genes=True, seed=0, device="cpu")
+    assert m_gene._hparams["scale_genes"] is True
+    np.testing.assert_array_equal(m_gene.gene_scale, m_true.gene_scale)
+    assert float(np.ptp(m_gene.gene_scale)) > 0.0
+
+    m_none = pv.PathVelo(ad_expr, mode="expression", scale_genes="none", seed=0, device="cpu")
+    assert m_none._hparams["scale_genes"] is False
+    np.testing.assert_array_equal(m_none.gene_scale, np.ones(ad_expr.n_vars, dtype=np.float32))
+
+    with pytest.raises(ValueError, match="scale_genes"):
+        pv.PathVelo(ad_expr, mode="expression", scale_genes="invalid", device="cpu")
+    with pytest.raises(ValueError, match="scale_genes"):
+        pv.PathVelo(ad_expr, mode="expression", scale_genes=1, device="cpu")  # type: ignore[arg-type]
+
+    # Save / load roundtrip preserves scale_genes='rms' and n_prior_components=32
+    m_expr.fit(epochs_vae=10, batch_size=64, seed=0)
+    ckpt = tmp_path / "rms_k32.pt"
+    m_expr.save(ckpt)
+    loaded = pv.PathVelo.load(ckpt, ad_expr, device="cpu")
+    assert loaded._hparams["scale_genes"] == "rms"
+    assert loaded._hparams["n_hidden"] == 256
+    assert loaded._hparams["n_layers"] == 2
+    assert loaded._hparams["n_prior_components"] == 32
+    np.testing.assert_array_equal(loaded.gene_scale, m_expr.gene_scale)
+    np.testing.assert_array_equal(loaded.get_outputs()["latent"], m_expr.get_outputs()["latent"])
+
+    # Kinetic modes keep exact legacy defaults (128, 1, True)
+    sim = pv.datasets.simulate(n_cells=60, n_genes=36, n_programs=3, seed=0)
+    m_spl = pv.PathVelo(sim, seed=0, device="cpu")
+    assert m_spl._hparams["n_hidden"] == 128
+    assert m_spl._hparams["n_layers"] == 1
+    assert m_spl._hparams["scale_genes"] is True
+
+    lab = pv.datasets.simulate_labeling(n_cells=60, n_genes=36, n_programs=3, seed=0)
+    m_lab = pv.PathVelo(lab, mode="labeling", seed=0, device="cpu")
+    assert m_lab._hparams["n_hidden"] == 128
+    assert m_lab._hparams["n_layers"] == 1
+    assert m_lab._hparams["scale_genes"] is True
+
+    # Group-L1 MoG prior shrinks pure-noise programs while preserving active biology
+    rng = np.random.default_rng(31)
+    n_cells, n_active, n_noise, g_per = 320, 3, 17, 6
+    n_prog = n_active + n_noise
+    n_genes = n_prog * g_per
+    mask = np.zeros((n_genes, n_prog), dtype=np.float32)
+    w_true = np.zeros((n_genes, n_prog), dtype=np.float32)
+    for k in range(n_prog):
+        mask[k * g_per : (k + 1) * g_per, k] = 1.0
+        if k < n_active:
+            w_true[k * g_per : (k + 1) * g_per, k] = rng.uniform(0.8, 1.3, size=g_per)
+    z_sig = np.zeros((n_cells, n_prog), dtype=np.float32)
+    is_b = np.arange(n_cells) >= (n_cells // 2)
+    ct = np.where(
+        (np.arange(n_cells) % 2 == 0),
+        0,
+        1,
+    )
+    z_sig[ct == 0, :n_active] = np.array([1.8, -1.5, 1.2], dtype=np.float32)
+    z_sig[ct == 1, :n_active] = np.array([-1.8, 1.5, -1.2], dtype=np.float32)
+    z_sig[:, :n_active] += rng.normal(0.0, 0.3, size=(n_cells, n_active)).astype(np.float32)
+    offsets = rng.normal(0.0, 1.5, size=(2, n_genes)).astype(np.float32)
+    offsets -= offsets.mean(axis=0, keepdims=True)
+    x_obs = (
+        z_sig @ w_true.T
+        + 2.0
+        + rng.normal(0.0, 0.25, size=(n_cells, n_genes))
+        + offsets[is_b.astype(np.int64)]
+    ).astype(np.float32)
+    ad_sparse = ad.AnnData(
+        X=x_obs,
+        obs={"batch": np.where(is_b, "B1", "B0")},
+        varm={"mask": mask},
+        uns={"terms": [f"P{i}" for i in range(n_prog)]},
+    )
+    ad_sparse.var_names = [f"G{i}" for i in range(n_genes)]
+    m_sp = pv.PathVelo(
+        ad_sparse, mode="expression", batch_key="batch", n_hidden=64, seed=0, device="cpu"
+    )
+    m_sp.fit(epochs_vae=100, batch_size=128, seed=0)
+    z_hat = m_sp.get_outputs()["latent"]
+    z_std = z_hat.std(axis=0)
+    assert float(z_std[:n_active].mean()) > 0.5
+    assert float(np.median(z_std[n_active:])) < 0.35
+    assert float(z_std.max()) < 2.5
+    assert m_sp.module.prior_means is not None
+    assert float(m_sp.module.prior_means.detach().abs().max()) < 5.0

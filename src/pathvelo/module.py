@@ -205,7 +205,7 @@ class PathVeloModule(nn.Module):
         n_clusters: int = 0,
         cluster_embedding_dim: int = 32,
         n_batches: int = 0,
-        n_prior_components: int = 16,
+        n_prior_components: int = 32,
         decoder_signs: torch.Tensor | None = None,
         gene_scale: torch.Tensor | None = None,
         u_scale: torch.Tensor | None = None,

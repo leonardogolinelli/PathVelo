@@ -64,6 +64,23 @@ def _python_scalar(val):
     return val
 
 
+def _resolve_scale_genes(scale_genes: bool | str | None, mode: str) -> bool | str:
+    """Resolve mode-aware ``scale_genes`` setting to ``True``, ``False``, or ``'rms'``."""
+    if scale_genes is None:
+        return "rms" if mode == "expression" else True
+    if isinstance(scale_genes, bool):
+        return scale_genes
+    if isinstance(scale_genes, str):
+        val = scale_genes.strip().lower()
+        if val == "gene":
+            return True
+        if val == "none":
+            return False
+        if val == "rms":
+            return "rms"
+    raise ValueError("scale_genes must be a bool, 'gene', 'rms', 'none', or None.")
+
+
 def steady_state_rates(
     u: np.ndarray, s: np.ndarray, quantile: float = 0.05
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -256,7 +273,9 @@ class PathVelo:
         raw counts in ``adata.layers['counts']``; leave ``layer=None`` here
         after calling ``pp.preprocess``.
     n_hidden, n_layers, dropout
-        Size of the encoder and rate-decoder MLPs.
+        Size of the encoder and rate-decoder MLPs. When ``n_hidden`` or
+        ``n_layers`` is ``None`` (default), resolves to ``(256, 2)`` in
+        ``mode='expression'`` and ``(128, 1)`` in kinetic modes.
     cluster_key
         Optional column of ``adata.obs``. If given, a learned embedding of each
         cell's cluster is passed to the rate decoder alongside the latent state.
@@ -276,7 +295,7 @@ class PathVelo:
     n_prior_components
         Number of components in the batch-shared Mixture-of-Gaussians prior
         used when ``mode='expression'`` and ``batch_key`` has at least 2
-        batches (default ``16``; ignored otherwise). Set to ``0`` to fall back
+        batches (default ``32``; ignored otherwise). Set to ``0`` to fall back
         to a unimodal standard normal prior.
     unspliced_layer, spliced_layer
         Keys in ``adata.layers``.
@@ -310,10 +329,17 @@ class PathVelo:
         and degradation) are predicted per cell from the latent state.
         ``'gene'``: one learned degradation rate per gene, shared across cells.
     scale_genes
-        In the autoencoder, divide the total expression of every gene by its
-        standard deviation (default). All genes then weigh equally in the
-        reconstruction loss; without it a few highly expressed genes dominate
-        and most programs go unused.
+        How total expression is scaled inside the autoencoder:
+
+        * ``None`` (default): resolves to ``'rms'`` in ``mode='expression'``
+          (dividing all genes by their global root-mean-square within-batch
+          standard deviation, which preserves ``log1p`` signal-to-noise across
+          marker and sparse genes while calibrating mean gene variance to 1)
+          and ``True`` (per-gene standard deviation) in kinetic modes.
+        * ``True`` / ``'gene'``: divide each gene by its own standard deviation
+          so all genes weigh equally in the reconstruction loss.
+        * ``'rms'``: divide all genes by a single global RMS standard deviation.
+        * ``False`` / ``'none'``: no scaling (``gene_scale = 1``).
     seed
         Seed for weight initialisation.
     device
@@ -334,13 +360,13 @@ class PathVelo:
         *,
         mode: str = "splicing",
         layer: str | None = None,
-        n_hidden: int = 128,
-        n_layers: int = 1,
+        n_hidden: int | None = None,
+        n_layers: int | None = None,
         dropout: float = 0.0,
         cluster_key: str | None = None,
         cluster_embedding_dim: int = 32,
         batch_key: str | None = None,
-        n_prior_components: int = 16,
+        n_prior_components: int = 32,
         labeling_time_key: str | None = None,
         unspliced_layer: str | None = None,
         spliced_layer: str | None = None,
@@ -351,7 +377,7 @@ class PathVelo:
         program_projection: str = "pinv",
         projection_ridge: float = 0.1,
         degradation: str = "cell",
-        scale_genes: bool = True,
+        scale_genes: bool | str | None = None,
         seed: int = 0,
         device: str | torch.device | None = None,
         _saved_program_names: list[str] | None = None,
@@ -364,6 +390,9 @@ class PathVelo:
             raise ValueError(f"program_projection must be one of {_PROGRAM_PROJECTIONS}.")
         if degradation not in ("gene", "cell"):
             raise ValueError("degradation must be 'gene' or 'cell'.")
+        n_hidden_val = (256 if mode == "expression" else 128) if n_hidden is None else int(n_hidden)
+        n_layers_val = (2 if mode == "expression" else 1) if n_layers is None else int(n_layers)
+        scale_mode = _resolve_scale_genes(scale_genes, mode)
 
         if mode == "expression":
             if cluster_key is not None:
@@ -562,8 +591,14 @@ class PathVelo:
                 raw_std = s_wb.std(axis=0)
             else:
                 raw_std = total.astype(np.float64).std(axis=0)
-            scale = raw_std if scale_genes else np.ones(adata.n_vars, dtype=np.float64)
-            scale = np.where(scale > 1e-6, scale, 1.0).astype(np.float32)
+            if scale_mode == "rms":
+                pos_std = raw_std[raw_std > 1e-6]
+                rms = float(np.sqrt(np.mean(pos_std**2))) if len(pos_std) > 0 else 1.0
+                scale = np.full(adata.n_vars, max(rms, 1e-6), dtype=np.float32)
+            elif scale_mode is True:
+                scale = np.where(raw_std > 1e-6, raw_std, 1.0).astype(np.float32)
+            else:
+                scale = np.ones(adata.n_vars, dtype=np.float32)
             u_scale = np.ones(adata.n_vars, dtype=np.float32)
             s_scale = np.where(raw_std > 1e-6, raw_std, 1.0).astype(np.float32)
         else:
@@ -579,8 +614,18 @@ class PathVelo:
                     f"adata.layers[{spliced_layer!r}] contains NaN or infinite values."
                 )
             total = u + s if mode == "splicing" else s
-            scale = total.std(axis=0) if scale_genes else np.ones(adata.n_vars)
-            scale = np.where(scale > 0, scale, 1.0).astype(np.float32)
+            if scale_mode == "rms":
+                raw_std_k = total.std(axis=0)
+                pos_std_k = raw_std_k[raw_std_k > 0]
+                rms_k = (
+                    float(np.sqrt(np.mean(pos_std_k.astype(np.float64) ** 2)))
+                    if len(pos_std_k) > 0
+                    else 1.0
+                )
+                scale = np.full(adata.n_vars, max(rms_k, 1e-6), dtype=np.float32)
+            else:
+                scale = total.std(axis=0) if scale_mode else np.ones(adata.n_vars)
+                scale = np.where(scale > 0, scale, 1.0).astype(np.float32)
             u_scale = np.where((u_std := u.std(axis=0)) > 0, u_std, 1.0).astype(np.float32)
             s_scale = np.where((s_std := s.std(axis=0)) > 0, s_std, 1.0).astype(np.float32)
 
@@ -623,8 +668,8 @@ class PathVelo:
             for k, v in dict(
                 mode=str(mode),
                 layer=None if layer is None else str(layer),
-                n_hidden=int(n_hidden),
-                n_layers=int(n_layers),
+                n_hidden=n_hidden_val,
+                n_layers=n_layers_val,
                 dropout=float(dropout),
                 cluster_key=cluster_key,
                 cluster_embedding_dim=int(cluster_embedding_dim),
@@ -640,15 +685,15 @@ class PathVelo:
                 program_projection=str(program_projection),
                 projection_ridge=float(projection_ridge),
                 degradation=str(degradation),
-                scale_genes=bool(scale_genes),
+                scale_genes=scale_mode,
                 seed=int(seed),
             ).items()
         }
         torch.manual_seed(int(seed))
         self.module = PathVeloModule(
             torch.from_numpy(mask.astype(np.float32)),
-            n_hidden=int(n_hidden),
-            n_layers=int(n_layers),
+            n_hidden=n_hidden_val,
+            n_layers=n_layers_val,
             dropout=float(dropout),
             n_clusters=len(self.cluster_categories or ()),
             cluster_embedding_dim=int(cluster_embedding_dim),
@@ -1915,7 +1960,8 @@ class PathVelo:
         out = self.get_outputs()
         u, s, _ = self._arrays(self.adata)
         total = u + s if self.module.mode == "splicing" else s
-        r2 = 1 - ((out["reconstruction"] - total) ** 2).mean(0) / np.maximum(total.var(0), 1e-12)
+        mse = ((out["reconstruction"] - total) ** 2).mean(0)
+        r2 = 1 - mse / np.maximum(total.var(0), 1e-12)
         report: dict[str, float] = {
             "n_cells": self.adata.n_obs,
             "n_genes": self.module.n_genes,
@@ -1930,8 +1976,8 @@ class PathVelo:
             if b_codes is not None and delta_t is not None:
                 d_np = delta_t.detach().cpu().numpy().astype(np.float32) * self.gene_scale[None, :]
                 tot_adj = total - d_np[b_codes]
-                rec_adj = out["reconstruction"] - d_np[b_codes]
-                r2_wb = 1.0 - ((rec_adj - tot_adj) ** 2).mean(0) / np.maximum(tot_adj.var(0), 1e-12)
+                # (rec - d) - (total - d) == rec - total, so reuse mse without copying rec.
+                r2_wb = 1.0 - mse / np.maximum(tot_adj.var(0), 1e-12)
                 report["median_within_batch_gene_r2"] = float(np.median(r2_wb))
 
         if self._has_velocity:
@@ -2092,6 +2138,7 @@ class PathVelo:
         raw_hparams.setdefault("layer", None)
         raw_hparams.setdefault("labeling_time_key", None)
         raw_hparams.setdefault("n_prior_components", 16)
+        raw_hparams.setdefault("scale_genes", True)
         if "decoder.signs" not in state:
             state["decoder.signs"] = torch.ones_like(state["decoder.mask"])
         if "u_scale" not in state:
