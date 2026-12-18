@@ -204,6 +204,8 @@ class PathVeloModule(nn.Module):
         dropout: float = 0.0,
         n_clusters: int = 0,
         cluster_embedding_dim: int = 32,
+        n_batches: int = 0,
+        n_prior_components: int = 16,
         decoder_signs: torch.Tensor | None = None,
         gene_scale: torch.Tensor | None = None,
         u_scale: torch.Tensor | None = None,
@@ -223,9 +225,17 @@ class PathVeloModule(nn.Module):
             raise ValueError("mode must be 'splicing', 'labeling', or 'expression'.")
         if time_scale <= 0:
             raise ValueError("time_scale must be strictly positive.")
+        if n_batches < 0 or n_batches == 1:
+            raise ValueError("n_batches must be 0 or at least 2.")
+        if n_batches > 0 and mode != "expression":
+            raise ValueError("n_batches > 0 is only supported in mode='expression'.")
+        if n_prior_components < 0:
+            raise ValueError("n_prior_components must be non-negative.")
         n_genes, n_latent = mask.shape
         self.n_genes = n_genes
         self.n_latent = n_latent
+        self.n_batches = int(n_batches)
+        self.n_prior_components = int(n_prior_components) if self.n_batches > 0 else 0
         self.program_projection = program_projection
         self.projection_ridge = projection_ridge
         self.mode = mode
@@ -237,8 +247,18 @@ class PathVeloModule(nn.Module):
         self.register_buffer("s_scale", s_sc.clamp_min(1e-6))
         self.register_buffer("time_scale", torch.tensor(float(time_scale), dtype=torch.float32))
 
-        self.encoder = Encoder(n_genes, n_latent, n_hidden, n_layers, dropout)
+        self.encoder = Encoder(n_genes + self.n_batches, n_latent, n_hidden, n_layers, dropout)
         self.decoder = MaskedLinearDecoder(mask, signs=decoder_signs)
+
+        self.batch_bias: nn.Parameter | None = (
+            nn.Parameter(torch.zeros(self.n_batches, n_genes)) if self.n_batches > 0 else None
+        )
+        self.prior_logits: nn.Parameter | None = None
+        self.prior_means: nn.Parameter | None = None
+        if self.n_batches > 0 and self.n_prior_components > 0:
+            k_comp = self.n_prior_components
+            self.prior_logits = nn.Parameter(torch.zeros(k_comp))
+            self.prior_means = nn.Parameter(torch.randn(k_comp, n_latent) * 0.05)
 
         self.cluster_embedding: nn.Embedding | None = None
         self.rate_decoder: RateDecoder | None = None
@@ -264,6 +284,12 @@ class PathVeloModule(nn.Module):
 
     # ------------------------------------------------------------------ VAE
 
+    def centered_batch_bias(self) -> torch.Tensor | None:
+        """Zero-mean per-batch gene bias ``(n_batches, n_genes)`` in scaled units."""
+        if self.batch_bias is None:
+            return None
+        return self.batch_bias - self.batch_bias.mean(dim=0, keepdim=True)
+
     def total_expression(self, u: torch.Tensor | None, s: torch.Tensor) -> torch.Tensor:
         """Total abundance entering the VAE: ``u + s`` in splicing mode, ``s`` otherwise."""
         if self.mode == "splicing":
@@ -272,9 +298,23 @@ class PathVeloModule(nn.Module):
             return u + s
         return s
 
-    def encode(self, u: torch.Tensor | None, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def encode(
+        self,
+        u: torch.Tensor | None,
+        s: torch.Tensor,
+        batch: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Posterior mean and log-variance given the input expression tensor(s)."""
-        return self.encoder(self.total_expression(u, s) / self.gene_scale)
+        x_sc = self.total_expression(u, s) / self.gene_scale
+        if self.n_batches > 0:
+            if batch is None:
+                raise ValueError("This model was built with batch conditioning; pass `batch`.")
+            delta = self.centered_batch_bias()
+            assert delta is not None
+            x_in = x_sc - delta[batch]
+            oh = F.one_hot(batch, num_classes=self.n_batches).to(dtype=x_sc.dtype)
+            return self.encoder(torch.cat([x_in, oh], dim=-1))
+        return self.encoder(x_sc)
 
     @staticmethod
     def sample(
@@ -284,9 +324,31 @@ class PathVeloModule(nn.Module):
         noise = torch.empty_like(mean).normal_(generator=generator)
         return mean + noise * torch.exp(0.5 * logvar)
 
-    def decode(self, z: torch.Tensor) -> torch.Tensor:
-        """Reconstruct scaled total expression, ``(u + s) / gene_scale``, from activities."""
-        return self.decoder(z)
+    def decode(self, z: torch.Tensor, batch: torch.Tensor | None = None) -> torch.Tensor:
+        """Reconstruct scaled total expression from activities (plus batch bias if enabled)."""
+        recon = self.decoder(z)
+        if self.n_batches > 0:
+            if batch is None:
+                raise ValueError("This model was built with batch conditioning; pass `batch`.")
+            delta = self.centered_batch_bias()
+            assert delta is not None
+            recon = recon + delta[batch]
+        return recon
+
+    def kl_loss(self, mean: torch.Tensor, logvar: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+        """KL divergence ``KL(q(z|x, b) || p(z))`` (analytic N(0,I) or unit-variance MoG prior)."""
+        if self.prior_means is None or self.prior_logits is None:
+            return kl_divergence(mean, logvar)
+        # Exact analytic negative entropy E_q[log q(z)] (omitting -0.5 * D * log(2*pi), which
+        # cancels identically against log_comp below) for lower variance and clean logvar gradients.
+        # Fixed unit-variance components N(m_k, I) reward merging identical cell types across
+        # batches (saving log(B) nats) while letting unbalanced/missing-type batches occupy subsets.
+        neg_entropy = -0.5 * (1.0 + logvar).sum(dim=-1)
+        log_pi = F.log_softmax(self.prior_logits, dim=0)
+        diff = z.unsqueeze(1) - self.prior_means.unsqueeze(0)
+        log_comp = -0.5 * diff.pow(2).sum(dim=-1)
+        log_p = torch.logsumexp(log_pi.unsqueeze(0) + log_comp, dim=-1)
+        return (neg_entropy - log_p).mean()
 
     # ------------------------------------------------------------- velocity
 

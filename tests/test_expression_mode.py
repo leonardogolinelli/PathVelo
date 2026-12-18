@@ -493,3 +493,405 @@ def test_review_defensive_guards(tmp_path):
     raw.obs["all_nan"] = np.nan
     with pytest.raises(ValueError, match="No non-empty groups"):
         pv.pl.program_hist(raw, "prog_0", groupby="all_nan")
+
+
+def _make_batched_expression_adata(
+    b_counts: list[tuple[int, ...]],
+    *,
+    shift_scale: float = 1.8,
+    seed: int = 42,
+) -> tuple[ad.AnnData, np.ndarray, np.ndarray, np.ndarray]:
+    """Synthetic multi-batch expression AnnData with signed programs & strong per-gene shifts."""
+    rng = np.random.default_rng(seed)
+    n_genes, n_prog = 60, 4
+    mask = np.zeros((n_genes, n_prog), dtype=np.float32)
+    w_true = np.zeros((n_genes, n_prog), dtype=np.float32)
+    for k in range(n_prog):
+        mask[k * 15 : (k + 1) * 15, k] = 1.0
+        w_true[k * 15 : k * 15 + 10, k] = rng.uniform(0.7, 1.3, size=10)
+        w_true[k * 15 + 10 : (k + 1) * 15, k] = -rng.uniform(0.6, 1.1, size=5)
+    centers = np.array(
+        [
+            [2.0, -1.5, 0.0, 0.5],
+            [-1.8, 2.0, -0.5, 0.0],
+            [0.0, -0.5, 2.2, -1.8],
+        ],
+        dtype=np.float32,
+    )
+    zs, c_labels, b_labels = [], [], []
+    for b_idx, cnts in enumerate(b_counts):
+        for c_idx, n_c in enumerate(cnts):
+            if n_c == 0:
+                continue
+            zs.append(centers[c_idx] + rng.normal(0.0, 0.35, size=(n_c, n_prog)).astype(np.float32))
+            c_labels.extend([f"T{c_idx}"] * n_c)
+            b_labels.extend([f"B{b_idx}"] * n_c)
+    z_true = np.vstack(zs)
+    b_codes = np.array([int(b[1:]) for b in b_labels])
+    x_bio = (z_true @ w_true.T + 2.0 + rng.normal(0.0, 0.25, size=(len(z_true), n_genes))).astype(
+        np.float32
+    )
+    offsets = rng.normal(0.0, shift_scale, size=(len(b_counts), n_genes)).astype(np.float32)
+    offsets -= offsets.mean(axis=0, keepdims=True)
+    x_obs = (x_bio + offsets[b_codes]).astype(np.float32)
+    adata = ad.AnnData(
+        X=x_obs,
+        obs={"cell_type": c_labels, "batch": b_labels},
+        varm={"mask": mask},
+        uns={"terms": [f"P{i}" for i in range(n_prog)]},
+    )
+    adata.var_names = [f"G{i}" for i in range(n_genes)]
+    return adata, x_bio, np.array(c_labels), np.array(b_labels)
+
+
+def test_expression_batch_conditioning_unbalanced_and_missing_types():
+    """Batch conditioning aligns shared types without over-correcting 85/15 or missing-type data."""
+    from scipy.spatial.distance import cdist
+
+    def _metrics(z: np.ndarray, c_arr: np.ndarray, b_arr: np.ndarray) -> tuple[float, float, float]:
+        same_d, diff_d = [], []
+        for ct in sorted(set(c_arr)):
+            bs = sorted(set(b_arr[c_arr == ct]))
+            cents = [z[(c_arr == ct) & (b_arr == b)].mean(0) for b in bs]
+            for i in range(len(cents)):
+                for j in range(i + 1, len(cents)):
+                    same_d.append(float(np.linalg.norm(cents[i] - cents[j])))
+        cts = sorted(set(c_arr))
+        for i in range(len(cts)):
+            for j in range(i + 1, len(cts)):
+                diff_d.append(
+                    float(np.linalg.norm(z[c_arr == cts[i]].mean(0) - z[c_arr == cts[j]].mean(0)))
+                )
+        dist = cdist(z, z)
+        np.fill_diagonal(dist, np.inf)
+        nn15 = np.argsort(dist, axis=1)[:, :15]
+        ct_pur = float((c_arr[nn15] == c_arr[:, None]).mean())
+        t0 = np.flatnonzero(c_arr == "T0")
+        cb_t0 = float((b_arr[nn15[t0]] != b_arr[t0, None]).mean())
+        return float(np.mean(same_d) / np.mean(diff_d)), ct_pur, cb_t0
+
+    # 1. Strong 85/15 vs 15/85 imbalance (would collapse/flip under unimodal N(0,I))
+    ad_unbal, x_bio_u, c_u, b_u = _make_batched_expression_adata([(255, 45), (45, 255)], seed=42)
+    m_nb = pv.PathVelo(ad_unbal, mode="expression", n_hidden=64, seed=0, device="cpu")
+    m_nb.fit(epochs_vae=120, batch_size=128, seed=0)
+    r_nb, _, cb_nb = _metrics(m_nb.get_outputs()["latent"], c_u, b_u)
+
+    m_b = pv.PathVelo(
+        ad_unbal, mode="expression", batch_key="batch", n_hidden=64, seed=0, device="cpu"
+    )
+    m_b.fit(epochs_vae=120, batch_size=128, seed=0)
+    r_b, pur_b, cb_b = _metrics(m_b.get_outputs()["latent"], c_u, b_u)
+
+    assert pur_b >= 0.98
+    assert r_b < 0.15 and r_b < r_nb * 0.4
+    assert cb_b >= 0.15 and cb_b > cb_nb + 0.10
+    assert m_b.batch_bias is not None
+    assert float(np.max(np.abs(m_b.batch_bias.mean(axis=0)))) < 1e-5
+
+    # Convex1S within-batch signs recover batch-free ground truth
+    mask_u = ad_unbal.varm["mask"]
+    true_signs = pv.convex_program_signs(x_bio_u, mask_u)
+    active = mask_u > 0
+    assert float((m_b.decoder_signs[active] == true_signs[active]).mean()) >= 0.95
+
+    # Diagnostics includes biological within-batch R^2
+    diag = m_b.diagnostics()
+    assert "median_within_batch_gene_r2" in diag
+    assert float(diag["median_within_batch_gene_r2"]) > 0.7
+
+    # 2. Missing cell types (B2 has only T0, mirroring smarter endocrine-only batch)
+    ad_miss, _, c_m, b_m = _make_batched_expression_adata(
+        [(120, 120, 120), (150, 150, 0), (180, 0, 0)], seed=42
+    )
+    m_miss = pv.PathVelo(
+        ad_miss, mode="expression", batch_key="batch", n_hidden=64, seed=0, device="cpu"
+    )
+    m_miss.fit(epochs_vae=120, batch_size=128, seed=0)
+    r_m, pur_m, cb_m = _metrics(m_miss.get_outputs()["latent"], c_m, b_m)
+    assert pur_m >= 0.98
+    assert r_m < 0.10
+    assert cb_m >= 0.45
+
+
+def test_expression_batch_residual_discovery_recovers_biology_not_batch():
+    """fit_residual_programs() subtracts batch offsets so residuals capture biology, not batch."""
+    rng = np.random.default_rng(7)
+    n_cells = 240
+    n_prog, g_per = 3, 12
+    n_extra = 30
+    n_genes = n_prog * g_per + n_extra
+
+    batch = np.array(["B0"] * (n_cells // 2) + ["B1"] * (n_cells - n_cells // 2))
+    b_code = (batch == "B1").astype(np.int64)
+    z_ann = rng.normal(0.0, 1.0, size=(n_cells, n_prog)).astype(np.float32)
+    z_hidden = rng.normal(0.0, 1.4, size=(n_cells, 1)).astype(np.float32)
+
+    mask = np.zeros((n_genes, n_prog), dtype=np.float32)
+    w_ann = np.zeros((n_genes, n_prog), dtype=np.float32)
+    for k in range(n_prog):
+        mask[k * g_per : (k + 1) * g_per, k] = 1.0
+        w_ann[k * g_per : (k + 1) * g_per, k] = rng.uniform(0.6, 1.1, size=g_per)
+    w_hid = np.zeros((n_genes, 1), dtype=np.float32)
+    w_hid[n_prog * g_per :, 0] = rng.uniform(0.7, 1.2, size=n_extra)
+
+    x_bio = (
+        z_ann @ w_ann.T + z_hidden @ w_hid.T + 2.0 + rng.normal(0.0, 0.25, size=(n_cells, n_genes))
+    ).astype(np.float32)
+    offsets = rng.normal(0.0, 2.5, size=(2, n_genes)).astype(np.float32)
+    offsets -= offsets.mean(axis=0, keepdims=True)
+    x_obs = (x_bio + offsets[b_code]).astype(np.float32)
+
+    adata = ad.AnnData(
+        X=x_obs,
+        obs={"batch": batch},
+        varm={"mask": mask},
+        uns={"terms": [f"P{i}" for i in range(n_prog)]},
+    )
+    adata.var_names = [f"G{i}" for i in range(n_genes)]
+
+    with pytest.warns(UserWarning, match="belong to no program"):
+        model = pv.PathVelo(
+            adata, mode="expression", batch_key="batch", n_hidden=48, seed=0, device="cpu"
+        )
+    model.fit(epochs_vae=100, batch_size=64, seed=0)
+    res = model.fit_residual_programs("auto", steps=150, seed=0)
+
+    assert res["n_residual"] >= 1
+    assert res["max_orth_err"] < 1e-4
+    assert res["r2_after"] > res["r2_before"] + 0.05
+    # r2_before must match batch-adjusted biological R^2, not raw batch-inflated R^2
+    diag = model.diagnostics()
+    assert abs(float(res["r2_before"]) - float(diag["median_within_batch_gene_r2"])) < 0.05
+    # Top residual factor correlates with hidden biology and NOT technical batch
+    z_res0 = np.asarray(res["latent"])[:, 0]
+    corr_bio = abs(float(np.corrcoef(z_res0, z_hidden.ravel())[0, 1]))
+    corr_batch = abs(float(np.corrcoef(z_res0, b_code.astype(np.float64))[0, 1]))
+    assert corr_bio > 0.85
+    assert corr_batch < 0.20
+
+
+def test_expression_batch_preprocess_and_edge_case_guards():
+    """NaN batch rejection, unused Categorical categories, tiny-batch HVG & stratified split."""
+    import pandas as pd
+
+    raw, gsets = _make_raw_expression_adata(n_cells=120, seed=11)
+
+    # 1. NaN in batch_key raises ValueError in both preprocess and PathVelo
+    a_nan = raw.copy()
+    b_nan = np.array(["b0"] * 60 + ["b1"] * 59 + [None], dtype=object)
+    a_nan.obs["batch"] = b_nan
+    with pytest.raises(ValueError, match="missing \\(NaN\\)"):
+        pv.pp.preprocess(
+            a_nan, gsets, mode="expression", batch_key="batch", n_top_genes=None, min_counts=5
+        )
+
+    # 2. Unused Categorical categories (from subsetting) do not crash Scanpy batch HVG
+    a_cat = raw.copy()
+    a_cat.obs["batch"] = pd.Categorical(
+        ["b0"] * 60 + ["b1"] * 60, categories=["b0", "b1", "empty_batch"]
+    )
+    pv.pp.preprocess(
+        a_cat,
+        gsets,
+        mode="expression",
+        batch_key="batch",
+        n_top_genes=50,
+        min_counts=5,
+        min_genes_per_program=6,
+    )
+    assert a_cat.uns["pathvelo_preprocess"]["batch_aware_hvg"] is True
+    assert "_pathvelo_hvg_batch" not in a_cat.obs
+
+    # 3. Forgetting batch_key in PathVelo after batch-aware preprocess emits mismatch warning
+    with pytest.warns(UserWarning, match="preprocessed with batch_key='batch'"):
+        pv.PathVelo(a_cat, mode="expression", n_hidden=16, seed=0, device="cpu")
+
+    # 4. Tiny batch (< 10 cells) falls back to pooled within-batch variance + stratified split
+    a_tiny = raw.copy()
+    a_tiny.obs["batch"] = ["b0"] * 115 + ["tiny_b"] * 5
+    pv.pp.preprocess(
+        a_tiny,
+        gsets,
+        mode="expression",
+        batch_key="batch",
+        n_top_genes=50,
+        min_counts=5,
+        min_genes_per_program=6,
+    )
+    assert a_tiny.uns["pathvelo_preprocess"]["batch_aware_hvg"] is True
+    m_tiny = pv.PathVelo(
+        a_tiny, mode="expression", batch_key="batch", n_hidden=24, seed=0, device="cpu"
+    )
+    hist = m_tiny.fit(epochs_vae=15, batch_size=64, seed=0)
+    assert np.isfinite(hist["val_reconstruction"]).all()
+    assert float(hist["val_reconstruction"].iloc[-1]) < 10.0
+
+    # 5. scaled_negative with batch_key selects HVGs by pooled within-batch variance
+    a_neg = raw.copy()
+    x_log = np.log1p(a_neg.X.toarray()).astype(np.float32)
+    a_neg.X = (x_log - x_log.mean(axis=0)).astype(np.float32)
+    a_neg.obs["batch"] = ["b0"] * 60 + ["b1"] * 60
+    with pytest.warns(UserWarning, match="negative values"):
+        pv.pp.preprocess(
+            a_neg,
+            gsets,
+            mode="expression",
+            batch_key="batch",
+            n_top_genes=50,
+            min_genes_per_program=6,
+        )
+    assert a_neg.uns["pathvelo_preprocess"]["batch_aware_hvg"] is True
+
+    # 6. NaN batch label passed directly to PathVelo raises ValueError
+    a_cat_nan = a_cat.copy()
+    a_cat_nan.obs["batch"] = a_cat_nan.obs["batch"].astype(object)
+    a_cat_nan.obs.iloc[0, a_cat_nan.obs.columns.get_loc("batch")] = None
+    with pytest.raises(ValueError, match="missing \\(NaN\\)"):
+        pv.PathVelo(a_cat_nan, mode="expression", batch_key="batch", device="cpu")
+
+
+def test_expression_batch_persistence_query_legacy_and_cli(tmp_path, capsys):
+    """Single-batch fallback, 1-batch query load, unknown-batch error, v0.16 compat, and CLI."""
+    import torch
+
+    # 1. Single unique batch warns and disables batch conditioning
+    ad_1b, _, _, _ = _make_batched_expression_adata([(60, 60)], seed=12)
+    with pytest.warns(UserWarning, match="only 1 unique batch"):
+        m_1b = pv.PathVelo(
+            ad_1b, mode="expression", batch_key="batch", n_hidden=24, seed=0, device="cpu"
+        )
+    assert m_1b.batch_categories is None
+    assert m_1b.module.n_batches == 0
+    assert m_1b.batch_bias is None
+    m_1b.fit(epochs_vae=5, batch_size=64, seed=0)
+    ckpt_1b = tmp_path / "one_batch.pt"
+    m_1b.save(ckpt_1b)
+
+    # 2. Simulate pre-v0.17.0 checkpoint: batch_key='batch' in hparams, no 'batch_categories' key,
+    #    loaded onto a 2-batch adata must NOT crash load_state_dict()
+    ad_2b, _, _, _ = _make_batched_expression_adata([(50, 50), (50, 50)], seed=13)
+    payload = torch.load(ckpt_1b, map_location="cpu", weights_only=True)
+    payload.pop("batch_categories", None)
+    payload["hparams"].pop("n_prior_components", None)
+    legacy_ckpt = tmp_path / "legacy_v016_expr.pt"
+    torch.save(payload, legacy_ckpt)
+    loaded_legacy = pv.PathVelo.load(legacy_ckpt, ad_2b, device="cpu")
+    assert loaded_legacy.batch_categories is None
+    assert loaded_legacy.module.n_batches == 0
+    assert loaded_legacy.get_outputs()["latent"].shape == (ad_2b.n_obs, 4)
+
+    # 3. 3-batch checkpoint roundtrip + 1-batch query AnnData + unseen batch rejection
+    ad_3b, _, _, _ = _make_batched_expression_adata([(40, 40), (40, 40), (40, 40)], seed=14)
+    m_3b = pv.PathVelo(
+        ad_3b, mode="expression", batch_key="batch", n_hidden=32, seed=0, device="cpu"
+    )
+    m_3b.fit(epochs_vae=15, batch_size=64, seed=0)
+    out_3b = m_3b.get_outputs()
+    ckpt_3b = tmp_path / "three_batch.pt"
+    m_3b.save(ckpt_3b)
+
+    loaded_3b = pv.PathVelo.load(ckpt_3b, ad_3b, device="cpu")
+    assert loaded_3b.batch_categories == ["B0", "B1", "B2"]
+    np.testing.assert_array_equal(loaded_3b.get_outputs()["latent"], out_3b["latent"])
+
+    # Load 3-batch checkpoint onto a 1-batch query subset (only 'B1')
+    mask_b1 = ad_3b.obs["batch"].to_numpy() == "B1"
+    q_1b = ad_3b[mask_b1].copy()
+    loaded_q1 = pv.PathVelo.load(ckpt_3b, q_1b, device="cpu")
+    assert loaded_q1.module.n_batches == 3
+    np.testing.assert_allclose(
+        loaded_q1.get_outputs()["latent"], out_3b["latent"][mask_b1], rtol=1e-5, atol=1e-5
+    )
+
+    # Unseen batch raises ValueError in both get_outputs() and load()
+    q_bad = q_1b.copy()
+    q_bad.obs["batch"] = "B_unseen"
+    with pytest.raises(ValueError, match="Batches not seen"):
+        loaded_3b.get_outputs(q_bad)
+    with pytest.raises(ValueError, match="Batches not seen"):
+        pv.PathVelo.load(ckpt_3b, q_bad, device="cpu")
+
+    # Missing batch_key column raises KeyError
+    q_missing = q_1b.copy()
+    del q_missing.obs["batch"]
+    with pytest.raises(KeyError, match="batch"):
+        loaded_3b.get_outputs(q_missing)
+
+    # 4. End-to-end CLI run with --mode expression --batch-key batch
+    raw, gsets = _make_raw_expression_adata(n_cells=100, seed=15)
+    raw.obs["batch"] = ["B0"] * 50 + ["B1"] * 50
+    gmt_path = tmp_path / "panel.gmt"
+    gmt_path.write_text(
+        "\n".join(f"{name}\t\t" + "\t".join(genes) for name, genes in gsets.items()) + "\n",
+        encoding="utf-8",
+    )
+    in_path = tmp_path / "expr_batched.h5ad"
+    raw.write_h5ad(in_path)
+    out_dir = tmp_path / "cli_batched"
+    rc = cli.main(
+        [
+            "run",
+            str(in_path),
+            "--out",
+            str(out_dir),
+            "--mode",
+            "expression",
+            "--batch-key",
+            "batch",
+            "--cluster-key",
+            "cell_type",
+            "--panel",
+            str(gmt_path),
+            "--min-shared-counts",
+            "5",
+            "--min-genes-per-program",
+            "10",
+            "--epochs-vae",
+            "10",
+            "--batch-size",
+            "64",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["params"]["batch_key"] == "batch"
+    assert "median_within_batch_gene_r2" in summary["diagnostics"]
+
+
+def test_kinetic_modes_untouched_by_expression_batch_conditioning():
+    """Expression batch conditioning must leave kinetic Regime-1 VAE bit-for-bit untouched."""
+    sim = pv.datasets.simulate(n_cells=90, n_genes=36, n_programs=3, seed=0)
+    sim.obs["rep"] = ["b0"] * 45 + ["b1"] * 45
+
+    m_plain = pv.PathVelo(sim, n_hidden=24, seed=0, device="cpu")
+    m_plain.fit(epochs_vae=8, epochs_velocity=8, batch_size=64, seed=0)
+    out_plain = m_plain.get_outputs()
+
+    m_batched = pv.PathVelo(sim, batch_key="rep", n_hidden=24, seed=0, device="cpu")
+    m_batched.fit(epochs_vae=8, epochs_velocity=8, batch_size=64, seed=0)
+    out_batched = m_batched.get_outputs()
+
+    assert m_batched.batch_categories is None
+    assert m_batched.module.n_batches == 0
+    assert m_batched.module.batch_bias is None
+    assert m_batched.module.prior_means is None
+    assert m_batched.module.encoder.body[0].in_features == sim.n_vars
+    # Regime-1 VAE outputs must be bit-for-bit identical whether or not batch_key is set
+    np.testing.assert_array_equal(out_batched["latent"], out_plain["latent"])
+    np.testing.assert_array_equal(out_batched["reconstruction"], out_plain["reconstruction"])
+    # Regime-2 velocity still uses per-batch k_{g,b} calibration
+    assert not np.allclose(out_batched["velocity"], out_plain["velocity"])
+
+    # Same isolation guarantee for mode='labeling'
+    lab = pv.datasets.simulate_labeling(n_cells=90, n_genes=36, n_programs=3, seed=0)
+    lab.obs["rep"] = ["b0"] * 45 + ["b1"] * 45
+    ml_plain = pv.PathVelo(lab, mode="labeling", n_hidden=24, seed=0, device="cpu")
+    ml_plain.fit(epochs_vae=8, epochs_velocity=0, batch_size=64, seed=0)
+    ml_batch = pv.PathVelo(lab, mode="labeling", batch_key="rep", n_hidden=24, seed=0, device="cpu")
+    ml_batch.fit(epochs_vae=8, epochs_velocity=0, batch_size=64, seed=0)
+    assert ml_batch.module.n_batches == 0
+    assert ml_batch.module.batch_bias is None
+    np.testing.assert_array_equal(
+        ml_batch.get_outputs()["latent"], ml_plain.get_outputs()["latent"]
+    )

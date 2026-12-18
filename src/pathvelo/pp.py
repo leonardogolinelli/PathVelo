@@ -674,6 +674,31 @@ def splicing_signal_quality(
     return q_min
 
 
+def _within_batch_variance(matrix: Any, batch_codes: np.ndarray) -> np.ndarray:
+    """Pooled within-batch per-gene variance across cells (supports sparse matrices)."""
+    n_genes = matrix.shape[1]
+    is_sparse = sp.issparse(matrix)
+    mat = matrix.tocsr() if is_sparse else np.asarray(matrix, dtype=np.float64)
+    ss = np.zeros(n_genes, dtype=np.float64)
+    total_n = 0
+    for b in np.unique(batch_codes):
+        idx = np.flatnonzero(batch_codes == b)
+        nb = len(idx)
+        if nb < 2:
+            continue
+        sub = mat[idx]
+        if is_sparse:
+            mean = np.asarray(sub.mean(axis=0), dtype=np.float64).ravel()
+            mean_sq = np.asarray(sub.multiply(sub).mean(axis=0), dtype=np.float64).ravel()
+            ss += nb * np.maximum(mean_sq - mean**2, 0.0)
+        else:
+            ss += nb * sub.var(axis=0, dtype=np.float64)
+        total_n += nb
+    if total_n == 0:
+        return to_dense(matrix, dtype=np.float64).var(axis=0)
+    return ss / float(total_n)
+
+
 def _classify_expression_scale(
     matrix: Any, adata_uns: Mapping[str, Any], *, from_x: bool
 ) -> tuple[str, dict[str, Any]]:
@@ -867,6 +892,11 @@ def preprocess(
         raise KeyError(f"adata.obs[{batch_key!r}] not found.")
 
     if mode == "expression":
+        if batch_key is not None and adata.obs[batch_key].isna().any():
+            raise ValueError(
+                f"adata.obs[{batch_key!r}] contains missing (NaN) batch labels; "
+                "drop or impute missing values before calling preprocess()."
+            )
         if layer is not None and layer not in adata.layers:
             raise KeyError(f"adata.layers[{layer!r}] not found.")
         src = adata.layers[layer] if layer is not None else adata.X
@@ -952,14 +982,60 @@ def preprocess(
             sc.pp.log1p(adata)
             logged = True
 
+        batch_aware_hvg = False
         if n_top_genes is not None and adata.n_vars > n_top_genes:
-            if input_scale == "scaled_negative":
-                gene_var = to_dense(adata.X).var(axis=0)
-                top_idx = np.argsort(-gene_var)[:n_top_genes]
+            b_cat: pd.Categorical | None = None
+            n_unique_batches = 0
+            min_batch_cells = 0
+            if batch_key is not None:
+                b_cat = pd.Categorical(adata.obs[batch_key].astype(str))
+                n_unique_batches = len(b_cat.categories)
+                counts = np.bincount(b_cat.codes)
+                min_batch_cells = int(counts.min()) if len(counts) else 0
+
+            def _select_top_by_var(scores: np.ndarray) -> None:
+                top_idx = np.argsort(-scores)[:n_top_genes]
                 keep_hvg = np.zeros(adata.n_vars, dtype=bool)
                 keep_hvg[top_idx] = True
                 adata.var["highly_variable"] = keep_hvg
                 adata._inplace_subset_var(keep_hvg)
+
+            if input_scale == "scaled_negative":
+                if b_cat is not None and n_unique_batches >= 2:
+                    gene_var = _within_batch_variance(adata.X, b_cat.codes)
+                    batch_aware_hvg = True
+                else:
+                    gene_var = to_dense(adata.X, dtype=np.float64).var(axis=0)
+                _select_top_by_var(gene_var)
+            elif b_cat is not None and n_unique_batches >= 2:
+                used_scanpy_batch_hvg = False
+                if min_batch_cells >= 10:
+                    tmp_col = "_pathvelo_hvg_batch"
+                    while tmp_col in adata.obs:
+                        tmp_col += "_"
+                    adata.obs[tmp_col] = b_cat
+                    try:
+                        sc.pp.highly_variable_genes(
+                            adata, n_top_genes=n_top_genes, batch_key=tmp_col
+                        )
+                        hv_mask = adata.var["highly_variable"].to_numpy(dtype=bool)
+                        if int(hv_mask.sum()) > 0:
+                            adata._inplace_subset_var(hv_mask)
+                            used_scanpy_batch_hvg = True
+                    except Exception as exc:
+                        warnings.warn(
+                            f"Batch-aware Scanpy HVG selection failed ({exc}); "
+                            "falling back to pooled within-batch variance.",
+                            UserWarning,
+                            stacklevel=2,
+                        )
+                    finally:
+                        if tmp_col in adata.obs:
+                            del adata.obs[tmp_col]
+                if not used_scanpy_batch_hvg:
+                    gene_var = _within_batch_variance(adata.X, b_cat.codes)
+                    _select_top_by_var(gene_var)
+                batch_aware_hvg = True
             else:
                 sc.pp.highly_variable_genes(adata, n_top_genes=n_top_genes)
                 adata._inplace_subset_var(adata.var["highly_variable"].to_numpy())
@@ -974,6 +1050,7 @@ def preprocess(
         adata.uns["pathvelo_preprocess"] = {
             "mode": "expression",
             "batch_key": batch_key,
+            "batch_aware_hvg": bool(batch_aware_hvg),
             "source_layer": layer,
             "input_scale": input_scale,
             "normalized": normalized,

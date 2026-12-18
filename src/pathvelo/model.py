@@ -87,6 +87,7 @@ def convex_program_signs(
     ridge: float = 0.10,
     *,
     n_annotated: int | None = None,
+    batch: np.ndarray | None = None,
 ) -> np.ndarray:
     """Deterministic, globally unique ``+1 / -1`` decoder weight signs from expression.
 
@@ -126,6 +127,20 @@ def convex_program_signs(
     n_ann = n_programs if n_annotated is None else int(n_annotated)
     if not (0 <= n_ann <= n_programs):
         raise ValueError("n_annotated must lie in [0, n_programs].")
+
+    if batch is not None:
+        b_arr = np.asarray(batch)
+        if b_arr.shape[0] != n_cells:
+            raise ValueError("batch length must match expression rows.")
+        uniq_b = np.unique(b_arr)
+        if len(uniq_b) >= 2:
+            x = x.copy()
+            for b in uniq_b:
+                m = b_arr == b
+                if int(m.sum()) >= 2:
+                    x[m] -= x[m].mean(axis=0, keepdims=True)
+                else:
+                    x[m] = 0.0
 
     std = x.std(axis=0)
     z = (x - x.mean(axis=0)) / np.where(std > 1e-9, std, 1.0)
@@ -249,10 +264,20 @@ class PathVelo:
         Dimension of that embedding.
     batch_key
         Optional column of ``adata.obs`` identifying technical replicate
-        batches. When given, splicing-directed velocity targets are computed
-        strictly within each batch using per-batch empirical unspliced-to-
-        spliced calibration ``k_{g,b}`` shrunk toward the global ratio. Do not
-        pass confounded developmental timepoints here.
+        batches or platforms. In kinetic modes, splicing-directed velocity
+        targets are computed strictly within each batch using per-batch
+        empirical unspliced-to-spliced calibration ``k_{g,b}`` shrunk toward
+        the global ratio (do not pass confounded developmental timepoints).
+        In ``mode='expression'`` (with at least 2 batches), enables batch-
+        conditioned VAE integration: a zero-centered additive per-gene decoder
+        offset ``delta_{b,g}`` subtracted at the encoder input alongside a
+        batch indicator, within-batch gene scaling and ``Convex1S`` signs,
+        and a batch-shared Mixture-of-Gaussians latent prior.
+    n_prior_components
+        Number of components in the batch-shared Mixture-of-Gaussians prior
+        used when ``mode='expression'`` and ``batch_key`` has at least 2
+        batches (default ``16``; ignored otherwise). Set to ``0`` to fall back
+        to a unimodal standard normal prior.
     unspliced_layer, spliced_layer
         Keys in ``adata.layers``.
     mask_key
@@ -315,6 +340,7 @@ class PathVelo:
         cluster_key: str | None = None,
         cluster_embedding_dim: int = 32,
         batch_key: str | None = None,
+        n_prior_components: int = 16,
         labeling_time_key: str | None = None,
         unspliced_layer: str | None = None,
         spliced_layer: str | None = None,
@@ -330,6 +356,7 @@ class PathVelo:
         device: str | torch.device | None = None,
         _saved_program_names: list[str] | None = None,
         _saved_cluster_categories: list[str] | None = None,
+        _saved_batch_categories: list[str] | None = None,
     ):
         if mode not in _MODES:
             raise ValueError(f"mode must be one of {_MODES}.")
@@ -412,16 +439,16 @@ class PathVelo:
                     UserWarning,
                     stacklevel=2,
                 )
-            if (
-                mode != "expression"
-                and "batch_key" in pre_meta
-                and pre_meta.get("batch_key") != batch_key
-            ):
+            if "batch_key" in pre_meta and pre_meta.get("batch_key") != batch_key:
+                detail = (
+                    "so batch-aware HVG selection and batch-conditioned expression modeling match."
+                    if mode == "expression"
+                    else "so neighbor smoothing and splicing calibration match."
+                )
                 warnings.warn(
                     f"adata was preprocessed with batch_key={pre_meta.get('batch_key')!r}, but "
                     f"PathVelo was initialized with batch_key={batch_key!r}; pass the same "
-                    "batch_key to preprocess() and PathVelo() so neighbor smoothing and splicing "
-                    "calibration match.",
+                    f"batch_key to preprocess() and PathVelo() {detail}",
                     UserWarning,
                     stacklevel=2,
                 )
@@ -451,7 +478,50 @@ class PathVelo:
                 else [f"GP_{i}" for i in range(mask.shape[1])]
             )
 
+        self.batch_categories: list[str] | None = None
+        expr_batch_codes: np.ndarray | None = None
         if mode == "expression":
+            if _saved_batch_categories is not None:
+                if len(_saved_batch_categories) > 0:
+                    self.batch_categories = [str(c) for c in _saved_batch_categories]
+                    if batch_key is None or batch_key not in adata.obs:
+                        raise KeyError(
+                            f"adata.obs[{batch_key!r}] not found; required by saved "
+                            "batch-conditioned checkpoint."
+                        )
+                    if adata.obs[batch_key].isna().any():
+                        raise ValueError(
+                            f"adata.obs[{batch_key!r}] contains missing (NaN) batch labels."
+                        )
+                    b_labels = adata.obs[batch_key].astype(str)
+                    b_idx = pd.Index(self.batch_categories).get_indexer(b_labels)
+                    if (b_idx < 0).any():
+                        unknown_b = sorted(set(b_labels[b_idx < 0]))
+                        raise ValueError(
+                            f"Batches not seen when the checkpoint was saved: {unknown_b}"
+                        )
+                    expr_batch_codes = b_idx.astype(np.int64)
+            elif batch_key is not None:
+                if adata.obs[batch_key].isna().any():
+                    raise ValueError(
+                        f"adata.obs[{batch_key!r}] contains missing (NaN) batch labels; "
+                        "drop or impute missing values before initializing PathVelo."
+                    )
+                uniq_b = sorted(adata.obs[batch_key].astype(str).unique())
+                if len(uniq_b) < 2:
+                    warnings.warn(
+                        f"adata.obs[{batch_key!r}] contains only {len(uniq_b)} unique batch; "
+                        "disabling batch conditioning.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                else:
+                    self.batch_categories = uniq_b
+                    b_labels = adata.obs[batch_key].astype(str)
+                    expr_batch_codes = (
+                        pd.Index(self.batch_categories).get_indexer(b_labels).astype(np.int64)
+                    )
+
             expr_src = adata.X if layer is None else adata.layers[layer]
             if _saved_program_names is None and layer is not None:
                 if (
@@ -481,10 +551,21 @@ class PathVelo:
                 src_label = "adata.X" if layer is None else f"adata.layers[{layer!r}]"
                 raise ValueError(f"{src_label} contains NaN or infinite values.")
             total = s
-            scale = total.std(axis=0) if scale_genes else np.ones(adata.n_vars)
-            scale = np.where(scale > 0, scale, 1.0).astype(np.float32)
+            if expr_batch_codes is not None and len(np.unique(expr_batch_codes)) >= 2:
+                s_wb = s.astype(np.float64, copy=True)
+                for b_val in np.unique(expr_batch_codes):
+                    m = expr_batch_codes == b_val
+                    if int(m.sum()) >= 2:
+                        s_wb[m] -= s_wb[m].mean(axis=0, keepdims=True)
+                    else:
+                        s_wb[m] = 0.0
+                raw_std = s_wb.std(axis=0)
+            else:
+                raw_std = total.astype(np.float64).std(axis=0)
+            scale = raw_std if scale_genes else np.ones(adata.n_vars, dtype=np.float64)
+            scale = np.where(scale > 1e-6, scale, 1.0).astype(np.float32)
             u_scale = np.ones(adata.n_vars, dtype=np.float32)
-            s_scale = np.where((s_std := s.std(axis=0)) > 0, s_std, 1.0).astype(np.float32)
+            s_scale = np.where(raw_std > 1e-6, raw_std, 1.0).astype(np.float32)
         else:
             assert unspliced_layer is not None and spliced_layer is not None
             u = to_dense(adata.layers[unspliced_layer])
@@ -521,7 +602,13 @@ class PathVelo:
         n_annotated = pp._get_n_annotated(adata, mask_key, mask.shape[1])
 
         sign_tensor = torch.from_numpy(
-            convex_program_signs(total, mask, ridge=float(sign_ridge), n_annotated=n_annotated)
+            convex_program_signs(
+                total,
+                mask,
+                ridge=float(sign_ridge),
+                n_annotated=n_annotated,
+                batch=expr_batch_codes if mode == "expression" else None,
+            )
         )
 
         self.cluster_categories: list[str] | None = None
@@ -542,6 +629,7 @@ class PathVelo:
                 cluster_key=cluster_key,
                 cluster_embedding_dim=int(cluster_embedding_dim),
                 batch_key=batch_key,
+                n_prior_components=int(n_prior_components),
                 labeling_time_key=labeling_time_key,
                 unspliced_layer=None if unspliced_layer is None else str(unspliced_layer),
                 spliced_layer=None if spliced_layer is None else str(spliced_layer),
@@ -564,6 +652,8 @@ class PathVelo:
             dropout=float(dropout),
             n_clusters=len(self.cluster_categories or ()),
             cluster_embedding_dim=int(cluster_embedding_dim),
+            n_batches=len(self.batch_categories or ()),
+            n_prior_components=int(n_prior_components),
             decoder_signs=sign_tensor,
             gene_scale=torch.from_numpy(scale),
             u_scale=torch.from_numpy(u_scale),
@@ -597,6 +687,12 @@ class PathVelo:
     def decoder_signs(self) -> np.ndarray:
         """Per-membership ``+1 / -1`` sign matrix stored in the masked decoder."""
         return self.module.decoder.signs.cpu().numpy()
+
+    @property
+    def batch_bias(self) -> np.ndarray | None:
+        """Zero-centered per-batch gene bias ``(n_batches, n_genes)`` in scaled units, or None."""
+        delta = self.module.centered_batch_bias()
+        return None if delta is None else delta.detach().cpu().numpy()
 
     def __repr__(self) -> str:
         clusters = len(self.cluster_categories or ())
@@ -698,10 +794,12 @@ class PathVelo:
         u, s, cluster = self._arrays(self.adata)
         fit_seed = int(self._hparams["seed"] if seed is None else seed)
         if self.module.mode == "expression":
+            b_codes = self._batch_codes(self.adata)
             data = training.TrainingData(
                 unspliced=None,
                 spliced=torch.from_numpy(s).to(self.device),
                 neighbors=None,
+                batch=None if b_codes is None else torch.from_numpy(b_codes).to(self.device),
             )
         else:
             assert u is not None
@@ -830,13 +928,15 @@ class PathVelo:
         self._check_fitted()
         generator = torch.Generator(device=self.device).manual_seed(seed)
         chunks: dict[str, list[torch.Tensor]] = {}
-        for u, s, cluster in self._batches(adata, batch_size=batch_size):
-            mean, logvar = self.module.encode(u, s)
+        for u, s, cluster, batch in self._batches(adata, batch_size=batch_size):
+            mean, logvar = self.module.encode(u, s, batch=batch)
             if n_samples == 0:
-                out = self._decode(u, s, mean, cluster)
+                out = self._decode(u, s, mean, cluster, batch=batch)
             else:
                 draws = [
-                    self._decode(u, s, self.module.sample(mean, logvar, generator), cluster)
+                    self._decode(
+                        u, s, self.module.sample(mean, logvar, generator), cluster, batch=batch
+                    )
                     for _ in range(n_samples)
                 ]
                 sampled_keys = [k for k in _SAMPLED_OUTPUTS if k in draws[0]]
@@ -1075,11 +1175,14 @@ class PathVelo:
             del out
 
         u, s, _ = self._arrays(self.adata)
+        b_codes = self._batch_codes(self.adata)
+        delta_t = self.module.centered_batch_bias()
+        delta = None if delta_t is None else delta_t.detach().cpu().numpy().astype(np.float32)
         gscale = self.gene_scale.astype(np.float32)
         n_cells, n_genes = s.shape
         chunk = 16384
 
-        # Build scaled expression in a single working buffer and record per-gene variance.
+        # Build (batch-adjusted) scaled expression in a single working buffer and record variance.
         buf = np.empty((n_cells, n_genes), dtype=np.float32)
         x_sum = np.zeros(n_genes, dtype=np.float64)
         x_sq = np.zeros(n_genes, dtype=np.float64)
@@ -1091,6 +1194,8 @@ class PathVelo:
                 else (u[start:stop] + s[start:stop])
             )
             blk = blk / gscale[None, :]
+            if delta is not None and b_codes is not None:
+                blk = blk - delta[b_codes[start:stop]]
             buf[start:stop] = blk
             b64 = blk.astype(np.float64)
             x_sum += b64.sum(axis=0)
@@ -1377,12 +1482,10 @@ class PathVelo:
                 if self.module.mode in ("labeling", "expression")
                 else (u[start:stop] + s[start:stop])
             )
-            err = (
-                blk / gscale[None, :]
-                - b_ann[None, :]
-                - z_ann[start:stop] @ w_ann.T
-                - z_res[start:stop] @ w_res.T
-            )
+            x_sc = blk / gscale[None, :]
+            if delta is not None and b_codes is not None:
+                x_sc = x_sc - delta[b_codes[start:stop]]
+            err = x_sc - b_ann[None, :] - z_ann[start:stop] @ w_ann.T - z_res[start:stop] @ w_res.T
             mse_after += (err.astype(np.float64) ** 2).sum(axis=0)
         mse_after /= float(n_cells)
         r2_after = float(np.median(1.0 - mse_after / x_var))
@@ -1399,6 +1502,8 @@ class PathVelo:
                 if self.module.mode in ("labeling", "expression")
                 else (u[val_idx] + s[val_idx])
             ) / gscale[None, :]
+            if delta is not None and b_codes is not None:
+                blk_val = blk_val - delta[b_codes[val_idx]]
             xv_val = np.maximum(blk_val.astype(np.float64).var(axis=0), 1e-12)
             r_val_full = blk_val - b_ann[None, :] - z_ann[val_idx] @ w_ann.T
             r2_val_before = float(
@@ -1754,11 +1859,13 @@ class PathVelo:
         generator = torch.Generator(device=self.device).manual_seed(seed)
 
         cosines = []
-        for u, s, cluster in self._batches(batch_size=batch_size):
-            mean, logvar = self.module.encode(u, s)
+        for u, s, cluster, batch in self._batches(batch_size=batch_size):
+            mean, logvar = self.module.encode(u, s, batch=batch)
             samples = torch.stack(
                 [
-                    self._decode(u, s, self.module.sample(mean, logvar, generator), cluster)[output]
+                    self._decode(
+                        u, s, self.module.sample(mean, logvar, generator), cluster, batch=batch
+                    )[output]
                     for _ in range(n_samples)
                 ]
             )  # (n_samples, batch, features)
@@ -1817,6 +1924,15 @@ class PathVelo:
             "median_gene_r2": float(np.median(r2)),
             "genes_r2_above_0.5": float((r2 > 0.5).mean()),
         }
+        if self.module.n_batches > 0:
+            b_codes = self._batch_codes(self.adata)
+            delta_t = self.module.centered_batch_bias()
+            if b_codes is not None and delta_t is not None:
+                d_np = delta_t.detach().cpu().numpy().astype(np.float32) * self.gene_scale[None, :]
+                tot_adj = total - d_np[b_codes]
+                rec_adj = out["reconstruction"] - d_np[b_codes]
+                r2_wb = 1.0 - ((rec_adj - tot_adj) ** 2).mean(0) / np.maximum(tot_adj.var(0), 1e-12)
+                report["median_within_batch_gene_r2"] = float(np.median(r2_wb))
 
         if self._has_velocity:
             assert u is not None
@@ -1932,6 +2048,9 @@ class PathVelo:
                 "cluster_categories": (
                     None if self.cluster_categories is None else list(self.cluster_categories)
                 ),
+                "batch_categories": (
+                    None if self.batch_categories is None else list(self.batch_categories)
+                ),
                 "mask_sha256": self._mask_hash,
                 "state_dict": self.module.state_dict(),
                 "history": self.history.to_dict(orient="list"),
@@ -1972,6 +2091,7 @@ class PathVelo:
         raw_hparams.setdefault("mode", "splicing")
         raw_hparams.setdefault("layer", None)
         raw_hparams.setdefault("labeling_time_key", None)
+        raw_hparams.setdefault("n_prior_components", 16)
         if "decoder.signs" not in state:
             state["decoder.signs"] = torch.ones_like(state["decoder.mask"])
         if "u_scale" not in state:
@@ -2000,11 +2120,14 @@ class PathVelo:
 
         saved_programs = checkpoint.get("program_names")
         saved_clusters = checkpoint.get("cluster_categories")
+        saved_batches_raw = checkpoint.get("batch_categories")
+        saved_batches = [] if saved_batches_raw is None else list(saved_batches_raw)
         model = cls(
             adata,
             device=device,
             _saved_program_names=saved_programs,
             _saved_cluster_categories=saved_clusters,
+            _saved_batch_categories=saved_batches,
             **raw_hparams,
         )
         # Validate cluster labels in adata against the saved cluster categories immediately.
@@ -2094,8 +2217,8 @@ class PathVelo:
     @torch.no_grad()
     def _encode_mean(self, cells: np.ndarray, batch_size: int = 2048) -> np.ndarray:
         chunks = []
-        for u, s, _ in self._batches(cells=cells, batch_size=batch_size):
-            mean, _ = self.module.encode(u, s)
+        for u, s, _, batch in self._batches(cells=cells, batch_size=batch_size):
+            mean, _ = self.module.encode(u, s, batch=batch)
             chunks.append(mean.cpu())
         return torch.cat(chunks).numpy()
 
@@ -2118,13 +2241,13 @@ class PathVelo:
     ) -> dict[str, np.ndarray]:
         """Outputs at the posterior mean, with optional edits to the inputs or the latent state."""
         chunks: dict[str, list[torch.Tensor]] = {}
-        for u, s, cluster in self._batches(cells=cells):
+        for u, s, cluster, batch in self._batches(cells=cells):
             if edit_inputs is not None:
                 u, s = edit_inputs(u.clone(), s.clone())
-            latent, _ = self.module.encode(u, s)
+            latent, _ = self.module.encode(u, s, batch=batch)
             if edit_latent is not None:
                 latent = edit_latent(latent.clone())
-            out = self._decode(u, s, latent, cluster) | {"latent": latent}
+            out = self._decode(u, s, latent, cluster, batch=batch) | {"latent": latent}
             for key, value in out.items():
                 chunks.setdefault(key, []).append(value.cpu())
         return {key: torch.cat(values).numpy() for key, values in chunks.items()}
@@ -2144,9 +2267,10 @@ class PathVelo:
         s: torch.Tensor,
         z: torch.Tensor,
         cluster: torch.Tensor | None,
+        batch: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Everything downstream of a latent state ``z`` for cells with abundances ``u, s``."""
-        recon = self.module.decode(z) * self.module.gene_scale
+        recon = self.module.decode(z, batch=batch) * self.module.gene_scale
         if not self._has_velocity:
             return {"reconstruction": recon}
         assert u is not None
@@ -2193,22 +2317,46 @@ class PathVelo:
             cluster = index.astype(np.int64)
         return u, s, cluster
 
+    def _batch_codes(self, adata: AnnData) -> np.ndarray | None:
+        """Encoded batch indices for ``adata`` when batch conditioning is active."""
+        if self.batch_categories is None:
+            return None
+        batch_key = self._hparams["batch_key"]
+        if batch_key is None or batch_key not in adata.obs:
+            raise KeyError(
+                f"adata.obs[{batch_key!r}] not found; required by this batch-conditioned model."
+            )
+        if adata.obs[batch_key].isna().any():
+            raise ValueError(f"adata.obs[{batch_key!r}] contains missing (NaN) batch labels.")
+        labels = adata.obs[batch_key].astype(str)
+        index = pd.Index(self.batch_categories).get_indexer(labels)
+        if (index < 0).any():
+            unknown = sorted(set(labels[index < 0]))
+            raise ValueError(f"Batches not seen when the model was built: {unknown}")
+        return index.astype(np.int64)
+
     def _batches(
         self,
         adata: AnnData | None = None,
         cells: np.ndarray | None = None,
         batch_size: int = 2048,
-    ) -> Iterator[tuple[torch.Tensor | None, torch.Tensor, torch.Tensor | None]]:
-        """Yield ``(unspliced, spliced, cluster)`` tensors on the model device."""
-        u, s, cluster = self._arrays(self.adata if adata is None else adata)
+    ) -> Iterator[
+        tuple[torch.Tensor | None, torch.Tensor, torch.Tensor | None, torch.Tensor | None]
+    ]:
+        """Yield ``(unspliced, spliced, cluster, batch)`` tensors on the model device."""
+        target = self.adata if adata is None else adata
+        u, s, cluster = self._arrays(target)
+        batch = self._batch_codes(target)
         if cells is not None:
             u = None if u is None else u[cells]
             s = s[cells]
             cluster = None if cluster is None else cluster[cells]
+            batch = None if batch is None else batch[cells]
         for start in range(0, len(s), batch_size):
             stop = start + batch_size
             yield (
                 None if u is None else torch.from_numpy(u[start:stop]).to(self.device),
                 torch.from_numpy(s[start:stop]).to(self.device),
                 None if cluster is None else torch.from_numpy(cluster[start:stop]).to(self.device),
+                None if batch is None else torch.from_numpy(batch[start:stop]).to(self.device),
             )

@@ -19,7 +19,6 @@ import torch.nn.functional as F
 
 from .module import (
     PathVeloModule,
-    kl_divergence,
     labeling_directed_loss,
     splicing_directed_loss,
     splicing_directed_targets,
@@ -100,19 +99,64 @@ def train_vae(
     if module.logit_capture is not None:
         module.logit_capture.requires_grad_(False)
     params = [*module.encoder.parameters(), *module.decoder.parameters()]
-    optimizer = torch.optim.Adam(params, lr=lr)
+    if module.batch_bias is not None:
+        module.batch_bias.requires_grad_(True)
+        # On a fresh model (all-zero batch_bias), warm-start strictly in the subspace orthogonal
+        # to the initial signed pathway mask using training cells only so large platform offsets
+        # outside col(W) never distort early encoder LayerNorm or decoder weights.
+        if (
+            data.batch is not None
+            and len(train_idx) > 0
+            and float(module.batch_bias.detach().abs().max().item()) == 0.0
+        ):
+            with torch.no_grad():
+                u_tr = None if data.unspliced is None else data.unspliced[train_idx]
+                s_tr = data.spliced[train_idx]
+                x_tr = module.total_expression(u_tr, s_tr) / module.gene_scale
+                b_tr = data.batch[train_idx]
+                b_means = torch.zeros_like(module.batch_bias)
+                for b_id in range(module.n_batches):
+                    mb = b_tr == b_id
+                    if bool(mb.any()):
+                        b_means[b_id] = x_tr[mb].mean(dim=0)
+                b_means = b_means - b_means.mean(dim=0, keepdim=True)
+                w0 = module.decoder.signs * module.decoder.mask
+                u_q, s_q, _ = torch.linalg.svd(w0, full_matrices=False)
+                tol = 1e-5 * max(float(s_q[0].item()), 1.0) if len(s_q) else 0.0
+                q_mat = u_q[:, s_q > tol]
+                b_orth = b_means - (b_means @ q_mat) @ q_mat.T if q_mat.shape[1] > 0 else b_means
+                module.batch_bias.copy_(b_orth)
+    for prior_p in (module.prior_logits, module.prior_means):
+        if prior_p is not None:
+            prior_p.requires_grad_(True)
+            params.append(prior_p)
+    if module.batch_bias is not None:
+        optimizer = torch.optim.Adam(
+            [
+                {"params": params, "lr": lr},
+                {"params": [module.batch_bias], "lr": lr * 2.0},
+            ]
+        )
+    else:
+        optimizer = torch.optim.Adam(params, lr=lr)
 
     def step(idx: torch.Tensor, weight: float) -> tuple[torch.Tensor, dict[str, float]]:
         u = None if data.unspliced is None else data.unspliced[idx]
         s = data.spliced[idx]
-        mean, logvar = module.encode(u, s)
+        b = data.batch[idx] if (module.n_batches > 0 and data.batch is not None) else None
+        mean, logvar = module.encode(u, s, batch=b)
         z = module.sample(mean, logvar, noise_generator)
         target = module.total_expression(u, s) / module.gene_scale
-        reconstruction = F.mse_loss(module.decode(z), target)
-        kl = kl_divergence(mean, logvar)
+        reconstruction = F.mse_loss(module.decode(z, batch=b), target)
+        kl = module.kl_loss(mean, logvar, z)
         # Averaging the squared error over genes divides a unit-variance Gaussian log-likelihood
         # by n_genes / 2, so the KL term gets the same factor: kl_weight = 1 is a standard VAE.
         loss = reconstruction + weight * 2.0 / module.n_genes * kl
+        if module.prior_means is not None and module.prior_logits is not None:
+            # Weak hyperprior keeps active shared MoG modes anchored near 0 without pulling batches.
+            pi = torch.softmax(module.prior_logits, dim=0)
+            m_reg = 0.02 * 0.5 * (pi * module.prior_means.pow(2).sum(dim=-1)).sum()
+            loss = loss + weight * 2.0 / module.n_genes * m_reg
         return loss, {
             "loss": loss.item(),
             "reconstruction": reconstruction.item(),
@@ -317,9 +361,27 @@ def fit(
     generator = torch.Generator().manual_seed(seed)
     noise_generator = torch.Generator(device=device).manual_seed(seed)
 
-    permutation = torch.randperm(data.n_cells, generator=generator).to(device)
-    n_train = data.n_cells if train_size == 1 else max(1, int(data.n_cells * train_size))
-    train_idx, val_idx = permutation[:n_train], permutation[n_train:]
+    if train_size == 1:
+        train_idx = torch.randperm(data.n_cells, generator=generator).to(device)
+        val_idx = torch.empty(0, dtype=torch.long, device=device)
+    elif module.n_batches > 0 and data.batch is not None:
+        # Stratify train/val by batch so no batch lands 100% in val_idx (which would let
+        # zero-mean batch_bias centering drive Adam updates on an unobserved batch row).
+        b_cpu = data.batch.detach().cpu()
+        train_parts, val_parts = [], []
+        for b_val in torch.unique(b_cpu, sorted=True):
+            members = torch.nonzero(b_cpu == b_val, as_tuple=False).ravel()
+            perm_b = members[torch.randperm(len(members), generator=generator)]
+            n_b = len(perm_b)
+            n_tr_b = n_b if n_b == 1 else max(1, min(n_b - 1, int(round(n_b * train_size))))
+            train_parts.append(perm_b[:n_tr_b])
+            val_parts.append(perm_b[n_tr_b:])
+        train_idx = torch.cat(train_parts).to(device)
+        val_idx = torch.cat(val_parts).to(device)
+    else:
+        permutation = torch.randperm(data.n_cells, generator=generator).to(device)
+        n_train = max(1, int(data.n_cells * train_size))
+        train_idx, val_idx = permutation[:n_train], permutation[n_train:]
 
     history: list[dict] = []
     if epochs_vae > 0:
