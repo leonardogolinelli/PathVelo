@@ -969,9 +969,11 @@ def preprocess(
 
         normalized = False
         logged = False
+        target_sum: float | None = None
         if input_scale in ("raw_counts", "non_integer_counts"):
             assert total_size is not None
-            factors = np.median(total_size) / np.where(total_size > 0, total_size, 1.0)
+            target_sum = float(np.median(total_size))
+            factors = target_sum / np.where(total_size > 0, total_size, 1.0)
             adata.X = _scale_rows(adata.X, factors)
             adata.uns.pop("log1p", None)
             sc.pp.log1p(adata)
@@ -1055,6 +1057,7 @@ def preprocess(
             "input_scale": input_scale,
             "normalized": normalized,
             "logged": logged,
+            "target_sum": target_sum,
             "raw_looks_valid": bool(chk["looks_raw"]),
         }
         return adata

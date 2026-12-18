@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import warnings
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 import torch
+import torch.nn.functional as F
 from anndata import AnnData
 
 from . import pp, training
@@ -79,6 +81,114 @@ def _resolve_scale_genes(scale_genes: bool | str | None, mode: str) -> bool | st
         if val == "rms":
             return "rms"
     raise ValueError("scale_genes must be a bool, 'gene', 'rms', 'none', or None.")
+
+
+def _prepare_query_matrix(
+    adata: AnnData,
+    *,
+    var_names: Sequence[str],
+    obs_mask: np.ndarray,
+    neutral_baseline: np.ndarray,
+    layer: str | None = None,
+    ref_target_sum: float | None = None,
+    normalize: bool | None = None,
+    log_transform: bool | None = None,
+) -> tuple[np.ndarray, bool, bool]:
+    """Normalize (if raw counts) and align ``adata`` to reference ``var_names``."""
+    if layer is None:
+        if adata.X is None:
+            raise ValueError("query_adata.X is None; pass layer=... or populate X.")
+        src = adata.X
+    else:
+        if layer not in adata.layers:
+            raise KeyError(f"query_adata.layers[{layer!r}] not found.")
+        src = adata.layers[layer]
+
+    # Classify input scale on ALL measured query genes BEFORE aligning to ref var_names.
+    if normalize is None and log_transform is None:
+        scale_kind, _ = pp._classify_expression_scale(src, adata.uns, from_x=(layer is None))
+        do_norm = scale_kind in ("raw_counts", "non_integer_counts")
+        do_log = scale_kind in ("raw_counts", "non_integer_counts", "normalized_linear")
+    else:
+        do_norm = bool(normalize) if normalize is not None else False
+        do_log = do_norm if log_transform is None else bool(log_transform)
+
+    if adata.var_names.has_duplicates:
+        raise ValueError(
+            "query_adata.var_names contains duplicate gene names; call "
+            "query_adata.var_names_make_unique() before map_query()."
+        )
+    q_map = {str(g): i for i, g in enumerate(adata.var_names)}
+    obs_pos = np.flatnonzero(obs_mask)
+    missing_req = [var_names[j] for j in obs_pos if var_names[j] not in q_map]
+    if missing_req:
+        raise ValueError(
+            f"Query AnnData is missing {len(missing_req)} genes expected by the mapped model "
+            f"(e.g. {missing_req[:5]!r})."
+        )
+    src_cols = [q_map[var_names[j]] for j in obs_pos]
+
+    if do_norm:
+        target_sum = 1e4 if ref_target_sum is None else float(ref_target_sum)
+        tot = np.asarray(src.sum(axis=1)).ravel().astype(np.float64)
+        factors = (target_sum / np.where(tot > 0, tot, 1.0)).astype(np.float32)
+        if sp.issparse(src):
+            sub = sp.csr_matrix(src, dtype=np.float32)[:, src_cols].toarray()
+        else:
+            sub = np.asarray(src, dtype=np.float32)[:, src_cols].copy()
+        sub *= factors[:, None]
+        if do_log:
+            if (sub < 0).any():
+                raise ValueError("Cannot apply log1p to negative query expression values.")
+            np.log1p(sub, out=sub)
+    else:
+        if sp.issparse(src):
+            sub = sp.csr_matrix(src, dtype=np.float32)[:, src_cols].toarray()
+        else:
+            sub = np.asarray(src, dtype=np.float32)[:, src_cols].copy()
+        if do_log:
+            if (sub < 0).any():
+                raise ValueError("Cannot apply log1p to negative query expression values.")
+            np.log1p(sub, out=sub)
+
+    if not np.isfinite(sub).all():
+        raise ValueError("Aligned query expression matrix contains NaN or infinite values.")
+
+    aligned = np.empty((adata.n_obs, len(var_names)), dtype=np.float32)
+    if len(obs_pos) < len(var_names):
+        aligned[:, ~obs_mask] = neutral_baseline[~obs_mask][None, :]
+    aligned[:, obs_pos] = sub
+    return aligned, do_norm, do_log
+
+
+def _subtract_batch_offset(
+    blk: np.ndarray,
+    idx: slice | np.ndarray,
+    delta_ref: np.ndarray | None,
+    rb_codes: np.ndarray | None,
+    delta_q: np.ndarray | None,
+    qb_codes: np.ndarray | None,
+) -> np.ndarray:
+    """Subtract reference and/or query per-batch gene offsets for a cell slice."""
+    if delta_ref is not None and rb_codes is not None:
+        rb = rb_codes[idx]
+        if bool((rb >= 0).all()):
+            blk = blk - delta_ref[rb]
+        else:
+            seen = rb >= 0
+            if bool(np.any(seen)):
+                blk = blk.copy()
+                blk[seen] -= delta_ref[rb[seen]]
+    if delta_q is not None and qb_codes is not None:
+        qb = qb_codes[idx]
+        if bool((qb >= 0).all()):
+            blk = blk - delta_q[qb]
+        else:
+            unseen = qb >= 0
+            if bool(np.any(unseen)):
+                blk = blk.copy()
+                blk[unseen] -= delta_q[qb[unseen]]
+    return blk
 
 
 def steady_state_rates(
@@ -767,6 +877,23 @@ class PathVelo:
         self._mask_hash: str = _mask_sha256(mask)
         self._is_fitted: bool = False
         self._velocity_fitted: bool = False
+        self._is_mapped_query: bool = False
+        self._is_reference_only: bool = False
+        self.query_batch_categories: list[str] | None = None
+        self._query_batch_key: str | None = None
+        self._query_layer: str | None = None
+        self._query_obs_mask: np.ndarray | None = None
+        self._query_neutral_baseline: np.ndarray | None = None
+        self._query_reuse_ref_batches: bool = False
+        self._query_do_norm: bool = False
+        self._query_do_log: bool = False
+        self._ref_target_sum: float | None = (
+            float(pre_meta["target_sum"])
+            if isinstance(pre_meta, dict) and pre_meta.get("target_sum") is not None
+            else None
+        )
+        self._last_kl_weight: float = 1.0
+        self.license_metadata: dict[str, object] | None = None
         self._init_fp: str = self._weights_fingerprint()
         self._init_rate_fp: str = self._rate_weights_fingerprint()
 
@@ -880,6 +1007,16 @@ class PathVelo:
         One row per epoch with the training (and validation) losses. The
         history of all calls is kept in :attr:`history`.
         """
+        if self._is_mapped_query:
+            raise RuntimeError(
+                "Cannot call fit() on a mapped query model; refit the reference model or "
+                "call ref.map_query(..., epochs=...) with more epochs."
+            )
+        if self._is_reference_only:
+            raise RuntimeError(
+                "Cannot call fit() on a reference-only checkpoint loaded without AnnData; "
+                "call ref.map_query(query_adata) or PathVelo.load(path, adata)."
+            )
         if epochs_velocity is None:
             epochs_velocity = 0 if self.module.mode == "expression" else 150
         if self.module.mode == "expression" and epochs_velocity > 0:
@@ -989,11 +1126,304 @@ class PathVelo:
             verbose=verbose,
         )
         self.history = pd.concat([self.history, history], ignore_index=True)
+        if epochs_vae > 0:
+            self._last_kl_weight = float(kl_weight)
         if epochs_vae > 0 or epochs_velocity > 0:
             self._is_fitted = True
         if epochs_velocity > 0:
             self._velocity_fitted = True
         return history
+
+    def map_query(
+        self,
+        query_adata: AnnData,
+        *,
+        batch_key: str | None = None,
+        layer: str | None = None,
+        epochs: int = 100,
+        ridge_in_subspace: float = 0.5,
+        lr: float = 1e-2,
+        batch_size: int = 256,
+        kl_weight: float | None = None,
+        reuse_reference_batches: bool = False,
+        min_gene_overlap: float = 0.5,
+        normalize: bool | None = None,
+        prior_cells: float = 10.0,
+        seed: int = 0,
+        verbose: bool = False,
+    ) -> PathVelo:
+        """Map an unseen query AnnData onto this frozen ``mode='expression'`` reference.
+
+        Freezes 100% of reference weights (masked pathway decoder ``W``, intercept,
+        centered reference batch offsets, MoG prior, gene scale, depth stats, and
+        encoder trunk) and fits lightweight per-query-batch adapters: a gene-level
+        offset ``delta_q`` warm-started closed-form in the orthogonal complement of
+        ``diag(obs_mask) @ W`` and a layer-0 encoder offset ``u_q`` added pre-LayerNorm.
+        Does not mutate the reference model.
+
+        Parameters
+        ----------
+        query_adata
+            Unsubsetted raw-count or matching ``log1p`` query ``AnnData``.
+        batch_key
+            Optional ``query_adata.obs`` column identifying query batches/donors.
+            When ``None`` (default), all query cells share one unseen batch adapter.
+        layer
+            Optional ``query_adata.layers`` key (default ``None`` reads ``query_adata.X``).
+        epochs
+            Adapter fine-tuning epochs (default ``100``). Set ``epochs=0`` for instant
+            closed-form orthogonal zero-shot mapping.
+        ridge_in_subspace
+            L2 ridge anchor on the pathway-subspace projection ``||Q^T delta_q||^2 / G_obs``
+            (default ``0.5``). Prevents composition-skewed or perturbed queries from
+            absorbing biological pathway shifts into ``delta_q`` while leaving orthogonal
+            platform offsets unpenalized. Pass ``float('inf')`` to restrict ``delta_q``
+            strictly to ``col(diag(obs_mask) W)^perp``.
+        lr
+            Adam learning rate for encoder adapters (decoder offsets use ``2 * lr``).
+        batch_size
+            Mini-batch size for adapter optimization.
+        kl_weight
+            KL weight in the masked ELBO (defaults to the reference's fitted ``kl_weight``).
+        reuse_reference_batches
+            If ``False`` (default), every query batch gets its own unseen adapter even if
+            a batch string collides with a reference batch name (e.g., ``'10X'`` or ``'0'``).
+            Set ``True`` only when intentionally passing cells from the original reference
+            cohorts.
+        min_gene_overlap
+            Minimum fraction of reference genes required in ``query_adata.var_names``
+            (default ``0.5``).
+        normalize
+            ``None`` (default) auto-detects raw counts on full ``query_adata`` before gene
+            alignment and normalizes to the reference's ``target_sum`` + ``log1p``. Pass
+            ``True`` or ``False`` to force or skip normalization + ``log1p``.
+        prior_cells
+            Empirical-Bayes shrinkage pseudo-count on the epoch-0 orthogonal warm-start
+            (``n_b / (n_b + prior_cells)``, default ``10.0``).
+        seed
+            Random seed for adapter training.
+        verbose
+            Print adapter training progress every 25 epochs.
+        """
+        self._check_fitted()
+        if self.module.mode != "expression":
+            raise RuntimeError("map_query() requires a model fitted in mode='expression'.")
+        if self._is_mapped_query:
+            raise RuntimeError(
+                "map_query() must be called on a reference model, not a mapped query model."
+            )
+        if query_adata.n_obs == 0:
+            raise ValueError("query_adata contains 0 cells.")
+        if epochs < 0:
+            raise ValueError("epochs must be non-negative.")
+        if ridge_in_subspace < 0:
+            raise ValueError("ridge_in_subspace must be non-negative.")
+        if not 0 < min_gene_overlap <= 1:
+            raise ValueError("min_gene_overlap must be in (0, 1].")
+        if layer is not None and layer not in query_adata.layers:
+            raise KeyError(f"query_adata.layers[{layer!r}] not found.")
+        if batch_key is not None:
+            if batch_key not in query_adata.obs:
+                raise KeyError(f"query_adata.obs[{batch_key!r}] not found.")
+            if query_adata.obs[batch_key].isna().any():
+                raise ValueError(
+                    f"query_adata.obs[{batch_key!r}] contains missing (NaN) batch labels."
+                )
+        if query_adata.var_names.has_duplicates:
+            raise ValueError(
+                "query_adata.var_names contains duplicate gene names; call "
+                "query_adata.var_names_make_unique() before map_query()."
+            )
+        if isinstance(query_adata.uns.get("pathvelo_preprocess"), dict):
+            warnings.warn(
+                "query_adata appears already preprocessed by pathvelo.pp.preprocess(); pass "
+                "unsubsetted raw counts (or matching full log1p expression) directly to "
+                "map_query() so local HVG selection does not drop measured reference genes.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+        q_var_set = {str(g) for g in query_adata.var_names}
+        obs_mask = np.array([g in q_var_set for g in self.var_names], dtype=bool)
+        g_obs = int(obs_mask.sum())
+        g_ref = len(self.var_names)
+        overlap = g_obs / max(g_ref, 1)
+        if overlap < min_gene_overlap or g_obs == 0:
+            raise ValueError(
+                f"query_adata matches only {g_obs}/{g_ref} ({overlap:.1%}) reference genes, "
+                f"below min_gene_overlap={min_gene_overlap:.1%}."
+            )
+        if g_obs < g_ref:
+            warnings.warn(
+                f"query_adata matches {g_obs}/{g_ref} ({overlap:.1%}) reference genes; "
+                f"{g_ref - g_obs} missing genes are filled with the neutral reference baseline "
+                "for encoding and masked out of adapter MSE, diagnostics, and residual discovery.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+        # Resolve query batch categories (default: all query batches are unseen adapters).
+        if batch_key is None:
+            q_categories = ["_query_0"]
+            qb_codes = np.zeros(query_adata.n_obs, dtype=np.int64)
+            rb_codes: np.ndarray | None = None
+        else:
+            q_labels = query_adata.obs[batch_key].astype(str).to_numpy()
+            if reuse_reference_batches and self.batch_categories is not None:
+                seen_map = {b: i for i, b in enumerate(self.batch_categories)}
+                q_categories = sorted(set(q_labels) - set(seen_map))
+                unseen_map = {b: i for i, b in enumerate(q_categories)}
+                qb_codes = np.array(
+                    [-1 if b in seen_map else unseen_map[b] for b in q_labels], dtype=np.int64
+                )
+                rb_codes = np.array(
+                    [seen_map[b] if b in seen_map else -1 for b in q_labels], dtype=np.int64
+                )
+            else:
+                q_categories = sorted(set(q_labels))
+                unseen_map = {b: i for i, b in enumerate(q_categories)}
+                qb_codes = np.array([unseen_map[b] for b in q_labels], dtype=np.int64)
+                rb_codes = None
+
+        # Compute unconditional neutral reference baseline b_ref + W E_{p_ref}[z] & basis Q.
+        with torch.no_grad():
+            w_ref = self.module.decoder.weight.detach()
+            b_ref = self.module.decoder.linear.bias.detach()
+            if self.module.prior_means is not None and self.module.prior_logits is not None:
+                pi_ref = torch.softmax(self.module.prior_logits.detach(), dim=0)
+                z_bar = (pi_ref.unsqueeze(-1) * self.module.prior_means.detach()).sum(dim=0)
+                base_sc = b_ref + F.linear(z_bar, w_ref)
+            else:
+                base_sc = b_ref
+            neutral_baseline = (base_sc * self.module.gene_scale).cpu().numpy().astype(np.float32)
+
+            obs_f_cpu = torch.from_numpy(obs_mask.astype(np.float32))
+            w_obs_cpu = w_ref.detach().cpu() * obs_f_cpu.unsqueeze(-1)
+            u_q, s_q, _ = torch.linalg.svd(w_obs_cpu, full_matrices=False)
+            tol = 1e-5 * max(float(s_q[0].item()), 1.0) if len(s_q) else 0.0
+            q_basis_cpu = u_q[:, s_q > tol].contiguous()
+
+        aligned_s, do_norm, do_log = _prepare_query_matrix(
+            query_adata,
+            var_names=self.var_names,
+            obs_mask=obs_mask,
+            neutral_baseline=neutral_baseline,
+            layer=layer,
+            ref_target_sum=self._ref_target_sum,
+            normalize=normalize,
+        )
+
+        # Build an isolated child PathVelo instance with frozen reference weights + query adapters.
+        strict_orth = math.isinf(float(ridge_in_subspace))
+        n_qb = len(q_categories)
+        ref_state = {k: v.detach().cpu().clone() for k, v in self.module.state_dict().items()}
+        mask_t = ref_state["decoder.mask"].clone()
+        signs_t = ref_state["decoder.signs"].clone()
+        depth_stats_tuple: tuple[float, float, float, float, float] = (0.35, 1.0, 1.0, 0.0, 1.0)
+        if "depth_stats" in ref_state:
+            ds_vals = [float(v) for v in ref_state["depth_stats"].tolist()]
+            depth_stats_tuple = (ds_vals[0], ds_vals[1], ds_vals[2], ds_vals[3], ds_vals[4])
+
+        q_module = PathVeloModule(
+            mask_t,
+            n_hidden=int(self._hparams["n_hidden"]),
+            n_layers=int(self._hparams["n_layers"]),
+            dropout=float(self._hparams["dropout"]),
+            n_clusters=len(self.cluster_categories or ()),
+            cluster_embedding_dim=int(self._hparams["cluster_embedding_dim"]),
+            n_batches=self.module.n_batches,
+            n_prior_components=int(self._hparams["n_prior_components"]),
+            depth_conditioning=self.module.depth_conditioning,
+            depth_stats=depth_stats_tuple,
+            n_query_batches=n_qb,
+            query_obs_mask=obs_f_cpu if (n_qb > 0 or g_obs < g_ref) else None,
+            query_orth_basis=q_basis_cpu if (n_qb > 0 and strict_orth) else None,
+            decoder_signs=signs_t,
+            gene_scale=ref_state["gene_scale"].clone(),
+            u_scale=ref_state["u_scale"].clone(),
+            s_scale=ref_state["s_scale"].clone(),
+            program_projection=str(self._hparams["program_projection"]),
+            projection_ridge=float(self._hparams["projection_ridge"]),
+            degradation=str(self._hparams["degradation"]),
+            mode="expression",
+            time_scale=float(ref_state["time_scale"].item()),
+        ).to(self.device)
+        missing_keys, unexpected_keys = q_module.load_state_dict(ref_state, strict=False)
+        allowed_missing = {
+            "query_bias",
+            "query_enc_bias",
+            "query_obs_mask",
+            "query_orth_basis",
+        }
+        if unexpected_keys or not set(missing_keys).issubset(allowed_missing):
+            raise RuntimeError(
+                f"Unexpected state_dict mismatch during map_query: "
+                f"missing={missing_keys}, unexpected={unexpected_keys}"
+            )
+
+        eff_kl = self._last_kl_weight if kl_weight is None else float(kl_weight)
+        history = pd.DataFrame()
+        if n_qb > 0:
+            s_t = torch.from_numpy(aligned_s).to(self.device)
+            qb_t = torch.from_numpy(qb_codes).to(self.device)
+            rb_t = None if rb_codes is None else torch.from_numpy(rb_codes).to(self.device)
+            history = training.train_query_adapters(
+                q_module,
+                s_t,
+                qb_t,
+                ref_batch=rb_t,
+                obs_mask=obs_f_cpu.to(self.device),
+                q_basis=q_basis_cpu.to(self.device),
+                epochs=int(epochs),
+                batch_size=int(batch_size),
+                lr=float(lr),
+                kl_weight=eff_kl,
+                ridge_in_subspace=float(ridge_in_subspace),
+                prior_cells=float(prior_cells),
+                seed=int(seed),
+                verbose=verbose,
+            )
+        else:
+            q_module.eval()
+            for p in q_module.parameters():
+                p.requires_grad_(False)
+
+        q_model = object.__new__(type(self))
+        q_model.adata = query_adata
+        q_model.device = self.device
+        q_model.var_names = list(self.var_names)
+        q_model.program_names = list(self.program_names)
+        q_model.cluster_categories = (
+            None if self.cluster_categories is None else list(self.cluster_categories)
+        )
+        q_model.batch_categories = (
+            None if self.batch_categories is None else list(self.batch_categories)
+        )
+        q_model._hparams = dict(self._hparams)
+        q_model.module = q_module
+        q_model.history = history
+        q_model.residual_ = None
+        q_model._mask_hash = self._mask_hash
+        q_model._is_fitted = True
+        q_model._velocity_fitted = False
+        q_model._is_mapped_query = True
+        q_model._is_reference_only = False
+        q_model.query_batch_categories = list(q_categories)
+        q_model._query_batch_key = batch_key
+        q_model._query_layer = layer
+        q_model._query_obs_mask = obs_mask.copy()
+        q_model._query_neutral_baseline = neutral_baseline.copy()
+        q_model._query_reuse_ref_batches = bool(reuse_reference_batches)
+        q_model._query_do_norm = bool(do_norm)
+        q_model._query_do_log = bool(do_log)
+        q_model._ref_target_sum = self._ref_target_sum
+        q_model._last_kl_weight = eff_kl
+        q_model.license_metadata = (
+            None if self.license_metadata is None else dict(self.license_metadata)
+        )
+        q_model._init_fp = q_model._weights_fingerprint()
+        q_model._init_rate_fp = q_model._rate_weights_fingerprint()
+        return q_model
 
     # ------------------------------------------------------------ inference
 
@@ -1037,16 +1467,26 @@ class PathVelo:
             degradation rates per gene.
         """
         self._check_fitted()
+        if adata is None and self._is_reference_only:
+            raise RuntimeError(
+                "Reference-only checkpoint was loaded without AnnData; pass adata=... to "
+                "get_outputs() or call map_query(query_adata)."
+            )
         generator = torch.Generator(device=self.device).manual_seed(seed)
         chunks: dict[str, list[torch.Tensor]] = {}
-        for u, s, cluster, batch in self._batches(adata, batch_size=batch_size):
-            mean, logvar = self.module.encode(u, s, batch=batch)
+        for u, s, cluster, batch, q_batch in self._batches(adata, batch_size=batch_size):
+            mean, logvar = self.module.encode(u, s, batch=batch, query_batch=q_batch)
             if n_samples == 0:
-                out = self._decode(u, s, mean, cluster, batch=batch)
+                out = self._decode(u, s, mean, cluster, batch=batch, query_batch=q_batch)
             else:
                 draws = [
                     self._decode(
-                        u, s, self.module.sample(mean, logvar, generator), cluster, batch=batch
+                        u,
+                        s,
+                        self.module.sample(mean, logvar, generator),
+                        cluster,
+                        batch=batch,
+                        query_batch=q_batch,
                     )
                     for _ in range(n_samples)
                 ]
@@ -1068,9 +1508,17 @@ class PathVelo:
         ``n_samples`` and ``seed`` have the same meaning as in :meth:`get_outputs`.
         """
         self._check_fitted()
+        if adata is None and self._is_reference_only:
+            raise RuntimeError(
+                "Reference-only checkpoint was loaded without AnnData; pass adata=... or "
+                "call map_query(query_adata)."
+            )
         adata = self.adata if adata is None else adata
         out = self.get_outputs(adata, n_samples=n_samples, seed=seed)
         adata.obsm["X_pathvelo"] = out["latent"]
+        p_key = str(self._hparams.get("program_names_key", "terms"))
+        if p_key not in adata.uns:
+            adata.uns[p_key] = list(self.program_names)
         if self._has_velocity:
             for key in ("velocity", "velocity_u", "alpha", "beta", "gamma"):
                 adata.layers[key] = out[key]
@@ -1102,6 +1550,11 @@ class PathVelo:
         each gene).
         """
         self._check_fitted()
+        if adata is None and self._is_reference_only:
+            raise RuntimeError(
+                "Reference-only checkpoint was loaded without AnnData; pass adata=... or "
+                "call map_query(query_adata)."
+            )
         adata = self.adata if adata is None else adata
         out = self.get_outputs(adata, n_samples=n_samples, seed=seed)
         prog_layers: dict[str, np.ndarray] = {}
@@ -1229,6 +1682,11 @@ class PathVelo:
         ``velocity_coherence``, ``n_residual`` and ``sigma_null``.
         """
         self._check_fitted()
+        if self._is_reference_only:
+            raise RuntimeError(
+                "Cannot call fit_residual_programs() on a reference-only checkpoint loaded "
+                "without AnnData; call map_query(query_adata) or PathVelo.load(path, adata)."
+            )
         if isinstance(n_residual, str):
             if n_residual != "auto":
                 raise ValueError("n_residual must be a non-negative integer or 'auto'.")
@@ -1286,11 +1744,38 @@ class PathVelo:
             del out
 
         u, s, _ = self._arrays(self.adata)
-        b_codes = self._batch_codes(self.adata)
-        delta_t = self.module.centered_batch_bias()
-        delta = None if delta_t is None else delta_t.detach().cpu().numpy().astype(np.float32)
+        rb_codes = self._batch_codes(self.adata)
+        qb_codes = self._query_batch_codes(self.adata)
+        delta_ref_t = self.module.centered_batch_bias()
+        delta_ref = (
+            None if delta_ref_t is None else delta_ref_t.detach().cpu().numpy().astype(np.float32)
+        )
+        delta_q_t = self.module.effective_query_bias()
+        delta_q = None if delta_q_t is None else delta_q_t.detach().cpu().numpy().astype(np.float32)
         gscale = self.gene_scale.astype(np.float32)
-        n_cells, n_genes = s.shape
+        w_ann = self.module.decoder.weight.detach().cpu().numpy().astype(np.float32)
+        b_ann = self.module.decoder.linear.bias.detach().cpu().numpy().astype(np.float32)
+        n_cells, n_genes_full = s.shape
+
+        # On mapped queries with missing reference genes, run residual discovery strictly on
+        # observed genes so imputed neutral fills never inject fake variance, then scatter
+        # loadings back to (G_ref, r) with exact zeros on missing genes (W_ann^T W_res = 0).
+        obs_idx: np.ndarray | None = None
+        if (
+            self._is_mapped_query
+            and self._query_obs_mask is not None
+            and not bool(self._query_obs_mask.all())
+        ):
+            obs_idx = np.flatnonzero(self._query_obs_mask)
+            s = s[:, obs_idx]
+            gscale = gscale[obs_idx]
+            w_ann = w_ann[obs_idx]
+            b_ann = b_ann[obs_idx]
+            if delta_ref is not None:
+                delta_ref = delta_ref[:, obs_idx]
+            if delta_q is not None:
+                delta_q = delta_q[:, obs_idx]
+        n_genes = s.shape[1]
         chunk = 16384
 
         # Build (batch-adjusted) scaled expression in a single working buffer and record variance.
@@ -1305,8 +1790,9 @@ class PathVelo:
                 else (u[start:stop] + s[start:stop])
             )
             blk = blk / gscale[None, :]
-            if delta is not None and b_codes is not None:
-                blk = blk - delta[b_codes[start:stop]]
+            blk = _subtract_batch_offset(
+                blk, slice(start, stop), delta_ref, rb_codes, delta_q, qb_codes
+            )
             buf[start:stop] = blk
             b64 = blk.astype(np.float64)
             x_sum += b64.sum(axis=0)
@@ -1315,9 +1801,6 @@ class PathVelo:
         x_var_raw = np.maximum(x_sq / float(n_cells) - x_mean**2, 0.0)
         x_var = np.maximum(x_var_raw, 1e-12)
         tot_x_ss = max(float(x_var_raw.mean()), 1e-12)
-
-        w_ann = self.module.decoder.weight.detach().cpu().numpy().astype(np.float32)
-        b_ann = self.module.decoder.linear.bias.detach().cpu().numpy().astype(np.float32)
 
         # Orthonormal basis Q for col(W_ann) via SVD
         u_q, s_q, _ = np.linalg.svd(w_ann, full_matrices=False)
@@ -1450,7 +1933,7 @@ class PathVelo:
 
         if r == 0:
             empty_z = np.zeros((n_cells, 0), dtype=np.float32)
-            empty_w = np.zeros((n_genes, 0), dtype=np.float32)
+            empty_w = np.zeros((n_genes_full, 0), dtype=np.float32)
             result: dict[str, object] = {
                 "names": [],
                 "latent": empty_z,
@@ -1594,8 +2077,9 @@ class PathVelo:
                 else (u[start:stop] + s[start:stop])
             )
             x_sc = blk / gscale[None, :]
-            if delta is not None and b_codes is not None:
-                x_sc = x_sc - delta[b_codes[start:stop]]
+            x_sc = _subtract_batch_offset(
+                x_sc, slice(start, stop), delta_ref, rb_codes, delta_q, qb_codes
+            )
             err = x_sc - b_ann[None, :] - z_ann[start:stop] @ w_ann.T - z_res[start:stop] @ w_res.T
             mse_after += (err.astype(np.float64) ** 2).sum(axis=0)
         mse_after /= float(n_cells)
@@ -1613,8 +2097,9 @@ class PathVelo:
                 if self.module.mode in ("labeling", "expression")
                 else (u[val_idx] + s[val_idx])
             ) / gscale[None, :]
-            if delta is not None and b_codes is not None:
-                blk_val = blk_val - delta[b_codes[val_idx]]
+            blk_val = _subtract_batch_offset(
+                blk_val, val_idx, delta_ref, rb_codes, delta_q, qb_codes
+            )
             xv_val = np.maximum(blk_val.astype(np.float64).var(axis=0), 1e-12)
             r_val_full = blk_val - b_ann[None, :] - z_ann[val_idx] @ w_ann.T
             r2_val_before = float(
@@ -1634,6 +2119,10 @@ class PathVelo:
             r2_val_after = float(np.median(1.0 - mse_val_after / xv_val))
 
         max_orth_err = float(np.max(np.abs(w_ann.T @ w_res))) if w_ann.size > 0 else 0.0
+        if obs_idx is not None:
+            w_res_full = np.zeros((n_genes_full, r), dtype=np.float32)
+            w_res_full[obs_idx] = w_res
+            w_res = w_res_full
 
         # Per-factor spatial velocity coherence on kNN graph (kinetic modes only)
         vel_coh: np.ndarray | None = None
@@ -1679,7 +2168,15 @@ class PathVelo:
             v_res = np.asarray(result["velocity_gp"], dtype=np.float32)
             self.adata.obsm["velocity_gp_residual"] = v_res
             self.adata.obsm["velocity_gp_full"] = np.concatenate([v_ann, v_res], axis=1)
-        self.adata.varm["residual_loadings"] = w_res
+        if list(self.adata.var_names) == self.var_names:
+            self.adata.varm["residual_loadings"] = w_res
+        else:
+            q_map = {str(g): i for i, g in enumerate(self.adata.var_names)}
+            w_adata = np.zeros((self.adata.n_vars, w_res.shape[1]), dtype=np.float32)
+            for j, g in enumerate(self.var_names):
+                if (pos := q_map.get(g)) is not None:
+                    w_adata[pos] = w_res[j]
+            self.adata.varm["residual_loadings"] = w_adata
         vel_coh = result.get("velocity_coherence")
         self.adata.uns["residual_programs"] = {
             "names": list(result["names"]),
@@ -1970,12 +2467,17 @@ class PathVelo:
         generator = torch.Generator(device=self.device).manual_seed(seed)
 
         cosines = []
-        for u, s, cluster, batch in self._batches(batch_size=batch_size):
-            mean, logvar = self.module.encode(u, s, batch=batch)
+        for u, s, cluster, batch, q_batch in self._batches(batch_size=batch_size):
+            mean, logvar = self.module.encode(u, s, batch=batch, query_batch=q_batch)
             samples = torch.stack(
                 [
                     self._decode(
-                        u, s, self.module.sample(mean, logvar, generator), cluster, batch=batch
+                        u,
+                        s,
+                        self.module.sample(mean, logvar, generator),
+                        cluster,
+                        batch=batch,
+                        query_batch=q_batch,
                     )[output]
                     for _ in range(n_samples)
                 ]
@@ -2014,6 +2516,11 @@ class PathVelo:
         from . import metrics
 
         self._check_fitted()
+        if self._is_reference_only:
+            raise RuntimeError(
+                "Cannot call diagnostics() on a reference-only checkpoint loaded without "
+                "AnnData; call map_query(query_adata) or PathVelo.load(path, adata)."
+            )
         if transitions is not None and not self._has_velocity:
             raise ValueError(
                 "transitions requires a kinetic model ('splicing' or 'labeling') with fitted "
@@ -2026,8 +2533,18 @@ class PathVelo:
         out = self.get_outputs()
         u, s, _ = self._arrays(self.adata)
         total = u + s if self.module.mode == "splicing" else s
-        mse = ((out["reconstruction"] - total) ** 2).mean(0)
-        r2 = 1 - mse / np.maximum(total.var(0), 1e-12)
+        obs_idx: np.ndarray | None = None
+        if self._is_mapped_query and self._query_obs_mask is not None:
+            obs_idx = np.flatnonzero(self._query_obs_mask)
+            rec_eval = out["reconstruction"][:, obs_idx]
+            tot_eval = total[:, obs_idx]
+            gscale_eval = self.gene_scale[obs_idx]
+        else:
+            rec_eval = out["reconstruction"]
+            tot_eval = total
+            gscale_eval = self.gene_scale
+        mse = ((rec_eval - tot_eval) ** 2).mean(0)
+        r2 = 1 - mse / np.maximum(tot_eval.var(0), 1e-12)
         report: dict[str, float] = {
             "n_cells": self.adata.n_obs,
             "n_genes": self.module.n_genes,
@@ -2036,12 +2553,41 @@ class PathVelo:
             "median_gene_r2": float(np.median(r2)),
             "genes_r2_above_0.5": float((r2 > 0.5).mean()),
         }
-        if self.module.n_batches > 0:
-            b_codes = self._batch_codes(self.adata)
-            delta_t = self.module.centered_batch_bias()
-            if b_codes is not None and delta_t is not None:
-                d_np = delta_t.detach().cpu().numpy().astype(np.float32) * self.gene_scale[None, :]
-                tot_adj = total - d_np[b_codes]
+        if obs_idx is not None:
+            report["n_observed_genes"] = int(len(obs_idx))
+        if self.module.n_batches > 0 or self.module.n_query_batches > 0:
+            rb_codes = self._batch_codes(self.adata)
+            qb_codes = self._query_batch_codes(self.adata)
+            delta_ref_t = self.module.centered_batch_bias()
+            delta_q_t = self.module.effective_query_bias()
+            d_ref = (
+                None
+                if delta_ref_t is None
+                else (
+                    delta_ref_t.detach()
+                    .cpu()
+                    .numpy()
+                    .astype(np.float32)[:, obs_idx if obs_idx is not None else slice(None)]
+                    * gscale_eval[None, :]
+                )
+            )
+            d_q = (
+                None
+                if delta_q_t is None
+                else (
+                    delta_q_t.detach()
+                    .cpu()
+                    .numpy()
+                    .astype(np.float32)[:, obs_idx if obs_idx is not None else slice(None)]
+                    * gscale_eval[None, :]
+                )
+            )
+            if (d_ref is not None and rb_codes is not None) or (
+                d_q is not None and qb_codes is not None
+            ):
+                tot_adj = _subtract_batch_offset(
+                    tot_eval, slice(None), d_ref, rb_codes, d_q, qb_codes
+                )
                 # (rec - d) - (total - d) == rec - total, so reuse mse without copying rec.
                 r2_wb = 1.0 - mse / np.maximum(tot_adj.var(0), 1e-12)
                 report["median_within_batch_gene_r2"] = float(np.median(r2_wb))
@@ -2138,8 +2684,27 @@ class PathVelo:
 
     # ---------------------------------------------------------- persistence
 
-    def save(self, path: str | Path) -> None:
-        """Save weights and everything needed to rebuild the model to one file."""
+    def save(
+        self,
+        path: str | Path,
+        *,
+        include_residual_latent: bool = True,
+        license_metadata: dict[str, object] | None = None,
+    ) -> None:
+        """Save weights and everything needed to rebuild the model to one file.
+
+        Parameters
+        ----------
+        path
+            Output checkpoint path (``.pt``).
+        include_residual_latent
+            When ``False``, omits cell-level residual arrays (``latent``,
+            ``velocity_gp``) from ``residual_`` to keep reference checkpoints compact
+            (~5 MB) for distribution and :meth:`load_reference`.
+        license_metadata
+            Optional dictionary of dataset / provenance / license metadata stored in
+            the checkpoint (pure Python primitives).
+        """
         self._check_fitted()
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -2148,39 +2713,60 @@ class PathVelo:
         if self.residual_ is not None:
             residual_payload = {}
             for k, v in self.residual_.items():
+                if not include_residual_latent and k in ("latent", "velocity_gp"):
+                    continue
                 if isinstance(v, np.ndarray):
                     residual_payload[k] = torch.from_numpy(v.copy())
                 else:
                     residual_payload[k] = _python_scalar(v)
-        torch.save(
-            {
-                "hparams": hparams,
-                "var_names": list(self.var_names),
-                "program_names": list(self.program_names),
-                "cluster_categories": (
-                    None if self.cluster_categories is None else list(self.cluster_categories)
-                ),
-                "batch_categories": (
-                    None if self.batch_categories is None else list(self.batch_categories)
-                ),
-                "mask_sha256": self._mask_hash,
-                "state_dict": self.module.state_dict(),
-                "history": self.history.to_dict(orient="list"),
-                "residual": residual_payload,
-                "is_fitted": True,
-                "velocity_fitted": bool(self._velocity_fitted),
-            },
-            path,
+        lic_raw = self.license_metadata if license_metadata is None else license_metadata
+        lic_payload = (
+            None
+            if lic_raw is None
+            else {str(k): _python_scalar(v) for k, v in dict(lic_raw).items()}
         )
+        payload: dict[str, object] = {
+            "hparams": hparams,
+            "var_names": list(self.var_names),
+            "program_names": list(self.program_names),
+            "cluster_categories": (
+                None if self.cluster_categories is None else list(self.cluster_categories)
+            ),
+            "batch_categories": (
+                None if self.batch_categories is None else list(self.batch_categories)
+            ),
+            "mask_sha256": self._mask_hash,
+            "state_dict": self.module.state_dict(),
+            "history": self.history.to_dict(orient="list"),
+            "residual": residual_payload,
+            "is_fitted": True,
+            "velocity_fitted": bool(self._velocity_fitted),
+            "ref_target_sum": None if self._ref_target_sum is None else float(self._ref_target_sum),
+            "kl_weight": float(self._last_kl_weight),
+            "license_metadata": lic_payload,
+        }
+        if self._is_mapped_query:
+            assert self._query_obs_mask is not None and self._query_neutral_baseline is not None
+            payload["is_mapped_query"] = True
+            payload["query_meta"] = {
+                "query_batch_categories": list(self.query_batch_categories or ()),
+                "query_batch_key": self._query_batch_key,
+                "query_layer": self._query_layer,
+                "query_obs_mask": torch.from_numpy(self._query_obs_mask.astype(np.bool_)),
+                "query_neutral_baseline": torch.from_numpy(
+                    self._query_neutral_baseline.astype(np.float32)
+                ),
+                "query_reuse_ref_batches": bool(self._query_reuse_ref_batches),
+                "query_do_norm": bool(self._query_do_norm),
+                "query_do_log": bool(self._query_do_log),
+                "query_strict_orth": bool(self.module.query_orth_basis is not None),
+            }
+        torch.save(payload, path)
 
     @classmethod
-    def load(
-        cls, path: str | Path, adata: AnnData, device: str | torch.device | None = None
-    ) -> PathVelo:
-        """Rebuild a saved model around ``adata`` (which must match the saved genes and mask)."""
-        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-        if list(adata.var_names) != checkpoint["var_names"]:
-            raise ValueError("adata.var_names do not match the genes the model was trained on.")
+    def _normalize_checkpoint_hparams(
+        cls, checkpoint: dict[str, object]
+    ) -> tuple[dict[str, object], dict[str, torch.Tensor]]:
         raw_hparams = {k: _python_scalar(v) for k, v in dict(checkpoint["hparams"]).items()}
         state = dict(checkpoint["state_dict"])
 
@@ -2215,6 +2801,219 @@ class PathVelo:
             state["s_scale"] = torch.ones_like(state["gene_scale"])
         if "time_scale" not in state:
             state["time_scale"] = torch.tensor(1.0, dtype=torch.float32)
+        return raw_hparams, state
+
+    @classmethod
+    def load_reference(cls, path: str | Path, device: str | torch.device | None = None) -> PathVelo:
+        """Load a fitted ``mode='expression'`` reference checkpoint without ``ref_adata``.
+
+        Use the returned reference model directly with :meth:`map_query`,
+        :meth:`program_weights`, or :meth:`get_outputs` (passing ``adata=...``).
+        """
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+        if checkpoint.get("is_mapped_query"):
+            raise ValueError(
+                "Checkpoint is a mapped query model; load it with PathVelo.load(path, query_adata)."
+            )
+        raw_hparams, state = cls._normalize_checkpoint_hparams(checkpoint)
+        if raw_hparams.get("mode") != "expression":
+            raise ValueError(
+                "load_reference() only supports mode='expression' checkpoints; pass adata to "
+                "PathVelo.load(path, adata) for kinetic checkpoints."
+            )
+        dev = torch.device(
+            device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
+        )
+        saved_batches_raw = checkpoint.get("batch_categories")
+        saved_batches = None if not saved_batches_raw else [str(b) for b in saved_batches_raw]
+        saved_clusters_raw = checkpoint.get("cluster_categories")
+        saved_clusters = None if not saved_clusters_raw else [str(c) for c in saved_clusters_raw]
+        depth_stats_tuple: tuple[float, float, float, float, float] = (0.35, 1.0, 1.0, 0.0, 1.0)
+        if "depth_stats" in state:
+            ds_vals = [float(v) for v in state["depth_stats"].tolist()]
+            depth_stats_tuple = (ds_vals[0], ds_vals[1], ds_vals[2], ds_vals[3], ds_vals[4])
+
+        module = PathVeloModule(
+            state["decoder.mask"].clone(),
+            n_hidden=int(raw_hparams["n_hidden"]),
+            n_layers=int(raw_hparams["n_layers"]),
+            dropout=float(raw_hparams["dropout"]),
+            n_clusters=len(saved_clusters or ()),
+            cluster_embedding_dim=int(raw_hparams["cluster_embedding_dim"]),
+            n_batches=len(saved_batches or ()),
+            n_prior_components=int(raw_hparams["n_prior_components"]),
+            depth_conditioning=bool(raw_hparams["depth_conditioning"]),
+            depth_stats=depth_stats_tuple,
+            decoder_signs=state["decoder.signs"].clone(),
+            gene_scale=state["gene_scale"].clone(),
+            u_scale=state["u_scale"].clone(),
+            s_scale=state["s_scale"].clone(),
+            program_projection=str(raw_hparams["program_projection"]),
+            projection_ridge=float(raw_hparams["projection_ridge"]),
+            degradation=str(raw_hparams["degradation"]),
+            mode="expression",
+            time_scale=float(state["time_scale"].item()),
+        ).to(dev)
+        module.load_state_dict(state)
+        module.eval()
+
+        model = object.__new__(cls)
+        model.adata = None  # type: ignore[assignment]
+        model.device = dev
+        model.var_names = [str(g) for g in checkpoint["var_names"]]
+        model.program_names = [str(p) for p in checkpoint["program_names"]]
+        model.cluster_categories = saved_clusters
+        model.batch_categories = saved_batches
+        model._hparams = raw_hparams
+        model.module = module
+        model.history = pd.DataFrame(checkpoint["history"])
+        model._mask_hash = str(
+            checkpoint.get("mask_sha256") or _mask_sha256(state["decoder.mask"].cpu().numpy())
+        )
+        model._is_fitted = bool(checkpoint.get("is_fitted", True))
+        model._velocity_fitted = False
+        model._is_mapped_query = False
+        model._is_reference_only = True
+        model.query_batch_categories = None
+        model._query_batch_key = None
+        model._query_layer = None
+        model._query_obs_mask = None
+        model._query_neutral_baseline = None
+        model._query_reuse_ref_batches = False
+        model._query_do_norm = False
+        model._query_do_log = False
+        ref_ts = checkpoint.get("ref_target_sum")
+        model._ref_target_sum = None if ref_ts is None else float(ref_ts)
+        model._last_kl_weight = float(checkpoint.get("kl_weight", 1.0))
+        lic = checkpoint.get("license_metadata")
+        model.license_metadata = None if lic is None else dict(lic)
+        model.residual_ = None
+        if (res_payload := checkpoint.get("residual")) is not None:
+            model.residual_ = {
+                k: (v.cpu().numpy() if isinstance(v, torch.Tensor) else v)
+                for k, v in res_payload.items()
+            }
+        model._init_fp = model._weights_fingerprint()
+        model._init_rate_fp = model._rate_weights_fingerprint()
+        return model
+
+    @classmethod
+    def _load_mapped_query(
+        cls,
+        checkpoint: dict[str, object],
+        adata: AnnData,
+        device: str | torch.device | None = None,
+    ) -> PathVelo:
+        raw_hparams, state = cls._normalize_checkpoint_hparams(checkpoint)
+        qmeta = dict(checkpoint["query_meta"])
+        dev = torch.device(
+            device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
+        )
+        saved_batches_raw = checkpoint.get("batch_categories")
+        saved_batches = None if not saved_batches_raw else [str(b) for b in saved_batches_raw]
+        saved_clusters_raw = checkpoint.get("cluster_categories")
+        saved_clusters = None if not saved_clusters_raw else [str(c) for c in saved_clusters_raw]
+        q_cats = [str(b) for b in qmeta.get("query_batch_categories", ())]
+        obs_mask = qmeta["query_obs_mask"].cpu().numpy().astype(bool)
+        neutral_baseline = qmeta["query_neutral_baseline"].cpu().numpy().astype(np.float32)
+
+        depth_stats_tuple: tuple[float, float, float, float, float] = (0.35, 1.0, 1.0, 0.0, 1.0)
+        if "depth_stats" in state:
+            ds_vals = [float(v) for v in state["depth_stats"].tolist()]
+            depth_stats_tuple = (ds_vals[0], ds_vals[1], ds_vals[2], ds_vals[3], ds_vals[4])
+
+        module = PathVeloModule(
+            state["decoder.mask"].clone(),
+            n_hidden=int(raw_hparams["n_hidden"]),
+            n_layers=int(raw_hparams["n_layers"]),
+            dropout=float(raw_hparams["dropout"]),
+            n_clusters=len(saved_clusters or ()),
+            cluster_embedding_dim=int(raw_hparams["cluster_embedding_dim"]),
+            n_batches=len(saved_batches or ()),
+            n_prior_components=int(raw_hparams["n_prior_components"]),
+            depth_conditioning=bool(raw_hparams["depth_conditioning"]),
+            depth_stats=depth_stats_tuple,
+            n_query_batches=len(q_cats),
+            query_obs_mask=state.get("query_obs_mask"),
+            query_orth_basis=state.get("query_orth_basis"),
+            decoder_signs=state["decoder.signs"].clone(),
+            gene_scale=state["gene_scale"].clone(),
+            u_scale=state["u_scale"].clone(),
+            s_scale=state["s_scale"].clone(),
+            program_projection=str(raw_hparams["program_projection"]),
+            projection_ridge=float(raw_hparams["projection_ridge"]),
+            degradation=str(raw_hparams["degradation"]),
+            mode="expression",
+            time_scale=float(state["time_scale"].item()),
+        ).to(dev)
+        module.load_state_dict(state)
+        module.eval()
+
+        model = object.__new__(cls)
+        model.adata = adata
+        model.device = dev
+        model.var_names = [str(g) for g in checkpoint["var_names"]]
+        model.program_names = [str(p) for p in checkpoint["program_names"]]
+        model.cluster_categories = saved_clusters
+        model.batch_categories = saved_batches
+        model._hparams = raw_hparams
+        model.module = module
+        model.history = pd.DataFrame(checkpoint["history"])
+        model._mask_hash = str(
+            checkpoint.get("mask_sha256") or _mask_sha256(state["decoder.mask"].cpu().numpy())
+        )
+        model._is_fitted = bool(checkpoint.get("is_fitted", True))
+        model._velocity_fitted = False
+        model._is_mapped_query = True
+        model._is_reference_only = False
+        model.query_batch_categories = q_cats
+        model._query_batch_key = qmeta.get("query_batch_key")
+        model._query_layer = qmeta.get("query_layer")
+        model._query_obs_mask = obs_mask
+        model._query_neutral_baseline = neutral_baseline
+        model._query_reuse_ref_batches = bool(qmeta.get("query_reuse_ref_batches", False))
+        model._query_do_norm = bool(qmeta.get("query_do_norm", False))
+        model._query_do_log = bool(qmeta.get("query_do_log", False))
+        ref_ts = checkpoint.get("ref_target_sum")
+        model._ref_target_sum = None if ref_ts is None else float(ref_ts)
+        model._last_kl_weight = float(checkpoint.get("kl_weight", 1.0))
+        lic = checkpoint.get("license_metadata")
+        model.license_metadata = None if lic is None else dict(lic)
+        model.residual_ = None
+        if (res_payload := checkpoint.get("residual")) is not None:
+            model.residual_ = {
+                k: (v.cpu().numpy() if isinstance(v, torch.Tensor) else v)
+                for k, v in res_payload.items()
+            }
+        # Validate genes and batch labels on adata immediately.
+        q_var_set = {str(g) for g in adata.var_names}
+        missing_req = [
+            model.var_names[j]
+            for j in np.flatnonzero(obs_mask)
+            if model.var_names[j] not in q_var_set
+        ]
+        if missing_req:
+            raise ValueError(
+                f"adata is missing {len(missing_req)} observed genes expected by the mapped "
+                f"query checkpoint (e.g. {missing_req[:5]!r})."
+            )
+        model._batch_codes(adata)
+        model._query_batch_codes(adata)
+        model._init_fp = model._weights_fingerprint()
+        model._init_rate_fp = model._rate_weights_fingerprint()
+        return model
+
+    @classmethod
+    def load(
+        cls, path: str | Path, adata: AnnData, device: str | torch.device | None = None
+    ) -> PathVelo:
+        """Rebuild a saved model around ``adata`` (reference or mapped query checkpoint)."""
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+        if checkpoint.get("is_mapped_query"):
+            return cls._load_mapped_query(checkpoint, adata, device=device)
+        if list(adata.var_names) != checkpoint["var_names"]:
+            raise ValueError("adata.var_names do not match the genes the model was trained on.")
+        raw_hparams, state = cls._normalize_checkpoint_hparams(checkpoint)
 
         mask_key = str(raw_hparams.get("mask_key", "mask"))
         if mask_key in adata.varm:
@@ -2265,6 +3064,12 @@ class PathVelo:
             model._velocity_fitted = model.module.mode != "expression" and has_vel_hist
         if not model._velocity_fitted:
             model._init_rate_fp = model._rate_weights_fingerprint()
+        if (ref_ts := checkpoint.get("ref_target_sum")) is not None:
+            model._ref_target_sum = float(ref_ts)
+        if "kl_weight" in checkpoint:
+            model._last_kl_weight = float(checkpoint["kl_weight"])
+        if (lic := checkpoint.get("license_metadata")) is not None:
+            model.license_metadata = dict(lic)
         if (res_payload := checkpoint.get("residual")) is not None:
             model.residual_ = {
                 k: (v.cpu().numpy() if isinstance(v, torch.Tensor) else v)
@@ -2332,8 +3137,8 @@ class PathVelo:
     @torch.no_grad()
     def _encode_mean(self, cells: np.ndarray, batch_size: int = 2048) -> np.ndarray:
         chunks = []
-        for u, s, _, batch in self._batches(cells=cells, batch_size=batch_size):
-            mean, _ = self.module.encode(u, s, batch=batch)
+        for u, s, _, batch, q_batch in self._batches(cells=cells, batch_size=batch_size):
+            mean, _ = self.module.encode(u, s, batch=batch, query_batch=q_batch)
             chunks.append(mean.cpu())
         return torch.cat(chunks).numpy()
 
@@ -2356,13 +3161,15 @@ class PathVelo:
     ) -> dict[str, np.ndarray]:
         """Outputs at the posterior mean, with optional edits to the inputs or the latent state."""
         chunks: dict[str, list[torch.Tensor]] = {}
-        for u, s, cluster, batch in self._batches(cells=cells):
+        for u, s, cluster, batch, q_batch in self._batches(cells=cells):
             if edit_inputs is not None:
                 u, s = edit_inputs(u.clone(), s.clone())
-            latent, _ = self.module.encode(u, s, batch=batch)
+            latent, _ = self.module.encode(u, s, batch=batch, query_batch=q_batch)
             if edit_latent is not None:
                 latent = edit_latent(latent.clone())
-            out = self._decode(u, s, latent, cluster, batch=batch) | {"latent": latent}
+            out = self._decode(u, s, latent, cluster, batch=batch, query_batch=q_batch) | {
+                "latent": latent
+            }
             for key, value in out.items():
                 chunks.setdefault(key, []).append(value.cpu())
         return {key: torch.cat(values).numpy() for key, values in chunks.items()}
@@ -2383,9 +3190,10 @@ class PathVelo:
         z: torch.Tensor,
         cluster: torch.Tensor | None,
         batch: torch.Tensor | None = None,
+        query_batch: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Everything downstream of a latent state ``z`` for cells with abundances ``u, s``."""
-        recon = self.module.decode(z, batch=batch) * self.module.gene_scale
+        recon = self.module.decode(z, batch=batch, query_batch=query_batch) * self.module.gene_scale
         if not self._has_velocity:
             return {"reconstruction": recon}
         assert u is not None
@@ -2407,6 +3215,19 @@ class PathVelo:
 
     def _arrays(self, adata: AnnData) -> tuple[np.ndarray | None, np.ndarray, np.ndarray | None]:
         """Input expression array(s) and cluster-index array for ``adata``."""
+        if self._is_mapped_query:
+            assert self._query_obs_mask is not None and self._query_neutral_baseline is not None
+            s, _, _ = _prepare_query_matrix(
+                adata,
+                var_names=self.var_names,
+                obs_mask=self._query_obs_mask,
+                neutral_baseline=self._query_neutral_baseline,
+                layer=self._query_layer,
+                ref_target_sum=self._ref_target_sum,
+                normalize=self._query_do_norm,
+                log_transform=self._query_do_log,
+            )
+            return None, s, None
         if adata is not self.adata and list(adata.var_names) != self.var_names:
             raise ValueError("adata.var_names do not match the genes the model was built with.")
         if self.module.mode == "expression":
@@ -2433,7 +3254,29 @@ class PathVelo:
         return u, s, cluster
 
     def _batch_codes(self, adata: AnnData) -> np.ndarray | None:
-        """Encoded batch indices for ``adata`` when batch conditioning is active."""
+        """Encoded reference batch indices for ``adata`` when batch conditioning is active."""
+        if self._is_mapped_query:
+            if (
+                not self._query_reuse_ref_batches
+                or self.batch_categories is None
+                or self._query_batch_key is None
+            ):
+                return None
+            qkey = self._query_batch_key
+            if qkey not in adata.obs:
+                raise KeyError(f"adata.obs[{qkey!r}] not found; required by this mapped model.")
+            if adata.obs[qkey].isna().any():
+                raise ValueError(f"adata.obs[{qkey!r}] contains missing (NaN) batch labels.")
+            labels = adata.obs[qkey].astype(str)
+            index = pd.Index(self.batch_categories).get_indexer(labels)
+            if (index < 0).any():
+                q_set = set(self.query_batch_categories or ())
+                unknown = sorted(
+                    {b for b, i in zip(labels, index, strict=True) if i < 0 and b not in q_set}
+                )
+                if unknown:
+                    raise ValueError(f"Batches not seen when map_query() was run: {unknown}")
+            return index.astype(np.int64)
         if self.batch_categories is None:
             return None
         batch_key = self._hparams["batch_key"]
@@ -2450,23 +3293,60 @@ class PathVelo:
             raise ValueError(f"Batches not seen when the model was built: {unknown}")
         return index.astype(np.int64)
 
+    def _query_batch_codes(self, adata: AnnData) -> np.ndarray | None:
+        """Encoded unseen query-batch indices for ``adata`` on mapped query models."""
+        if not self._is_mapped_query or not self.query_batch_categories:
+            return None
+        if self._query_batch_key is None:
+            return np.zeros(adata.n_obs, dtype=np.int64)
+        qkey = self._query_batch_key
+        if qkey not in adata.obs:
+            raise KeyError(f"adata.obs[{qkey!r}] not found; required by this mapped model.")
+        if adata.obs[qkey].isna().any():
+            raise ValueError(f"adata.obs[{qkey!r}] contains missing (NaN) batch labels.")
+        labels = adata.obs[qkey].astype(str)
+        index = pd.Index(self.query_batch_categories).get_indexer(labels)
+        if (index < 0).any():
+            if self._query_reuse_ref_batches and self.batch_categories is not None:
+                ref_set = set(self.batch_categories)
+                unknown = sorted(
+                    {b for b, i in zip(labels, index, strict=True) if i < 0 and b not in ref_set}
+                )
+            else:
+                unknown = sorted(set(labels[index < 0]))
+            if unknown:
+                raise ValueError(f"Query batches not seen when map_query() was run: {unknown}")
+        return index.astype(np.int64)
+
     def _batches(
         self,
         adata: AnnData | None = None,
         cells: np.ndarray | None = None,
         batch_size: int = 2048,
     ) -> Iterator[
-        tuple[torch.Tensor | None, torch.Tensor, torch.Tensor | None, torch.Tensor | None]
+        tuple[
+            torch.Tensor | None,
+            torch.Tensor,
+            torch.Tensor | None,
+            torch.Tensor | None,
+            torch.Tensor | None,
+        ]
     ]:
-        """Yield ``(unspliced, spliced, cluster, batch)`` tensors on the model device."""
+        """Yield ``(unspliced, spliced, cluster, batch, query_batch)`` tensors on device."""
         target = self.adata if adata is None else adata
+        if target is None:
+            raise RuntimeError(
+                "Reference-only checkpoint has no attached AnnData; pass adata=... explicitly."
+            )
         u, s, cluster = self._arrays(target)
         batch = self._batch_codes(target)
+        q_batch = self._query_batch_codes(target)
         if cells is not None:
             u = None if u is None else u[cells]
             s = s[cells]
             cluster = None if cluster is None else cluster[cells]
             batch = None if batch is None else batch[cells]
+            q_batch = None if q_batch is None else q_batch[cells]
         for start in range(0, len(s), batch_size):
             stop = start + batch_size
             yield (
@@ -2474,4 +3354,5 @@ class PathVelo:
                 torch.from_numpy(s[start:stop]).to(self.device),
                 None if cluster is None else torch.from_numpy(cluster[start:stop]).to(self.device),
                 None if batch is None else torch.from_numpy(batch[start:stop]).to(self.device),
+                None if q_batch is None else torch.from_numpy(q_batch[start:stop]).to(self.device),
             )

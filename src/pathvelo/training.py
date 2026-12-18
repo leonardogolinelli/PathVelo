@@ -9,6 +9,7 @@ means the velocity objective cannot distort the interpretable latent space.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator
 from dataclasses import dataclass
 
@@ -445,6 +446,147 @@ def fit(
             noise_generator=noise_generator,
             verbose=verbose,
         )
+    module.eval()
+    return pd.DataFrame(history)
+
+
+def train_query_adapters(
+    module: PathVeloModule,
+    s: torch.Tensor,
+    query_batch: torch.Tensor,
+    *,
+    ref_batch: torch.Tensor | None = None,
+    obs_mask: torch.Tensor,
+    q_basis: torch.Tensor,
+    cell_weight: torch.Tensor | None = None,
+    cell_logw: torch.Tensor | None = None,
+    epochs: int = 100,
+    batch_size: int = 256,
+    lr: float = 1e-2,
+    kl_weight: float = 1.0,
+    ridge_in_subspace: float = 0.5,
+    prior_cells: float = 10.0,
+    seed: int = 0,
+    verbose: bool = False,
+) -> pd.DataFrame:
+    """Fit lightweight query-batch adapters on a strictly frozen expression reference."""
+    if module.query_bias is None or module.query_enc_bias is None:
+        raise RuntimeError("train_query_adapters() requires query adapters on PathVeloModule.")
+
+    # Freeze 100% of reference parameters; train strictly query_bias and query_enc_bias.
+    module.eval()
+    for p in module.parameters():
+        p.requires_grad_(False)
+    module.query_bias.requires_grad_(True)
+    module.query_enc_bias.requires_grad_(True)
+
+    obs_bool = obs_mask > 0.5
+    g_obs = int(obs_bool.sum().item())
+    if g_obs == 0:
+        raise ValueError("Query has zero observed reference genes.")
+    n_cells = int(s.shape[0])
+
+    if cell_weight is None or (module.depth_conditioning and cell_logw is None):
+        with torch.no_grad():
+            ws, lws = [], []
+            for start in range(0, n_cells, 4096):
+                w_c, lw_c = module.cell_depth_features(s[start : start + 4096], obs_mask=obs_bool)
+                ws.append(w_c)
+                lws.append(lw_c)
+            cell_weight = torch.cat(ws, dim=0)
+            cell_logw = torch.cat(lws, dim=0) if module.depth_conditioning else None
+
+    # Closed-form precision-weighted orthogonal warm-start with Empirical-Bayes shrinkage.
+    with torch.no_grad():
+        b_ref = module.decoder.linear.bias.detach()
+        obs_f = obs_bool.to(dtype=s.dtype)
+        delta_init = torch.zeros_like(module.query_bias)
+        for bi in range(module.n_query_batches):
+            idx_b = torch.nonzero(query_batch == bi, as_tuple=False).ravel()
+            n_b = len(idx_b)
+            if n_b == 0:
+                continue
+            wb = cell_weight[idx_b]
+            mu_sc = (wb.unsqueeze(-1) * (s[idx_b] / module.gene_scale)).sum(dim=0) / (
+                wb.sum().clamp_min(1e-6)
+            )
+            r_q = obs_f * (mu_sc - b_ref)
+            d_orth = r_q - (r_q @ q_basis) @ q_basis.T if q_basis.shape[1] > 0 else r_q
+            shrink = float(n_b) / (float(n_b) + float(prior_cells))
+            delta_init[bi] = shrink * d_orth
+        module.query_bias.copy_(delta_init)
+        module.query_enc_bias.zero_()
+
+    if epochs <= 0:
+        module.query_bias.requires_grad_(False)
+        module.query_enc_bias.requires_grad_(False)
+        return pd.DataFrame()
+
+    unseen_idx = torch.nonzero(query_batch >= 0, as_tuple=False).ravel()
+    if len(unseen_idx) == 0:
+        module.query_bias.requires_grad_(False)
+        module.query_enc_bias.requires_grad_(False)
+        return pd.DataFrame()
+
+    strict_orth = math.isinf(float(ridge_in_subspace))
+    optimizer = torch.optim.Adam(
+        [
+            {"params": [module.query_enc_bias], "lr": lr},
+            {"params": [module.query_bias], "lr": lr * 2.0},
+        ]
+    )
+    generator = torch.Generator().manual_seed(seed)
+    noise_generator = torch.Generator(device=s.device).manual_seed(seed)
+
+    history: list[dict] = []
+    for epoch in range(epochs):
+        rows = []
+        for idx in _batches(unseen_idx, batch_size, generator):
+            si = s[idx]
+            qbi = query_batch[idx]
+            rbi = None if ref_batch is None else ref_batch[idx]
+            wi = cell_weight[idx]
+            lwi = None if cell_logw is None else cell_logw[idx]
+            mean, logvar = module.encode(None, si, batch=rbi, cell_logw=lwi, query_batch=qbi)
+            z = module.sample(mean, logvar, noise_generator)
+            pred = module.decode(z, batch=rbi, query_batch=qbi)
+            target = si / module.gene_scale
+            mse_cell = (pred[:, obs_bool] - target[:, obs_bool]).pow(2).mean(dim=-1)
+            reconstruction = (wi * mse_cell).mean()
+            kl = module.kl_loss(mean, logvar, z)
+            loss = reconstruction + float(kl_weight) * 2.0 / float(g_obs) * kl
+            # Per-cell averaged regularization preserves batch-bundling invariance.
+            delta_eff = module.effective_query_bias()
+            assert delta_eff is not None
+            if not strict_orth and float(ridge_in_subspace) > 0.0 and q_basis.shape[1] > 0:
+                proj_sq = (delta_eff @ q_basis).pow(2).sum(dim=-1) / float(g_obs)
+                loss = loss + float(ridge_in_subspace) * proj_sq[qbi].mean()
+            loss = loss + 1e-3 * module.query_enc_bias.pow(2).mean(dim=-1)[qbi].mean()
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            rows.append(
+                (
+                    len(idx),
+                    {
+                        "loss": loss.item(),
+                        "reconstruction": reconstruction.item(),
+                        "kl": kl.item(),
+                    },
+                )
+            )
+        record = {
+            "regime": "query",
+            "epoch": epoch,
+            "kl_weight": float(kl_weight),
+            **_weighted_mean(rows),
+        }
+        history.append(record)
+        if verbose:
+            _log(record, epochs)
+
+    module.query_bias.requires_grad_(False)
+    module.query_enc_bias.requires_grad_(False)
     module.eval()
     return pd.DataFrame(history)
 

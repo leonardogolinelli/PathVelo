@@ -224,6 +224,9 @@ class PathVeloModule(nn.Module):
         n_prior_components: int = 32,
         depth_conditioning: bool = False,
         depth_stats: tuple[float, float, float, float, float] = (0.35, 1.0, 1.0, 0.0, 1.0),
+        n_query_batches: int = 0,
+        query_obs_mask: torch.Tensor | None = None,
+        query_orth_basis: torch.Tensor | None = None,
         decoder_signs: torch.Tensor | None = None,
         gene_scale: torch.Tensor | None = None,
         u_scale: torch.Tensor | None = None,
@@ -249,6 +252,10 @@ class PathVeloModule(nn.Module):
             raise ValueError("n_batches > 0 is only supported in mode='expression'.")
         if depth_conditioning and mode != "expression":
             raise ValueError("depth_conditioning is only supported in mode='expression'.")
+        if n_query_batches < 0:
+            raise ValueError("n_query_batches must be non-negative.")
+        if n_query_batches > 0 and mode != "expression":
+            raise ValueError("n_query_batches > 0 is only supported in mode='expression'.")
         if n_prior_components < 0:
             raise ValueError("n_prior_components must be non-negative.")
         n_genes, n_latent = mask.shape
@@ -257,6 +264,7 @@ class PathVeloModule(nn.Module):
         self.n_batches = int(n_batches)
         self.n_prior_components = int(n_prior_components) if self.n_batches > 0 else 0
         self.depth_conditioning = bool(depth_conditioning)
+        self.n_query_batches = int(n_query_batches)
         self.program_projection = program_projection
         self.projection_ridge = projection_ridge
         self.mode = mode
@@ -281,6 +289,31 @@ class PathVeloModule(nn.Module):
         self.batch_bias: nn.Parameter | None = (
             nn.Parameter(torch.zeros(self.n_batches, n_genes)) if self.n_batches > 0 else None
         )
+        if self.n_query_batches > 0:
+            self.query_bias: nn.Parameter | None = nn.Parameter(
+                torch.zeros(self.n_query_batches, n_genes)
+            )
+            self.query_enc_bias: nn.Parameter | None = nn.Parameter(
+                torch.zeros(self.n_query_batches, n_hidden)
+            )
+            obs_m = (
+                torch.ones(n_genes, dtype=torch.float32)
+                if query_obs_mask is None
+                else query_obs_mask.to(torch.float32)
+            )
+            self.register_buffer("query_obs_mask", obs_m)
+            if query_orth_basis is not None:
+                self.register_buffer("query_orth_basis", query_orth_basis.to(torch.float32))
+            else:
+                self.query_orth_basis: torch.Tensor | None = None
+        else:
+            self.query_bias = None
+            self.query_enc_bias = None
+            if query_obs_mask is not None:
+                self.register_buffer("query_obs_mask", query_obs_mask.to(torch.float32))
+            else:
+                self.query_obs_mask: torch.Tensor | None = None
+            self.query_orth_basis = None
         self.prior_logits: nn.Parameter | None = None
         self.prior_means: nn.Parameter | None = None
         if self.n_batches > 0 and self.n_prior_components > 0:
@@ -326,13 +359,30 @@ class PathVeloModule(nn.Module):
             return u + s
         return s
 
-    def cell_depth_features(self, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def effective_query_bias(self) -> torch.Tensor | None:
+        """Observed-gene masked per-query-batch bias ``(n_query_batches, n_genes)``, or None."""
+        if self.query_bias is None:
+            return None
+        delta = self.query_bias
+        if self.query_obs_mask is not None:
+            delta = delta * self.query_obs_mask.unsqueeze(0)
+        if self.query_orth_basis is not None and self.query_orth_basis.shape[1] > 0:
+            delta = delta - (delta @ self.query_orth_basis) @ self.query_orth_basis.T
+        return delta
+
+    def cell_depth_features(
+        self, s: torch.Tensor, obs_mask: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Per-cell heteroscedastic MSE precision ``w_i`` and standardized ``log(w_i)``."""
         if self.depth_stats is None:
             ones = torch.ones(s.shape[0], device=s.device, dtype=s.dtype)
             return ones, torch.zeros_like(ones)
         c_het, scale, w_mean, logw_mean, logw_std = self.depth_stats.unbind(0)
-        q25 = _cell_positive_q25_torch(s)
+        mask_use = obs_mask
+        if mask_use is None and self.query_obs_mask is not None:
+            mask_use = self.query_obs_mask > 0.5
+        s_for_q = s[:, mask_use] if mask_use is not None else s
+        q25 = _cell_positive_q25_torch(s_for_q)
         w_raw = 1.0 / (1.0 + c_het * (q25 / scale.clamp_min(1e-6)).pow(2))
         w = w_raw / w_mean.clamp_min(1e-6)
         logw = (torch.log(w.clamp_min(1e-4)) - logw_mean) / logw_std.clamp_min(1e-6)
@@ -344,12 +394,60 @@ class PathVeloModule(nn.Module):
         s: torch.Tensor,
         batch: torch.Tensor | None = None,
         cell_logw: torch.Tensor | None = None,
+        query_batch: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Posterior mean and log-variance given the input expression tensor(s)."""
         x_sc = self.total_expression(u, s) / self.gene_scale
+        if query_batch is not None:
+            if self.query_bias is None or self.query_enc_bias is None:
+                raise ValueError("This model has no query adapters; call map_query() first.")
+            q_delta = self.effective_query_bias()
+            assert q_delta is not None
+            is_q = query_batch >= 0
+            if bool(is_q.all()):
+                x_in = x_sc - q_delta[query_batch]
+                oh_ref = (
+                    torch.zeros((len(s), self.n_batches), device=s.device, dtype=x_sc.dtype)
+                    if self.n_batches > 0
+                    else None
+                )
+                enc_delta = self.query_enc_bias[query_batch]
+            else:
+                qb_safe = query_batch.clamp_min(0)
+                q_off = q_delta[qb_safe]
+                if self.n_batches > 0:
+                    if batch is None:
+                        raise ValueError("Mixed seen/unseen query requires reference `batch`.")
+                    ref_delta = self.centered_batch_bias()
+                    assert ref_delta is not None
+                    rb_safe = batch.clamp_min(0)
+                    r_off = ref_delta[rb_safe]
+                    off = torch.where(is_q.unsqueeze(-1), q_off, r_off)
+                    oh_all = F.one_hot(rb_safe, num_classes=self.n_batches).to(dtype=x_sc.dtype)
+                    oh_ref = torch.where(is_q.unsqueeze(-1), torch.zeros_like(oh_all), oh_all)
+                else:
+                    off = torch.where(is_q.unsqueeze(-1), q_off, torch.zeros_like(q_off))
+                    oh_ref = None
+                x_in = x_sc - off
+                q_eb = self.query_enc_bias[qb_safe]
+                enc_delta = torch.where(is_q.unsqueeze(-1), q_eb, torch.zeros_like(q_eb))
+            parts: list[torch.Tensor] = [x_in]
+            if oh_ref is not None:
+                parts.append(oh_ref)
+            if self.depth_conditioning:
+                if cell_logw is None:
+                    _, cell_logw = self.cell_depth_features(s)
+                parts.append(cell_logw.to(dtype=x_sc.dtype).unsqueeze(-1))
+            enc_in = parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
+            # Add query encoder adapter strictly pre-LayerNorm (exact scArches body[0] surgery).
+            h = self.encoder.body[0](enc_in) + enc_delta
+            for layer in self.encoder.body[1:]:
+                h = layer(h)
+            return self.encoder.mean(h), self.encoder.logvar(h)
+
         if self.n_batches == 0 and not self.depth_conditioning:
             return self.encoder(x_sc)
-        parts: list[torch.Tensor] = []
+        parts = []
         if self.n_batches > 0:
             if batch is None:
                 raise ValueError("This model was built with batch conditioning; pass `batch`.")
@@ -374,9 +472,32 @@ class PathVeloModule(nn.Module):
         noise = torch.empty_like(mean).normal_(generator=generator)
         return mean + noise * torch.exp(0.5 * logvar)
 
-    def decode(self, z: torch.Tensor, batch: torch.Tensor | None = None) -> torch.Tensor:
-        """Reconstruct scaled total expression from activities (plus batch bias if enabled)."""
+    def decode(
+        self,
+        z: torch.Tensor,
+        batch: torch.Tensor | None = None,
+        query_batch: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Reconstruct scaled total expression from activities (with batch/query offsets)."""
         recon = self.decoder(z)
+        if query_batch is not None:
+            q_delta = self.effective_query_bias()
+            assert q_delta is not None
+            is_q = query_batch >= 0
+            if bool(is_q.all()):
+                return recon + q_delta[query_batch]
+            qb_safe = query_batch.clamp_min(0)
+            q_off = q_delta[qb_safe]
+            if self.n_batches > 0:
+                if batch is None:
+                    raise ValueError("Mixed seen/unseen query requires reference `batch`.")
+                ref_delta = self.centered_batch_bias()
+                assert ref_delta is not None
+                r_off = ref_delta[batch.clamp_min(0)]
+                off = torch.where(is_q.unsqueeze(-1), q_off, r_off)
+            else:
+                off = torch.where(is_q.unsqueeze(-1), q_off, torch.zeros_like(q_off))
+            return recon + off
         if self.n_batches > 0:
             if batch is None:
                 raise ValueError("This model was built with batch conditioning; pass `batch`.")
