@@ -8,6 +8,7 @@ import warnings
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pandas as pd
@@ -23,6 +24,7 @@ from .module import PathVeloModule, _cell_positive_q25_torch
 _PROGRAM_PROJECTIONS = ("pinv", "jvp", "dual")
 _KINETIC_MODES = ("splicing", "labeling")
 _MODES = ("splicing", "labeling", "expression")
+_QUERY_PRIORS = ("reference", "standard_normal")
 
 #: Model outputs that are averaged over posterior samples when ``n_samples > 0``.
 _SAMPLED_OUTPUTS = (
@@ -1249,6 +1251,7 @@ class PathVelo:
         lr: float = 1e-2,
         batch_size: int = 256,
         kl_weight: float | None = None,
+        prior: Literal["reference", "standard_normal"] = "reference",
         reuse_reference_batches: bool = False,
         min_gene_overlap: float = 0.5,
         normalize: bool | None = None,
@@ -1289,6 +1292,13 @@ class PathVelo:
             Mini-batch size for adapter optimization.
         kl_weight
             KL weight in the masked ELBO (defaults to the reference's fitted ``kl_weight``).
+        prior
+            Latent prior used in the adapter KL term: ``'reference'`` (default) uses
+            the reference model's learned prior (32-component MoG on multi-batch atlases,
+            standard normal on unbatched references), ideal when query cell states match
+            the reference manifold; ``'standard_normal'`` uses an isotropic ``N(0, I)``
+            prior so strongly perturbed or diseased queries mapped onto a healthy
+            multi-batch atlas are not pulled into the nearest healthy MoG mode.
         reuse_reference_batches
             If ``False`` (default), every query batch gets its own unseen adapter even if
             a batch string collides with a reference batch name (e.g., ``'10X'`` or ``'0'``).
@@ -1322,6 +1332,8 @@ class PathVelo:
             raise ValueError("epochs must be non-negative.")
         if ridge_in_subspace < 0:
             raise ValueError("ridge_in_subspace must be non-negative.")
+        if prior not in _QUERY_PRIORS:
+            raise ValueError(f"prior must be one of {_QUERY_PRIORS}, got {prior!r}.")
         if not 0 < min_gene_overlap <= 1:
             raise ValueError("min_gene_overlap must be in (0, 1].")
         if layer is not None and layer not in query_adata.layers:
@@ -1483,6 +1495,7 @@ class PathVelo:
                 batch_size=int(batch_size),
                 lr=float(lr),
                 kl_weight=eff_kl,
+                prior=prior,
                 ridge_in_subspace=float(ridge_in_subspace),
                 prior_cells=float(prior_cells),
                 seed=int(seed),

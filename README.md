@@ -130,7 +130,9 @@ pv.pl.program_hist(adata, [prog_a, prog_b], groupby="cell_type")
 # Save a compact reference checkpoint and map an unseen query cohort (zero-shot or adapters):
 model.save("ref.pt", include_residual_latent=False)
 ref = pv.PathVelo.load_reference("ref.pt")
-q_model = ref.map_query(query_adata, batch_key="sample", epochs=100)  # epochs=0 for zero-shot
+q_model = ref.map_query(
+    query_adata, batch_key="sample", epochs=100
+)  # epochs=0 for zero-shot; prior="standard_normal" for perturbed/disease queries on healthy atlases
 q_model.annotate()
 ```
 

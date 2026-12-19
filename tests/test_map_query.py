@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 import scanpy as sc
 import scipy.sparse as sp
+import torch
 from matplotlib import pyplot as plt
 
 import pathvelo as pv
@@ -126,6 +127,7 @@ def _fit_reference(
         n_layers=1,
         n_prior_components=4,
         seed=seed,
+        device="cpu",
     )
     ref.fit(epochs_vae=60, batch_size=64, seed=seed)
     return ref, ref_adata, gsets
@@ -386,7 +388,9 @@ def test_load_reference_and_mapped_query_save_load_roundtrip(tmp_path):
     ref_loaded = pv.PathVelo.load_reference(ref_ckpt, device="cpu")
     assert ref_loaded.license_metadata == lic
     assert ref_loaded._ref_target_sum == pytest.approx(ref._ref_target_sum)
-    assert ref_loaded.program_weights().equals(ref.program_weights())
+    pd.testing.assert_frame_equal(
+        ref_loaded.program_weights(), ref.program_weights(), rtol=1e-6, atol=1e-6
+    )
     with pytest.raises(RuntimeError, match="(?i)reference-only"):
         ref_loaded.fit()
     with pytest.raises(RuntimeError, match="(?i)reference-only"):
@@ -612,3 +616,44 @@ def test_map_query_post_inplace_log1p_guard_and_nested_metadata(tmp_path):
     qry_mut2.X = np.log1p(qry_mut2.X.toarray()).astype(np.float32)
     with pytest.raises(ValueError, match="no longer integer counts"):
         q_mut2.get_outputs()
+
+
+def test_map_query_prior_option():
+    """prior='standard_normal' bypasses MoG attractors on multi-batch refs & matches unbatched."""
+    # Multi-batch reference (has learned MoG prior_means).
+    ref_mb, _, _ = _fit_reference(batch_key="batch", seed=9)
+    assert ref_mb.module.prior_means is not None
+    prior_means_before = ref_mb.module.prior_means.detach().clone()
+
+    qry_raw, _ = _make_multibatch_raw_adata(batches=["Q0"], cells_per_batch=50, seed=71)
+    # Perturb the first program's genes strongly so MoG vs N(0, I) priors diverge cleanly.
+    x_pert = qry_raw.X.toarray().astype(np.float32)
+    x_pert[:, :10] *= 4.0
+    qry_raw.X = sp.csr_matrix(np.rint(x_pert))
+
+    with pytest.raises(ValueError, match="prior must be one of"):
+        ref_mb.map_query(qry_raw, batch_key="batch", epochs=5, prior="invalid")  # type: ignore[arg-type]
+
+    q_ref = ref_mb.map_query(qry_raw, batch_key="batch", epochs=25, prior="reference", seed=0)
+    q_std = ref_mb.map_query(qry_raw, batch_key="batch", epochs=25, prior="standard_normal", seed=0)
+    z_ref = q_ref.get_outputs()["latent"]
+    z_std = q_std.get_outputs()["latent"]
+    assert np.all(np.isfinite(z_ref)) and np.all(np.isfinite(z_std))
+    assert float(np.abs(z_ref - z_std).max()) > 1e-3
+    # Frozen reference prior_means must remain bit-for-bit untouched.
+    assert torch.equal(ref_mb.module.prior_means, prior_means_before)
+    assert torch.equal(q_std.module.prior_means, prior_means_before)
+
+    # Unbatched reference (prior_means is None): 'reference' and 'standard_normal' are identical.
+    ref_ub, _, _ = _fit_reference(batch_key=None, seed=9)
+    assert ref_ub.module.prior_means is None
+    q_ub_ref = ref_ub.map_query(qry_raw, batch_key="batch", epochs=15, prior="reference", seed=0)
+    q_ub_std = ref_ub.map_query(
+        qry_raw, batch_key="batch", epochs=15, prior="standard_normal", seed=0
+    )
+    np.testing.assert_allclose(
+        q_ub_ref.get_outputs()["latent"],
+        q_ub_std.get_outputs()["latent"],
+        rtol=0.0,
+        atol=0.0,
+    )

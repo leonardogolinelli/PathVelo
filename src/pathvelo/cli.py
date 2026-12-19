@@ -860,7 +860,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--plots",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Save loss_curves.png and program_trends.png (default: enabled).",
+        help=(
+            "Save diagnostic plots (loss_curves.png plus program_trends.png in kinetic modes, "
+            "or program_hist.png and program_scatter.png in expression mode; default: enabled)."
+        ),
     )
     p_run.add_argument("--json", action="store_true", help="Print summary.json to stdout.")
     p_run.add_argument("--verbose", action="store_true", help="Print epoch progress during fit.")

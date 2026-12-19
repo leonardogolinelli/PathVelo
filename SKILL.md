@@ -95,7 +95,9 @@ pv.pl.program_hist(adata, [prog_a, prog_b], groupby="clusters")
 # Map an unseen query cohort onto a frozen reference (pass unsubsetted raw counts or matching log1p)
 model.save("ref.pt", include_residual_latent=False)
 ref = pv.PathVelo.load_reference("ref.pt")
-q_model = ref.map_query(query_adata, batch_key="sample", epochs=100, ridge_in_subspace=0.5)
+q_model = ref.map_query(
+    query_adata, batch_key="sample", epochs=100, ridge_in_subspace=0.5
+)  # pass prior="standard_normal" for strongly perturbed/disease queries onto healthy atlases
 q_model.annotate()  # writes obsm["X_pathvelo"] and uns["terms"]
 ```
 

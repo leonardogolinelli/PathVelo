@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import Literal
 
 import pandas as pd
 import scipy.sparse as sp
@@ -20,6 +21,7 @@ import torch.nn.functional as F
 
 from .module import (
     PathVeloModule,
+    kl_divergence,
     labeling_directed_loss,
     splicing_directed_loss,
     splicing_directed_targets,
@@ -464,6 +466,7 @@ def train_query_adapters(
     batch_size: int = 256,
     lr: float = 1e-2,
     kl_weight: float = 1.0,
+    prior: Literal["reference", "standard_normal"] = "reference",
     ridge_in_subspace: float = 0.5,
     prior_cells: float = 10.0,
     seed: int = 0,
@@ -472,6 +475,8 @@ def train_query_adapters(
     """Fit lightweight query-batch adapters on a strictly frozen expression reference."""
     if module.query_bias is None or module.query_enc_bias is None:
         raise RuntimeError("train_query_adapters() requires query adapters on PathVeloModule.")
+    if prior not in ("reference", "standard_normal"):
+        raise ValueError(f"prior must be 'reference' or 'standard_normal', got {prior!r}.")
 
     # Freeze 100% of reference parameters; train strictly query_bias and query_enc_bias.
     module.eval()
@@ -553,7 +558,11 @@ def train_query_adapters(
             target = si / module.gene_scale
             mse_cell = (pred[:, obs_bool] - target[:, obs_bool]).pow(2).mean(dim=-1)
             reconstruction = (wi * mse_cell).mean()
-            kl = module.kl_loss(mean, logvar, z)
+            kl = (
+                kl_divergence(mean, logvar)
+                if prior == "standard_normal"
+                else module.kl_loss(mean, logvar, z)
+            )
             loss = reconstruction + float(kl_weight) * 2.0 / float(g_obs) * kl
             # Per-cell averaged regularization preserves batch-bundling invariance.
             delta_eff = module.effective_query_bias()
