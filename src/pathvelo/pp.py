@@ -36,6 +36,7 @@ BUILTIN_GENE_SETS: dict[str, str] = {
 }
 
 BUILTIN_CELL_TYPE_PRIORS: dict[str, str] = {
+    "broad_lineages": "broad_lineages.json",
     "pbmc": "pbmc.json",
     "immune": "immune.json",
     "asctb_pancreas": "asctb_pancreas.json",
@@ -134,9 +135,9 @@ def _read_builtin_prior_payload(name: str) -> dict[str, Any]:
 def list_builtin_cell_type_priors() -> pd.DataFrame:
     """Return metadata for PathVelo's bundled offline CC BY 4.0 cell-type priors.
 
-    Any name in the returned ``name`` column (``"pbmc"``, ``"immune"``,
-    ``"asctb_pancreas"``, ``"asctb_lung"``) can be passed directly to
-    :func:`load_builtin_cell_type_prior` or :func:`pathvelo.tl.annotate_cell_types`
+    Any name in the returned ``name`` column (``"broad_lineages"``, ``"pbmc"``,
+    ``"immune"``, ``"asctb_pancreas"``, ``"asctb_lung"``) can be passed directly
+    to :func:`load_builtin_cell_type_prior` or :func:`pathvelo.tl.annotate_cell_types`
     without internet access.
     """
     rows = []
@@ -152,6 +153,7 @@ def list_builtin_cell_type_priors() -> pd.DataFrame:
         rows.append(
             {
                 "name": name,
+                "species": str(payload.get("species", "human")),
                 "n_cell_types": len(cts),
                 "n_genes": len(all_genes),
                 "has_negatives": has_neg,
@@ -173,11 +175,12 @@ def load_builtin_cell_type_prior(
     Parameters
     ----------
     name
-        One of ``"pbmc"``, ``"immune"``, ``"asctb_pancreas"``, or ``"asctb_lung"``
+        One of ``"broad_lineages"``, ``"pbmc"``, ``"immune"``,
+        ``"asctb_pancreas"``, or ``"asctb_lung"``
         (see :func:`list_builtin_cell_type_priors`).
     include_metadata
-        If ``True``, return ``(prior_dict, metadata)`` including source, version,
-        license, and Cell Ontology ``cl_id`` mappings.
+        If ``True``, return ``(prior_dict, metadata)`` including species, source,
+        version, license, and Cell Ontology ``cl_id`` mappings.
     """
     payload = _read_builtin_prior_payload(name)
     cts = payload.get("cell_types", {})
@@ -192,6 +195,7 @@ def load_builtin_cell_type_prior(
         return prior
     meta = {
         "name": payload.get("name", name),
+        "species": payload.get("species", "human"),
         "source": payload.get("source"),
         "source_url": payload.get("source_url"),
         "title": payload.get("title"),
@@ -305,6 +309,7 @@ def parse_asctb_json(
         return prior
     meta_out = {
         "source": "HuBMAP ASCT+B",
+        "species": "human",
         "title": meta_in.get("title"),
         "version": meta_in.get("version"),
         "license": meta_in.get("license"),
@@ -399,7 +404,7 @@ def _resolve_cell_type_prior(
             norm = _normalize_prior_mapping(cts)
             meta = {
                 k: payload.get(k)
-                for k in ("name", "source", "source_url", "title", "version", "license")
+                for k in ("name", "species", "source", "source_url", "title", "version", "license")
                 if payload.get(k) is not None
             }
             return norm, meta

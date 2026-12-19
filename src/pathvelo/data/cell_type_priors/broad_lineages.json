@@ -1,0 +1,221 @@
+{
+  "format": "pathvelo_cell_type_prior_v1",
+  "name": "broad_lineages",
+  "source": "Cell Ontology canonical markers (PathVelo)",
+  "source_url": "https://obophenotype.github.io/cell-ontology/",
+  "title": "Human pan-tissue broad cell lineages (Cell Ontology)",
+  "species": "human",
+  "version": "1.0",
+  "license": "CC BY 4.0",
+  "license_url": "https://creativecommons.org/licenses/by/4.0/",
+  "build_params": {
+    "has_negatives": true
+  },
+  "cell_types": {
+    "Epithelial": {
+      "cl_id": "CL:0000066",
+      "pos": [
+        "EPCAM",
+        "KRT8",
+        "KRT18",
+        "KRT19",
+        "CDH1",
+        "CLDN7"
+      ],
+      "neg": [
+        "PTPRC",
+        "PECAM1",
+        "COL1A1",
+        "PDGFRB"
+      ]
+    },
+    "Endothelial": {
+      "cl_id": "CL:0000115",
+      "pos": [
+        "PECAM1",
+        "CDH5",
+        "CLDN5",
+        "VWF",
+        "RAMP2",
+        "EMCN",
+        "CALCRL"
+      ],
+      "neg": [
+        "PTPRC",
+        "EPCAM",
+        "COL1A1",
+        "ACTA2"
+      ]
+    },
+    "Fibroblast / Stromal": {
+      "cl_id": "CL:0000057",
+      "pos": [
+        "COL1A1",
+        "COL1A2",
+        "COL3A1",
+        "DCN",
+        "LUM",
+        "PDGFRA"
+      ],
+      "neg": [
+        "PTPRC",
+        "EPCAM",
+        "PECAM1",
+        "CDH5",
+        "HBB"
+      ]
+    },
+    "Smooth muscle / Mural": {
+      "cl_id": "CL:0000192",
+      "pos": [
+        "ACTA2",
+        "MYH11",
+        "TAGLN",
+        "RGS5",
+        "PDGFRB",
+        "NOTCH3",
+        "MYL9"
+      ],
+      "neg": [
+        "PTPRC",
+        "EPCAM",
+        "PECAM1",
+        "CDH5"
+      ]
+    },
+    "T / NK cells": {
+      "cl_id": "CL:0000814",
+      "pos": [
+        "CD3D",
+        "CD3E",
+        "TRAC",
+        "IL7R",
+        "NKG7",
+        "GNLY",
+        "CCL5"
+      ],
+      "neg": [
+        "MS4A1",
+        "CD14",
+        "EPCAM",
+        "PECAM1",
+        "COL1A1",
+        "HBB"
+      ]
+    },
+    "B cells": {
+      "cl_id": "CL:0000236",
+      "pos": [
+        "MS4A1",
+        "CD79A",
+        "CD79B",
+        "CD19",
+        "BANK1",
+        "PAX5"
+      ],
+      "neg": [
+        "CD3D",
+        "CD14",
+        "EPCAM",
+        "PECAM1",
+        "COL1A1",
+        "SDC1"
+      ]
+    },
+    "Plasma cells": {
+      "cl_id": "CL:0000786",
+      "pos": [
+        "MZB1",
+        "SDC1",
+        "JCHAIN",
+        "DERL3",
+        "XBP1",
+        "TNFRSF17",
+        "IGKC"
+      ],
+      "neg": [
+        "CD3D",
+        "CD14",
+        "MS4A1",
+        "EPCAM",
+        "PECAM1",
+        "COL1A1"
+      ]
+    },
+    "Myeloid": {
+      "cl_id": "CL:0000766",
+      "pos": [
+        "LYZ",
+        "CST3",
+        "CD68",
+        "C1QA",
+        "AIF1",
+        "TYROBP",
+        "FCER1G",
+        "S100A8"
+      ],
+      "neg": [
+        "CD3D",
+        "CD3E",
+        "MS4A1",
+        "EPCAM",
+        "PECAM1",
+        "COL1A1",
+        "TPSAB1"
+      ]
+    },
+    "Mast cells": {
+      "cl_id": "CL:0000097",
+      "pos": [
+        "TPSAB1",
+        "TPSB2",
+        "CPA3",
+        "KIT",
+        "MS4A2",
+        "HPGDS"
+      ],
+      "neg": [
+        "CD3D",
+        "MS4A1",
+        "EPCAM",
+        "PECAM1",
+        "COL1A1"
+      ]
+    },
+    "Erythroid": {
+      "cl_id": "CL:0000764",
+      "pos": [
+        "HBB",
+        "HBA1",
+        "HBA2",
+        "ALAS2",
+        "AHSP",
+        "GYPA"
+      ],
+      "neg": [
+        "PTPRC",
+        "EPCAM",
+        "PECAM1",
+        "COL1A1"
+      ]
+    },
+    "Neural / Glial": {
+      "cl_id": "CL:0002319",
+      "pos": [
+        "SOX10",
+        "S100B",
+        "PLP1",
+        "MPZ",
+        "NGFR",
+        "GFAP",
+        "AQP4"
+      ],
+      "neg": [
+        "PTPRC",
+        "EPCAM",
+        "PECAM1",
+        "COL1A1"
+      ]
+    }
+  }
+}

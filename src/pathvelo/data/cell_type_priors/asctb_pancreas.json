@@ -4,6 +4,7 @@
   "source": "HuBMAP ASCT+B",
   "source_url": "https://purl.humanatlas.io/asct-b/pancreas",
   "title": "pancreas (v1.5) graph data",
+  "species": "human",
   "version": "v1.5",
   "license": "CC BY 4.0",
   "license_url": "https://creativecommons.org/licenses/by/4.0/",

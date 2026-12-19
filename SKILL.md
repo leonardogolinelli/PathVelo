@@ -101,8 +101,10 @@ q_model = ref.map_query(
 q_model.annotate()  # writes obsm["X_pathvelo"] and uns["terms"]
 
 # Unsupervised prior-guided marker annotation in gene-program space (zero labeled reference needed)
-pv.pp.list_builtin_cell_type_priors()  # CC BY 4.0: "pbmc", "immune", "asctb_pancreas", "asctb_lung"
-summary = pv.tl.annotate_cell_types(adata, prior="pbmc")  # reads full markers from adata.raw (saved by pp.preprocess)
+pv.pp.list_builtin_cell_type_priors()  # CC BY 4.0 (human): "broad_lineages", "pbmc", "immune", "asctb_pancreas", "asctb_lung"
+summary = pv.tl.annotate_cell_types(
+    adata, prior="pbmc"
+)  # writes labels, status ('confident'/'ambiguous'/'unassigned'), runner_up
 ```
 
 ### Gene attribution & counterfactual perturbation
@@ -142,6 +144,7 @@ ctrl.fit()
 | `model.annotate` | `obsm` | `X_pathvelo`, `velocity_gp` | Program activities and program velocities |
 | `fit_residual_programs` | `obsm` / `varm` / `uns` | `X_pathvelo_residual`, `velocity_gp_residual`, `X_pathvelo_full`, `velocity_gp_full`, `varm["residual_loadings"]`, `uns["residual_programs"]` | Orthogonal de novo residual programs |
 | `tl.pseudotime` | `obs` / `uns` | `pathvelo_pseudotime`, `root_prob`, `terminal_prob`, `uns["pathvelo_pseudotime"]` | Helmholtz–Hodge pseudotime, root/terminal scores, `gradient_fraction`, `backflow_fraction`, `wrap_fraction` |
+| `tl.annotate_cell_types` | `obs` / `obsm` / `uns` | `pathvelo_cell_type`, `*_status`, `*_runner_up`, `*_confidence`, `*_margin`, `*_probs`, `*_scores` | Unsupervised prior-guided marker annotation (`confident`/`ambiguous`/`unassigned` tiers, dual-lineage `runner_up`, OOD abstention) |
 | `velocity_uncertainty` | `obs` | `velocity_uncertainty` | Posterior directional cosine variance |
 
 ## 4. Scientific guardrails (DO NOT violate)

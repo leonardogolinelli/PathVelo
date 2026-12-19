@@ -6,7 +6,7 @@
 - PyPI: https://pypi.org/project/pathvelo/
 - Repository: https://github.com/leonardogolinelli/PathVelo
 - Built-in offline gene-set panels (commercial-safe, zero network required): `"reactome"` (default, CC0 1.0), `"hallmark"` (CC BY 4.0), `"go_bp"` (CC BY 4.0)
-- Built-in offline cell-type marker priors (CC BY 4.0, zero network required): `"pbmc"`, `"immune"` (Cell Ontology canonical markers), `"asctb_pancreas"`, `"asctb_lung"` (HuBMAP ASCT+B); plus `pv.pp.parse_asctb_json()` and `.json`/`.gmt`/dict support in `pv.tl.annotate_cell_types()`
+- Built-in offline cell-type marker priors (CC BY 4.0, human HGNC symbols, zero network required): `"broad_lineages"`, `"pbmc"`, `"immune"` (Cell Ontology canonical markers), `"asctb_pancreas"`, `"asctb_lung"` (HuBMAP ASCT+B); plus `pv.pp.parse_asctb_json()` and custom species-matched `.json`/`.gmt`/dict support in `pv.tl.annotate_cell_types()`
 
 ## Documentation & Guides
 
@@ -29,7 +29,7 @@
 
 - [src/pathvelo/pp.py](src/pathvelo/pp.py): `preprocess`, `list_builtin_gene_sets`, `load_builtin_gene_sets`, `list_builtin_cell_type_priors`, `load_builtin_cell_type_prior`, `parse_asctb_json`, `add_gene_programs`, `filter_genes_in_programs`, `program_summary`, `program_overlap`, `remove_redundant_programs`, `shuffle_gene_programs`, `splicing_signal_quality`, `neighbor_graph`, `moments`, `knn_indices`, `read_gmt`, `list_enrichr_libraries`, `download_enrichr_library`.
 - [src/pathvelo/model.py](src/pathvelo/model.py): `PathVelo` (`fit`, `map_query`, `annotate`, `get_outputs`, `to_program_adata`, `program_weights`, `query_bias`, `batch_bias`, `fit_residual_programs`, `residual_weights`, `residual_summary`, `program_contributions`, `perturb_genes`, `perturb_programs`, `velocity_uncertainty`, `diagnostics`, `save`, `load`, `load_reference`), `convex_program_signs`, `PerturbationResult`.
-- [src/pathvelo/tl.py](src/pathvelo/tl.py): `pseudotime` (native Markov root/terminal detection + Helmholtz–Hodge scalar potential + `gradient_fraction`/`backflow_fraction`/`wrap_fraction`), `differential` (one-vs-rest Mann-Whitney U), `annotate_cell_types` (unsupervised zero-anchored prior-guided marker annotation on `X_pathvelo` with bimodal ambient soup subtraction, thresholded negative exclusions, softmax-consistent core-NN OOD abstention, and dual-lineage margins).
+- [src/pathvelo/tl.py](src/pathvelo/tl.py): `pseudotime` (native Markov root/terminal detection + Helmholtz–Hodge scalar potential + `gradient_fraction`/`backflow_fraction`/`wrap_fraction`), `differential` (one-vs-rest Mann-Whitney U), `annotate_cell_types` (unsupervised zero-anchored prior-guided marker annotation on `X_pathvelo` with bimodal ambient soup subtraction, thresholded negative exclusions, softmax-consistent core-NN OOD abstention, calibrated `status` [`confident`/`ambiguous`/`unassigned`], and `runner_up` dual-lineage surfacing).
 - [src/pathvelo/metrics.py](src/pathvelo/metrics.py): `cross_boundary_correctness` (`score`, `reverse`, `net`), `in_cluster_coherence`, `steady_state_agreement`, `trend_consistency`, `velocity_agreement`.
 - [src/pathvelo/pl.py](src/pathvelo/pl.py): `loss_curves`, `phase_plane`, `program_trends`, `program_scatter`, `program_hist`.
 - [src/pathvelo/datasets.py](src/pathvelo/datasets.py): `simulate` (splicing ground truth), `simulate_labeling` (metabolic pulse ground truth).

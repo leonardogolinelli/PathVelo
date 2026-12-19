@@ -124,18 +124,38 @@ def _make_synthetic_tissue_adata(
 def test_builtin_cell_type_priors_and_asctb_parser(tmp_path: Path):
     """Bundled CC BY 4.0 priors load offline; parse_asctb_json resolves HGNC & drops subsets."""
     df = pv.pp.list_builtin_cell_type_priors()
-    assert set(df["name"]) == {"pbmc", "immune", "asctb_pancreas", "asctb_lung"}
+    assert set(df["name"]) == {
+        "broad_lineages",
+        "pbmc",
+        "immune",
+        "asctb_pancreas",
+        "asctb_lung",
+    }
+    assert (df["species"] == "human").all()
     assert (df["license"] == "CC BY 4.0").all()
     assert (df["n_cell_types"] >= 7).all()
     # Sources distinguish HuBMAP ASCT+B from Cell Ontology canonical packs.
     src_map = dict(zip(df["name"], df["source"], strict=True))
     assert src_map["asctb_pancreas"] == "HuBMAP ASCT+B"
     assert src_map["asctb_lung"] == "HuBMAP ASCT+B"
+    assert "Cell Ontology" in src_map["broad_lineages"]
     assert "Cell Ontology" in src_map["pbmc"]
     assert "Cell Ontology" in src_map["immune"]
 
+    broad, bmeta = pv.pp.load_builtin_cell_type_prior("broad_lineages", include_metadata=True)
+    assert {"Epithelial", "Endothelial", "Fibroblast / Stromal", "Myeloid", "T / NK cells"} <= set(
+        broad
+    )
+    assert bmeta["species"] == "human"
+    assert bmeta["license"] == "CC BY 4.0"
+
     pbmc, meta = pv.pp.load_builtin_cell_type_prior("pbmc", include_metadata=True)
     assert "CD4+ T cells" in pbmc and "CD8A" in pbmc["CD4+ T cells"]["neg"]
+    assert "CD40LG" in pbmc["CD4+ T cells"]["pos"]
+    assert "LTB" not in pbmc["CD4+ T cells"]["pos"]
+    assert {"IL7R", "TRAC"} <= set(pbmc["CD4+ T cells"]["pos"])
+    assert {"IL7R", "TRAC"} <= set(pbmc["CD8+ T cells"]["pos"])
+    assert meta["species"] == "human"
     assert meta["license"] == "CC BY 4.0"
     assert "CD4+ T cells" in meta["cl_ids"]
 
@@ -235,13 +255,22 @@ def test_preprocess_save_raw_and_end_to_end_annotation_workflow(tmp_path: Path):
     assert acc >= 0.95
     assert "pathvelo_cell_type_confidence" in adata.obs
     assert "pathvelo_cell_type_margin" in adata.obs
+    assert "pathvelo_cell_type_status" in adata.obs
+    assert "pathvelo_cell_type_runner_up" in adata.obs
     assert float(adata.obs["pathvelo_cell_type_margin"].min()) >= 0.0
+    status = adata.obs["pathvelo_cell_type_status"].astype(str).to_numpy()
+    runner_up = adata.obs["pathvelo_cell_type_runner_up"].astype(str).to_numpy()
+    assert np.all(runner_up != pred)
+    assert np.all((pred == "Unassigned") == (status == "unassigned"))
+    assert float((status == "confident").mean()) >= 0.90
     # Strict softmax consistency: pred == labels[probs.argmax()] on 100% of cells.
     labels = np.array(adata.uns["pathvelo_cell_type"]["labels"])
     probs = adata.obsm["pathvelo_cell_type_probs"]
     assert np.all(pred == labels[probs.argmax(axis=1)])
     assert np.allclose(probs.sum(axis=1), 1.0, atol=1e-5)
     assert int(summary["n_cells"].sum()) == adata.n_obs
+    assert {"n_confident", "confident_fraction"} <= set(summary.columns)
+    assert int(summary["n_confident"].sum()) == int((status == "confident").sum())
 
     # Also test .gmt prior loading (e.g. MSigDB C8) and case-insensitive mouse-style symbols.
     gmt_path = tmp_path / "custom_c8.gmt"
@@ -313,6 +342,43 @@ def test_scale_parity_save_raw_false_preexisting_raw_and_scaled_negative():
     ad_z.X = (x_d - x_d.mean(axis=0)) / np.maximum(x_d.std(axis=0), 1e-3)
     with pytest.raises(ValueError, match="negative values"):
         pv.tl.annotate_cell_types(ad_z, prior_spec, use_rep=None)
+
+    # Full-transcriptome (>=5000 genes) already-log1p matrix at non-10K scale (e.g. Scanpy
+    # median target_sum=2000) must automatically rescale back to exact log1p(CP10K) parity.
+    n_cells_ft, n_genes_ft = 20, 5010
+    x_cnt = np.full((n_cells_ft, n_genes_ft), 0.4, dtype=np.float32)
+    x_cnt[:10, 0:4] = 8.0
+    x_cnt[10:, 4:8] = 8.0
+    lib_ft = x_cnt.sum(axis=1, keepdims=True)
+    x_log_2k = np.log1p(x_cnt * (2000.0 / lib_ft)).astype(np.float32)
+    x_log_10k = np.log1p(x_cnt * (10000.0 / lib_ft)).astype(np.float32)
+    ft_names = [
+        "MKA1",
+        "MKA2",
+        "MKA3",
+        "MKA4",
+        "MKB1",
+        "MKB2",
+        "MKB3",
+        "MKB4",
+    ] + [f"BG_{i}" for i in range(n_genes_ft - 8)]
+    ad_2k = ad.AnnData(X=sp.csr_matrix(x_log_2k))
+    ad_2k.var_names = ft_names
+    ad_2k.uns["log1p"] = {"base": None}
+    ad_10k = ad.AnnData(X=sp.csr_matrix(x_log_10k))
+    ad_10k.var_names = ft_names
+    ad_10k.uns["log1p"] = {"base": None}
+    pr_ab = {
+        "TypeA": {"pos": ["MKA1", "MKA2", "MKA3", "MKA4"], "neg": ["MKB1"]},
+        "TypeB": {"pos": ["MKB1", "MKB2", "MKB3", "MKB4"], "neg": ["MKA1"]},
+    }
+    pv.tl.annotate_cell_types(ad_2k, pr_ab, use_rep=None, ambient_correction=False)
+    pv.tl.annotate_cell_types(ad_10k, pr_ab, use_rep=None, ambient_correction=False)
+    assert np.allclose(
+        ad_2k.obsm["pathvelo_cell_type_scores"],
+        ad_10k.obsm["pathvelo_cell_type_scores"],
+        atol=1e-4,
+    )
 
 
 def test_skewed_biopsy_ambient_soup_and_map_query_integration():
@@ -456,3 +522,65 @@ def test_min_markers_present_guard_and_kinetic_preprocess_isolation():
         sim, gsets, mode="splicing", n_top_genes=None, min_shared_counts=1, min_genes_per_program=10
     )
     assert sim.raw is None
+
+
+def test_status_gating_specific_markers_dual_lineage_and_mouse_warning():
+    """Specific-marker gating, NKT-like dual-lineage demotion, and mouse-symbol warning."""
+    # 1. Specific-marker firing (freq == 1): cells expressing only shared markers (no unique
+    # marker active) must be demoted to 'ambiguous', never 'confident'.
+    genes_sib = ["SH1", "SH2", "SH3", "UNIQ_A", "UNIQ_B1", "UNIQ_B2", "UNIQ_B3"]
+    x_sib = np.array(
+        [
+            [3.0, 3.0, 3.0, 3.0, 0.0, 0.0, 0.0],  # True SubA (fires UNIQ_A)
+            [3.0, 3.0, 3.0, 0.0, 0.0, 0.0, 0.0],  # Shared-only (no UNIQ_A -> must be ambiguous)
+            [3.0, 3.0, 3.0, 0.0, 3.0, 3.0, 3.0],  # True SubB (fires UNIQ_B*)
+        ],
+        dtype=np.float32,
+    )
+    ad_sib = ad.AnnData(X=x_sib)
+    ad_sib.var_names = genes_sib
+    ad_sib.uns["log1p"] = {"base": None}
+    prior_sib = {
+        "SubA": {"pos": ["SH1", "SH2", "SH3", "UNIQ_A"], "neg": ["UNIQ_B1"]},
+        "SubB": {"pos": ["SH1", "SH2", "SH3", "UNIQ_B1", "UNIQ_B2", "UNIQ_B3"], "neg": ["UNIQ_A"]},
+    }
+    pv.tl.annotate_cell_types(ad_sib, prior_sib, use_rep=None, ambient_correction=False)
+    st_sib = ad_sib.obs["pathvelo_cell_type_status"].astype(str).tolist()
+    pred_sib = ad_sib.obs["pathvelo_cell_type"].astype(str).tolist()
+    assert pred_sib[0] == "SubA" and st_sib[0] == "confident"
+    assert pred_sib[1] == "SubA" and st_sib[1] == "ambiguous"
+    assert pred_sib[2] == "SubB" and st_sib[2] == "confident"
+
+    # 2. Dual-lineage conflict (NKT-like): TypeT vetoes TypeNK via neg=['T1', 'T2'], creating a
+    # high net margin for TypeT, yet strong unvetoed pos_s(TypeNK) must demote to 'ambiguous'
+    # and report runner_up == 'TypeNK'.
+    genes_nkt = ["T1", "T2", "T3", "T4", "NK1", "NK2", "NK3", "NK4"]
+    x_nkt = np.array(
+        [
+            [3.0, 3.0, 3.0, 3.0, 0.0, 0.0, 0.0, 0.0],  # Pure TypeT -> confident
+            [0.0, 0.0, 0.0, 0.0, 3.0, 3.0, 3.0, 3.0],  # Pure TypeNK -> confident
+            [3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0],  # Dual NKT -> ambiguous, runner_up=TypeNK
+        ],
+        dtype=np.float32,
+    )
+    ad_nkt = ad.AnnData(X=x_nkt)
+    ad_nkt.var_names = genes_nkt
+    ad_nkt.uns["log1p"] = {"base": None}
+    prior_nkt = {
+        "TypeT": {"pos": ["T1", "T2", "T3", "T4"], "neg": []},
+        "TypeNK": {"pos": ["NK1", "NK2", "NK3", "NK4"], "neg": ["T1", "T2"]},
+    }
+    pv.tl.annotate_cell_types(ad_nkt, prior_nkt, use_rep=None, ambient_correction=False)
+    st_nkt = ad_nkt.obs["pathvelo_cell_type_status"].astype(str).tolist()
+    ru_nkt = ad_nkt.obs["pathvelo_cell_type_runner_up"].astype(str).tolist()
+    assert st_nkt == ["confident", "confident", "ambiguous"]
+    assert ru_nkt[2] == "TypeNK"
+
+    # 3. Species-mismatch warning when scoring a built-in human pack against mouse gene symbols.
+    ad_mouse = ad.AnnData(
+        X=np.tile(np.array([[2.5, 2.5, 2.5, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32), (6, 1))
+    )
+    ad_mouse.var_names = ["Cd3d", "Cd3e", "Il7r", "Ins1", "Ins2", "H2-Aa", "Ptprc"]
+    ad_mouse.uns["log1p"] = {"base": None}
+    with pytest.warns(UserWarning, match="mouse-style gene symbols"):
+        pv.tl.annotate_cell_types(ad_mouse, "pbmc", use_rep=None, ambient_correction=False)

@@ -6,6 +6,7 @@ of :class:`pathvelo.PathVelo`.
 
 from __future__ import annotations
 
+import re
 import warnings
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -642,6 +643,31 @@ def _subtract_bimodal_ambient(
     return y_out, soup_log
 
 
+_MOUSE_TITLE_RE = re.compile(r"^[A-Z][a-z][a-z0-9.-]*$")
+_HUMAN_UPPER_RE = re.compile(r"^[A-Z][A-Z0-9.-]+$")
+_MOUSE_ORTHOLOG_SIGNATURES = frozenset(
+    {"Ins1", "Ins2", "H2-Aa", "H2-Ab1", "H2-Eb1", "H2-D1", "H2-K1", "Ly6c1", "Ly6c2", "Fcgr4"}
+)
+
+
+def _looks_like_mouse_symbols(var_names: Sequence[str]) -> bool:
+    """Detect mouse-style gene symbols (Title-case dominance or non-1:1 mouse orthologs)."""
+    if not var_names:
+        return False
+    if len(_MOUSE_ORTHOLOG_SIGNATURES.intersection(var_names)) >= 2:
+        return True
+    n_title = 0
+    n_upper = 0
+    for g in var_names:
+        if _MOUSE_TITLE_RE.match(g):
+            n_title += 1
+        elif _HUMAN_UPPER_RE.match(g):
+            n_upper += 1
+    if n_title >= 50 and n_title > 2 * n_upper:
+        return True
+    return n_title >= 5 and (n_title / max(n_title + n_upper, 1)) >= 0.65
+
+
 def _extract_marker_matrix_cp10k(
     adata: AnnData,
     requested_genes: list[str],
@@ -650,7 +676,7 @@ def _extract_marker_matrix_cp10k(
     use_raw: bool | None,
     layer: str | None,
     case_sensitive: bool,
-) -> tuple[np.ndarray, list[str], dict[str, int], str]:
+) -> tuple[np.ndarray, list[str], dict[str, int], str, list[str]]:
     """Extract zero-anchored ``log1p(CP10K)`` expression strictly for present marker genes."""
     pre_meta = adata.uns.get("pathvelo_preprocess")
     is_pre_expr = isinstance(pre_meta, Mapping) and pre_meta.get("mode") == "expression"
@@ -733,7 +759,7 @@ def _extract_marker_matrix_cp10k(
                 matched_cols.append(col)
 
     if not matched_cols:
-        return np.zeros((adata.n_obs, 0), dtype=np.float32), [], {}, source_desc
+        return np.zeros((adata.n_obs, 0), dtype=np.float32), [], {}, source_desc, src_var_names
 
     scale_kind, _ = pp._classify_expression_scale(src_mat, src_uns, from_x=from_x)
     if scale_kind == "scaled_negative":
@@ -757,13 +783,56 @@ def _extract_marker_matrix_cp10k(
         scale = 1e4 / np.maximum(lib, 1.0)
         y = np.log1p(np.maximum(sub.astype(np.float64) * scale[:, None], 0.0)).astype(np.float32)
     elif scale_kind == "normalized_linear":
-        y = np.log1p(np.maximum(sub.astype(np.float64), 0.0)).astype(np.float32)
+        if len(src_var_names) >= 5000:
+            if sp.issparse(src_mat):
+                lib = np.asarray(src_mat.sum(axis=1)).ravel().astype(np.float64)
+            else:
+                lib = np.empty(adata.n_obs, dtype=np.float64)
+                for s in range(0, adata.n_obs, 4096):
+                    e = min(s + 4096, adata.n_obs)
+                    lib[s:e] = np.maximum(np.asarray(src_mat[s:e], dtype=np.float64), 0.0).sum(
+                        axis=1
+                    )
+            med_lin = float(np.median(lib)) if len(lib) else 0.0
+            if med_lin >= 200.0 and abs(med_lin - 1e4) / 1e4 > 0.15:
+                scale = 1e4 / np.maximum(lib, 1.0)
+                y = np.log1p(np.maximum(sub.astype(np.float64) * scale[:, None], 0.0)).astype(
+                    np.float32
+                )
+            else:
+                y = np.log1p(np.maximum(sub.astype(np.float64), 0.0)).astype(np.float32)
+        else:
+            y = np.log1p(np.maximum(sub.astype(np.float64), 0.0)).astype(np.float32)
     else:
-        # Already log1p; analytically rescale back to exact log1p(CP10K) if coming from
-        # pp.preprocess(mode='expression') median target_sum != 1e4.
+        # Already log1p; bring full-transcriptome log1p matrices (e.g. Scanpy median-normalized
+        # or unnormalized log1p counts) onto exact log1p(CP10K) so fixed thresholds stay calibrated,
+        # and analytically rescale HVG-subsetted adata.X via pre_meta['target_sum'] when available.
         y_f = np.maximum(sub.astype(np.float64), 0.0)
+        rescaled = False
+        if len(src_var_names) >= 5000:
+            if sp.issparse(src_mat):
+                tmp = src_mat.tocsr().astype(np.float64, copy=True)
+                np.clip(tmp.data, 0.0, 20.0, out=tmp.data)
+                np.expm1(tmp.data, out=tmp.data)
+                lib_lin = np.asarray(tmp.sum(axis=1)).ravel()
+            else:
+                lib_lin = np.empty(adata.n_obs, dtype=np.float64)
+                for s in range(0, adata.n_obs, 4096):
+                    e = min(s + 4096, adata.n_obs)
+                    blk = np.clip(np.asarray(src_mat[s:e], dtype=np.float64), 0.0, 20.0)
+                    lib_lin[s:e] = np.expm1(blk).sum(axis=1)
+            med_lin = float(np.median(lib_lin)) if len(lib_lin) else 0.0
+            q10_lin = float(np.quantile(lib_lin, 0.10)) if len(lib_lin) else 0.0
+            q90_lin = float(np.quantile(lib_lin, 0.90)) if len(lib_lin) else 0.0
+            if med_lin >= 200.0 and (
+                abs(med_lin - 1e4) / 1e4 > 0.15 or (q10_lin > 0 and q90_lin / q10_lin > 1.5)
+            ):
+                scale_lin = 1e4 / np.maximum(lib_lin, 1.0)
+                y_f = np.log1p(np.expm1(np.minimum(y_f, 20.0)) * scale_lin[:, None])
+                rescaled = True
         if (
-            from_adata_x
+            not rescaled
+            and from_adata_x
             and is_pre_expr
             and pre_meta.get("logged")
             and pre_meta.get("target_sum") is not None
@@ -773,7 +842,7 @@ def _extract_marker_matrix_cp10k(
                 y_f = np.log1p((1e4 / ts) * np.expm1(y_f))
         y = y_f.astype(np.float32)
 
-    return y, matched_names, gene_to_col, source_desc
+    return y, matched_names, gene_to_col, source_desc, src_var_names
 
 
 def annotate_cell_types(
@@ -800,6 +869,9 @@ def annotate_cell_types(
     ood_k_core: int = 10,
     temperature: float = 12.0,
     min_markers_present: int = 2,
+    confident_threshold: float = 0.85,
+    confident_margin: float = 0.15,
+    dual_lineage_threshold: float = 0.40,
 ) -> pd.DataFrame:
     """Unsupervised, prior-guided marker annotation in PathVelo gene-program space.
 
@@ -813,6 +885,15 @@ def annotate_cell_types(
 
     - ``adata.obs[key_added]``: predicted labels (including ``'Unassigned'`` for
       novel/uncovered populations), guaranteed equal to ``labels[probs.argmax(axis=1)]``.
+    - ``adata.obs[f'{key_added}_status']``: calibrated three-state reliability tier
+      (``'confident'``, ``'ambiguous'``, or ``'unassigned'``). A call is marked
+      ``'confident'`` only when assigned with ``confidence >= confident_threshold``,
+      ``margin >= confident_margin``, at least one class-specific positive marker
+      active (when the winning class has unique markers), and no strong unvetoed
+      dual-lineage conflict (``>= dual_lineage_threshold``).
+    - ``adata.obs[f'{key_added}_runner_up']``: second-best candidate label (or the
+      conflicting lineage when dual-lineage activation triggers ``'ambiguous'``,
+      surfacing states such as NKT cells or doublets).
     - ``adata.obs[f'{key_added}_confidence']``: softmax posterior probability of the
       assigned label.
     - ``adata.obs[f'{key_added}_margin']``: top-1 minus top-2 score margin across all
@@ -829,9 +910,10 @@ def annotate_cell_types(
         Annotated data, typically after :func:`pathvelo.pp.preprocess` and
         ``model.annotate()``. Modified in place.
     prior
-        Built-in prior pack name (``"pbmc"``, ``"immune"``, ``"asctb_pancreas"``,
-        ``"asctb_lung"``; see :func:`pathvelo.pp.list_builtin_cell_type_priors`),
-        path to a ``.json`` / HuBMAP ASCT+B / ``.gmt`` file, or a Python mapping
+        Built-in prior pack name (``"broad_lineages"``, ``"pbmc"``, ``"immune"``,
+        ``"asctb_pancreas"``, ``"asctb_lung"``; see
+        :func:`pathvelo.pp.list_builtin_cell_type_priors`), path to a ``.json`` /
+        HuBMAP ASCT+B / ``.gmt`` file, or a Python mapping
         ``{cell_type: ['G1', 'G2']}`` or ``{cell_type: {'pos': [...], 'neg': [...]}}``.
     use_rep
         ``adata.obsm`` key used to denoise single-cell dropout and detect OOD clusters
@@ -875,11 +957,21 @@ def annotate_cell_types(
     min_markers_present
         Minimum present positive markers required for multi-gene prior classes
         (default ``2``; single-marker user classes require ``1``).
+    confident_threshold
+        Minimum posterior confidence required for ``status == 'confident'``
+        (default ``0.85``).
+    confident_margin
+        Minimum top-1 minus top-2 score margin required for ``status == 'confident'``
+        (default ``0.15``).
+    dual_lineage_threshold
+        Minimum unvetoed raw positive score (both overall and on non-shared markers)
+        of a competing non-subset lineage that demotes a call to ``'ambiguous'`` and
+        records that lineage in ``runner_up`` (default ``0.40``; ``0.0`` disables).
 
     Returns
     -------
-    Per-cell-type summary ``pd.DataFrame`` with counts, fractions, median scores,
-    confidence, margin, and matched marker counts.
+    Per-cell-type summary ``pd.DataFrame`` with counts, fractions, confident counts,
+    median scores, confidence, margin, and matched marker counts.
     """
     from sklearn.neighbors import NearestNeighbors
 
@@ -905,6 +997,12 @@ def annotate_cell_types(
         raise ValueError("temperature must be > 0.")
     if min_markers_present < 1:
         raise ValueError("min_markers_present must be >= 1.")
+    if not 0.0 <= confident_threshold <= 1.0:
+        raise ValueError("confident_threshold must be in [0, 1].")
+    if confident_margin < 0:
+        raise ValueError("confident_margin must be >= 0.")
+    if dual_lineage_threshold < 0:
+        raise ValueError("dual_lineage_threshold must be >= 0.")
 
     z_base: np.ndarray | None = None
     if use_rep is not None:
@@ -941,7 +1039,7 @@ def annotate_cell_types(
             g for info in prior_spec.values() for g in list(info["pos"]) + list(info["neg"])
         )
     )
-    y_raw, matched_names, gene_to_col, source_desc = _extract_marker_matrix_cp10k(
+    y_raw, matched_names, gene_to_col, source_desc, src_var_names = _extract_marker_matrix_cp10k(
         adata,
         all_req,
         raw_adata=raw_adata,
@@ -949,6 +1047,20 @@ def annotate_cell_types(
         layer=layer,
         case_sensitive=case_sensitive,
     )
+
+    if str(prior_meta.get("species", "")).lower() == "human" and _looks_like_mouse_symbols(
+        src_var_names
+    ):
+        prior_label = prior_meta.get("name") or prior_meta.get("title") or "selected prior"
+        warnings.warn(
+            f"Prior {prior_label!r} uses human HGNC gene symbols (species='human'), but "
+            f"{source_desc} appears to use mouse-style gene symbols. Non-1:1 mouse orthologs "
+            "(e.g. Ins1/Ins2 vs INS, H2-Aa/H2-Ab1 vs HLA-DR*, Fcgr4 vs FCGR3A, absent GNLY) "
+            "will be missed even with case_sensitive=False. Pass a mouse-matched dict, .json, "
+            "or .gmt marker prior for reliable mouse annotation.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     def _lookup_key(g: str) -> str:
         return g if case_sensitive else g.upper()
@@ -1122,7 +1234,8 @@ def annotate_cell_types(
                         float(unassigned_threshold) - 0.05 - 0.5 * excess,
                     )
 
-    # Step 5: Softmax-consistent probabilities, labels, confidence, and (C + 1) margin.
+    # Step 5: Softmax-consistent probabilities, labels, confidence, (C + 1) margin,
+    # calibrated reliability status, and runner_up.
     full_scores = np.concatenate(
         [np.full((n_cells, 1), float(unassigned_threshold), dtype=np.float32), sc_adj],
         axis=1,
@@ -1135,11 +1248,81 @@ def annotate_cell_types(
     arg = probs.argmax(axis=1)
     pred_arr = np.array([labels[i] for i in arg], dtype=object)
     conf = probs.max(axis=1).astype(np.float32)
-    part = np.partition(full_scores, -2, axis=1)
-    margin = np.maximum(part[:, -1] - part[:, -2], 0.0).astype(np.float32)
+
+    ar = np.arange(n_cells)
+    masked_scores = full_scores.copy()
+    masked_scores[ar, arg] = -np.inf
+    top2_idx = masked_scores.argmax(axis=1)
+    margin = np.maximum(full_scores[ar, arg] - full_scores[ar, top2_idx], 0.0).astype(np.float32)
+    runner_up_arr = np.array([labels[i] for i in top2_idx], dtype=object)
+
+    # Gate 'confident' on specific-marker firing (freq == 1) and no unvetoed dual-lineage conflict.
+    is_act = (act > 0.15).astype(np.float32)
+    spec_pm = pm * (pm.sum(axis=0, keepdims=True) == 1.0)
+    has_spec = spec_pm.sum(axis=1) > 0
+    spec_active = (is_act @ spec_pm.T) > 0
+
+    dual_conflict = np.zeros(n_cells, dtype=bool)
+    if dual_lineage_threshold > 0 and n_ct > 1:
+        for ci in range(n_ct):
+            rows = np.where(arg == (ci + 1))[0]
+            if len(rows) == 0:
+                continue
+            win_genes = pm[ci] > 0
+            best_c_sc = np.full(len(rows), -1.0, dtype=np.float32)
+            best_c_id = np.full(len(rows), -1, dtype=np.int32)
+            for c2 in range(n_ct):
+                if c2 == ci:
+                    continue
+                excl = (pm[c2] > 0) & (~win_genes)
+                n_excl = int(excl.sum())
+                if n_excl == 0:
+                    continue
+                excl_f = excl.astype(np.float32)
+                excl_w = pw[c2] * excl_f
+                excl_w_sum = float(excl_w.sum())
+                if excl_w_sum <= 1e-6:
+                    continue
+                pos_excl = (act[rows] @ excl_w) / excl_w_sum
+                n_excl_act = is_act[rows] @ excl_f
+                req_excl = 2.0 if n_excl >= 3 else 1.0
+                hit = (
+                    (pos_s[rows, c2] >= float(dual_lineage_threshold))
+                    & (pos_excl >= float(dual_lineage_threshold))
+                    & (n_excl_act >= req_excl)
+                    & (afrac[rows, c2] >= eff_quorum[0, c2])
+                )
+                better = hit & (pos_s[rows, c2] > best_c_sc)
+                if np.any(better):
+                    best_c_sc[better] = pos_s[rows[better], c2]
+                    best_c_id[better] = c2
+            hit_any = best_c_id >= 0
+            if np.any(hit_any):
+                dual_conflict[rows[hit_any]] = True
+                for r_local in np.where(hit_any)[0]:
+                    runner_up_arr[rows[r_local]] = cts[int(best_c_id[r_local])]
+
+    status_arr = np.full(n_cells, "ambiguous", dtype=object)
+    status_arr[arg == 0] = "unassigned"
+    assigned = arg > 0
+    assigned_ci = np.maximum(arg - 1, 0)
+    spec_ok = (~has_spec[assigned_ci]) | spec_active[ar, assigned_ci]
+    is_confident = (
+        assigned
+        & (conf >= float(confident_threshold))
+        & (margin >= float(confident_margin))
+        & spec_ok
+        & (~dual_conflict)
+    )
+    status_arr[is_confident] = "confident"
 
     present_cats = [lbl for lbl in labels if np.any(pred_arr == lbl)]
+    ru_cats = [lbl for lbl in labels if np.any(runner_up_arr == lbl)]
     adata.obs[key_added] = pd.Categorical(pred_arr, categories=present_cats)
+    adata.obs[f"{key_added}_status"] = pd.Categorical(
+        status_arr, categories=["confident", "ambiguous", "unassigned"]
+    )
+    adata.obs[f"{key_added}_runner_up"] = pd.Categorical(runner_up_arr, categories=ru_cats)
     adata.obs[f"{key_added}_confidence"] = conf
     adata.obs[f"{key_added}_margin"] = margin
     adata.obsm[f"{key_added}_probs"] = probs
@@ -1169,6 +1352,9 @@ def annotate_cell_types(
             "ood_k_core": int(ood_k_core),
             "temperature": float(temperature),
             "min_markers_present": int(min_markers_present),
+            "confident_threshold": float(confident_threshold),
+            "confident_margin": float(confident_margin),
+            "dual_lineage_threshold": float(dual_lineage_threshold),
         },
     }
 
@@ -1176,6 +1362,7 @@ def annotate_cell_types(
     for li, lbl in enumerate(labels):
         m = arg == li
         n_m = int(m.sum())
+        n_conf_m = int((m & is_confident).sum())
         if lbl == "Unassigned":
             pos_matched, pos_total, neg_matched = 0, 0, 0
             med_score = float(unassigned_threshold) if n_m else float("nan")
@@ -1190,6 +1377,8 @@ def annotate_cell_types(
                 "cell_type": lbl,
                 "n_cells": n_m,
                 "fraction": round(n_m / max(n_cells, 1), 4),
+                "n_confident": n_conf_m,
+                "confident_fraction": round(n_conf_m / n_m, 4) if n_m else np.nan,
                 "median_score": round(med_score, 4) if np.isfinite(med_score) else np.nan,
                 "median_confidence": round(float(np.median(conf[m])), 4) if n_m else np.nan,
                 "median_margin": round(float(np.median(margin[m])), 4) if n_m else np.nan,

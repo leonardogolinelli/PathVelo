@@ -4,6 +4,7 @@
   "source": "Cell Ontology canonical markers (PathVelo)",
   "source_url": "https://obophenotype.github.io/cell-ontology/",
   "title": "Human PBMC canonical lineages (Cell Ontology)",
+  "species": "human",
   "version": "1.0",
   "license": "CC BY 4.0",
   "license_url": "https://creativecommons.org/licenses/by/4.0/",
@@ -17,7 +18,7 @@
         "CD3D",
         "CD3E",
         "IL7R",
-        "LTB",
+        "CD40LG",
         "CD4",
         "TRAC"
       ],
@@ -34,6 +35,8 @@
       "pos": [
         "CD3D",
         "CD3E",
+        "IL7R",
+        "TRAC",
         "CD8A",
         "CD8B",
         "CCL5",
