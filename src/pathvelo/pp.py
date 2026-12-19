@@ -612,7 +612,13 @@ def program_overlap(
     shared = mask.T @ mask
     size = np.diag(shared)
     union = size[:, None] + size[None, :] - shared
-    names = pd.Index(adata.uns[names_key], name="program")
+    raw_names = adata.uns.get(names_key)
+    names = pd.Index(
+        [str(n) for n in raw_names]
+        if raw_names is not None and len(raw_names) == mask.shape[1]
+        else [f"GP_{i}" for i in range(mask.shape[1])],
+        name="program",
+    )
     return pd.DataFrame(shared / np.maximum(union, 1), index=names, columns=names)
 
 

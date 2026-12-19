@@ -346,3 +346,37 @@ def test_cli_run_splicing_and_labeling_end_to_end(tmp_path, capsys):
     assert rc_log == 0
     log_summary = json.loads(capsys.readouterr().out)
     assert any("does not look like raw integer counts" in w for w in log_summary["warnings"])
+
+    # 7. --skip-preprocess with varm['mask'] but without uns['terms'] falls back to GP_0..GP_{P-1}
+    no_terms = sim.copy()
+    no_terms.uns.pop("terms", None)
+    assert list(pv.pp.program_overlap(no_terms).index) == [
+        f"GP_{i}" for i in range(no_terms.varm["mask"].shape[1])
+    ]
+    no_terms_path = tmp_path / "no_terms.h5ad"
+    no_terms.write_h5ad(no_terms_path)
+    out_noterms = tmp_path / "run_no_terms"
+    rc_nt = cli.main(
+        [
+            "run",
+            str(no_terms_path),
+            "--out",
+            str(out_noterms),
+            "--skip-preprocess",
+            "--epochs-vae",
+            "1",
+            "--epochs-velocity",
+            "1",
+            "--fit-residual",
+            "none",
+            "--no-pseudotime",
+            "--no-plots",
+            "--no-save-adata",
+            "--device",
+            "cpu",
+            "--json",
+        ]
+    )
+    assert rc_nt == 0
+    nt_summary = json.loads(capsys.readouterr().out)
+    assert nt_summary["data"]["n_programs"] == no_terms.varm["mask"].shape[1]
