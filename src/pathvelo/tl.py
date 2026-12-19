@@ -7,7 +7,9 @@ of :class:`pathvelo.PathVelo`.
 from __future__ import annotations
 
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -17,6 +19,7 @@ from anndata import AnnData
 from scipy import stats
 from scipy.sparse.csgraph import connected_components
 
+from . import pp
 from ._utils import bh_adjust, feature_names, get_matrix
 
 _SPACES = ("program", "gene")
@@ -580,3 +583,619 @@ def pseudotime(
         adata.obsp["velocity_transitions_backward"] = t_bwd
 
     return adata.obs[[key_added, root_key, terminal_key]].copy()
+
+
+# ------------------------------------------------ prior-guided cell annotation
+
+
+def _row_knn_transition(z: np.ndarray, k: int) -> sp.csr_matrix:
+    """Row-normalised Gaussian-weighted kNN transition matrix (excluding self)."""
+    from sklearn.neighbors import NearestNeighbors
+
+    n = int(z.shape[0])
+    if n <= 1:
+        return sp.identity(n, dtype=np.float32, format="csr")
+    k_eff = min(int(k), n - 1)
+    nn = NearestNeighbors(n_neighbors=k_eff + 1, metric="euclidean", n_jobs=-1)
+    nn.fit(z)
+    dists, idx = nn.kneighbors(z)
+    dists = dists[:, 1:]
+    idx = idx[:, 1:]
+    sigma = np.maximum(np.median(dists, axis=1, keepdims=True), 1e-3)
+    w = np.exp(-0.5 * (dists / sigma) ** 2)
+    w /= np.maximum(w.sum(axis=1, keepdims=True), 1e-12)
+    rows = np.repeat(np.arange(n, dtype=np.int64), k_eff)
+    return sp.csr_matrix(
+        (w.ravel().astype(np.float32), (rows, idx.ravel().astype(np.int64))),
+        shape=(n, n),
+    )
+
+
+def _subtract_bimodal_ambient(
+    y: np.ndarray,
+    fnames: list[str],
+    batches: np.ndarray | None,
+    *,
+    q10_min: float = 0.25,
+    peak_jump_min: float = 2.5,
+) -> tuple[np.ndarray, dict[str, list[str]]]:
+    """Per-batch bimodal ambient-soup floor subtraction (safe for unimodal cohorts)."""
+    y_out = y.astype(np.float32, copy=True)
+    soup_log: dict[str, list[str]] = {}
+    if batches is None:
+        groups: list[tuple[str, np.ndarray]] = [("_all", np.ones(len(y), dtype=bool))]
+    else:
+        b_str = np.asarray(batches, dtype=str)
+        groups = [(str(b), b_str == b) for b in np.unique(b_str)]
+
+    for bname, mask in groups:
+        if int(mask.sum()) < 20:
+            continue
+        sub = y_out[mask]
+        q10 = np.quantile(sub, 0.10, axis=0)
+        q50 = np.quantile(sub, 0.50, axis=0)
+        q99 = np.quantile(sub, 0.99, axis=0)
+        is_soup = (q10 > q10_min) & ((q99 - q50) > peak_jump_min)
+        if np.any(is_soup):
+            y_out[np.ix_(mask, is_soup)] = np.maximum(sub[:, is_soup] - q10[None, is_soup], 0.0)
+            soup_log[bname] = [f"{fnames[j]}(-{q10[j]:.2f})" for j in np.where(is_soup)[0]]
+    return y_out, soup_log
+
+
+def _extract_marker_matrix_cp10k(
+    adata: AnnData,
+    requested_genes: list[str],
+    *,
+    raw_adata: AnnData | None,
+    use_raw: bool | None,
+    layer: str | None,
+    case_sensitive: bool,
+) -> tuple[np.ndarray, list[str], dict[str, int], str]:
+    """Extract zero-anchored ``log1p(CP10K)`` expression strictly for present marker genes."""
+    pre_meta = adata.uns.get("pathvelo_preprocess")
+    is_pre_expr = isinstance(pre_meta, Mapping) and pre_meta.get("mode") == "expression"
+
+    source_desc: str
+    from_adata_x = False
+    use_pre_cp10k = False
+
+    if raw_adata is not None:
+        if raw_adata.n_obs != adata.n_obs:
+            raise ValueError(
+                f"raw_adata has {raw_adata.n_obs} cells but adata has {adata.n_obs} cells."
+            )
+        if not raw_adata.obs_names.equals(adata.obs_names):
+            raise ValueError("raw_adata.obs_names must match adata.obs_names in the same order.")
+        if layer is not None:
+            if layer not in raw_adata.layers:
+                raise KeyError(f"raw_adata.layers[{layer!r}] not found.")
+            src_mat = raw_adata.layers[layer]
+            src_uns: Mapping[str, Any] = raw_adata.uns
+            from_x = False
+            source_desc = f"raw_adata.layers[{layer!r}]"
+        else:
+            src_mat = raw_adata.X
+            src_uns = raw_adata.uns
+            from_x = True
+            source_desc = "raw_adata.X"
+        src_var_names = [str(g) for g in raw_adata.var_names]
+    elif layer is not None:
+        if layer not in adata.layers:
+            raise KeyError(f"adata.layers[{layer!r}] not found.")
+        if is_pre_expr and adata.n_vars <= 4000:
+            warnings.warn(
+                f"Reading markers from adata.layers[{layer!r}] on an HVG-subsetted AnnData "
+                f"({adata.n_vars} genes); library sums over subsetted HVGs can inflate CP10K. "
+                "Prefer adata.raw (via pp.preprocess(..., save_raw=True)) or pass raw_adata=.",
+                UserWarning,
+                stacklevel=3,
+            )
+        src_mat = adata.layers[layer]
+        src_uns = adata.uns
+        from_x = False
+        src_var_names = [str(g) for g in adata.var_names]
+        source_desc = f"adata.layers[{layer!r}]"
+    elif use_raw is not False and adata.raw is not None:
+        src_mat = adata.raw.X
+        src_uns = {}
+        from_x = False
+        src_var_names = [str(g) for g in adata.raw.var_names]
+        source_desc = "adata.raw.X"
+        use_pre_cp10k = bool(is_pre_expr and pre_meta.get("raw_saved_cp10k"))
+    else:
+        src_mat = adata.X
+        src_uns = adata.uns
+        from_x = True
+        from_adata_x = True
+        src_var_names = [str(g) for g in adata.var_names]
+        source_desc = "adata.X"
+
+    if src_mat is None:
+        raise ValueError(f"Marker source {source_desc} is None.")
+
+    # Map requested markers to source column indices (optional case-insensitive lookup).
+    lookup: dict[str, int] = {}
+    for idx, g in enumerate(src_var_names):
+        key = g if case_sensitive else g.upper()
+        if key not in lookup:
+            lookup[key] = idx
+
+    matched_names: list[str] = []
+    matched_cols: list[int] = []
+    gene_to_col: dict[str, int] = {}
+    for g in requested_genes:
+        key = g if case_sensitive else g.upper()
+        if key in lookup:
+            col = lookup[key]
+            if key not in gene_to_col:
+                gene_to_col[key] = len(matched_names)
+                matched_names.append(src_var_names[col])
+                matched_cols.append(col)
+
+    if not matched_cols:
+        return np.zeros((adata.n_obs, 0), dtype=np.float32), [], {}, source_desc
+
+    scale_kind, _ = pp._classify_expression_scale(src_mat, src_uns, from_x=from_x)
+    if scale_kind == "scaled_negative":
+        raise ValueError(
+            f"annotate_cell_types() requires raw counts or non-negative log1p expression, but "
+            f"{source_desc} contains negative values (appears z-scored/centered). Pass "
+            "raw_adata=..., layer='counts', or run pp.preprocess(..., save_raw=True)."
+        )
+
+    sub_raw = src_mat[:, matched_cols]
+    sub = sub_raw.toarray() if sp.issparse(sub_raw) else np.asarray(sub_raw)
+
+    if use_pre_cp10k and scale_kind == "log1p":
+        y = np.clip(sub.astype(np.float32, copy=False), 0.0, None)
+    elif scale_kind in ("raw_counts", "non_integer_counts"):
+        # Compute full-matrix library sizes without densifying sparse matrices.
+        if sp.issparse(src_mat):
+            lib = np.asarray(src_mat.sum(axis=1)).ravel().astype(np.float64)
+        else:
+            lib = np.asarray(src_mat, dtype=np.float64).sum(axis=1)
+        scale = 1e4 / np.maximum(lib, 1.0)
+        y = np.log1p(np.maximum(sub.astype(np.float64) * scale[:, None], 0.0)).astype(np.float32)
+    elif scale_kind == "normalized_linear":
+        y = np.log1p(np.maximum(sub.astype(np.float64), 0.0)).astype(np.float32)
+    else:
+        # Already log1p; analytically rescale back to exact log1p(CP10K) if coming from
+        # pp.preprocess(mode='expression') median target_sum != 1e4.
+        y_f = np.maximum(sub.astype(np.float64), 0.0)
+        if (
+            from_adata_x
+            and is_pre_expr
+            and pre_meta.get("logged")
+            and pre_meta.get("target_sum") is not None
+        ):
+            ts = float(pre_meta["target_sum"])
+            if ts > 0 and abs(ts - 1e4) > 1e-3:
+                y_f = np.log1p((1e4 / ts) * np.expm1(y_f))
+        y = y_f.astype(np.float32)
+
+    return y, matched_names, gene_to_col, source_desc
+
+
+def annotate_cell_types(
+    adata: AnnData,
+    prior: str | Path | Mapping[str, Sequence[str] | Mapping[str, Sequence[str]]],
+    *,
+    use_rep: str | None = "X_pathvelo",
+    batch_key: str | None = None,
+    raw_adata: AnnData | None = None,
+    use_raw: bool | None = None,
+    layer: str | None = None,
+    key_added: str = "pathvelo_cell_type",
+    case_sensitive: bool = False,
+    n_neighbors: int = 15,
+    n_diffusion_steps: int = 2,
+    marker_block_weight: float = 0.35,
+    ambient_correction: bool = True,
+    neg_weight: float = 0.85,
+    neg_threshold: float = 0.30,
+    quorum: float = 0.35,
+    unassigned_threshold: float = 0.25,
+    ood_core_score: float = 0.45,
+    ood_dist_ratio: float = 2.6,
+    ood_k_core: int = 10,
+    temperature: float = 12.0,
+    min_markers_present: int = 2,
+) -> pd.DataFrame:
+    """Unsupervised, prior-guided marker annotation in PathVelo gene-program space.
+
+    Scores each cell against a positive/negative cell-type marker prior (built-in
+    CC BY 4.0 pack, local ``.json`` / HuBMAP ASCT+B / ``.gmt`` file, or custom
+    dict) using zero-anchored ``log1p(CP10K)`` expression denoised across
+    ``adata.obsm[use_rep]`` (default ``'X_pathvelo'``). Requires zero labeled
+    training cells and stays invariant under skewed or missing-cell-type cohorts.
+
+    Modifies ``adata`` in place, writing:
+
+    - ``adata.obs[key_added]``: predicted labels (including ``'Unassigned'`` for
+      novel/uncovered populations), guaranteed equal to ``labels[probs.argmax(axis=1)]``.
+    - ``adata.obs[f'{key_added}_confidence']``: softmax posterior probability of the
+      assigned label.
+    - ``adata.obs[f'{key_added}_margin']``: top-1 minus top-2 score margin across all
+      ``C + 1`` outcomes (``Unassigned`` + canonical types); low values surface
+      dual-lineage (e.g. NKT), transitional, or doublet states.
+    - ``adata.obsm[f'{key_added}_probs']``: ``(n_obs, C + 1)`` calibrated probabilities
+      ordered as ``adata.uns[key_added]['labels']``.
+    - ``adata.obsm[f'{key_added}_scores']``: ``(n_obs, C)`` OOD-adjusted marker scores.
+    - ``adata.uns[key_added]``: labels, marker coverage, ambient soup log, and provenance.
+
+    Parameters
+    ----------
+    adata
+        Annotated data, typically after :func:`pathvelo.pp.preprocess` and
+        ``model.annotate()``. Modified in place.
+    prior
+        Built-in prior pack name (``"pbmc"``, ``"immune"``, ``"asctb_pancreas"``,
+        ``"asctb_lung"``; see :func:`pathvelo.pp.list_builtin_cell_type_priors`),
+        path to a ``.json`` / HuBMAP ASCT+B / ``.gmt`` file, or a Python mapping
+        ``{cell_type: ['G1', 'G2']}`` or ``{cell_type: {'pos': [...], 'neg': [...]}}``.
+    use_rep
+        ``adata.obsm`` key used to denoise single-cell dropout and detect OOD clusters
+        (default ``'X_pathvelo'``). Pass ``'X_pca'`` or ``None`` (marker-only).
+    batch_key
+        Optional ``adata.obs`` batch column for per-batch bimodal ambient-soup
+        subtraction. Defaults to ``adata.uns['pathvelo_preprocess']['batch_key']``
+        when present in ``adata.obs``.
+    raw_adata
+        Optional unsubsetted ``AnnData`` providing full-transcriptome marker genes.
+    use_raw
+        Whether to read marker genes from ``adata.raw`` when present (default ``None``
+        uses ``adata.raw`` automatically unless ``raw_adata`` or ``layer`` is given).
+    layer
+        Optional layer name for marker expression.
+    key_added
+        Prefix for fields written to ``adata.obs``, ``adata.obsm``, and ``adata.uns``.
+    case_sensitive
+        Whether marker-gene matching is case-sensitive (default ``False``).
+    n_neighbors
+        Number of neighbours in the manifold denoising kNN graph (default ``15``).
+    n_diffusion_steps
+        Manifold denoising steps (default ``2``: Stage 1 pure ``use_rep`` dropout
+        rescue, then Stage 2 specificity-weighted hybrid graph). Set ``0`` to disable.
+    marker_block_weight
+        Relative L2 norm weight of the Stage-2 specificity-weighted marker block
+        appended to ``use_rep`` (default ``0.35``; ``0.0`` uses pure ``use_rep``).
+    ambient_correction
+        If ``True`` (default), subtract per-batch ambient floor ``q10`` strictly for
+        bimodal soup genes satisfying ``q10 > 0.25`` and ``q99 - q50 > 2.5``.
+    neg_weight, neg_threshold
+        Strength and activation floor for explicit negative-marker exclusions.
+    quorum
+        Minimum active-marker fraction (raised to ``2 / n_pos`` whenever ``n_pos >= 3``).
+    unassigned_threshold
+        Score threshold below which cells abstain as ``'Unassigned'`` (default ``0.25``).
+    ood_core_score, ood_dist_ratio, ood_k_core
+        High-quorum core-NN OOD abstention parameters (set ``ood_dist_ratio=0`` to disable).
+    temperature
+        Softmax inverse temperature mapping scores to probabilities (default ``12.0``).
+    min_markers_present
+        Minimum present positive markers required for multi-gene prior classes
+        (default ``2``; single-marker user classes require ``1``).
+
+    Returns
+    -------
+    Per-cell-type summary ``pd.DataFrame`` with counts, fractions, median scores,
+    confidence, margin, and matched marker counts.
+    """
+    from sklearn.neighbors import NearestNeighbors
+
+    if adata.n_obs == 0:
+        raise ValueError("adata contains 0 cells.")
+    if n_neighbors < 1:
+        raise ValueError("n_neighbors must be >= 1.")
+    if n_diffusion_steps < 0:
+        raise ValueError("n_diffusion_steps must be >= 0.")
+    if marker_block_weight < 0:
+        raise ValueError("marker_block_weight must be >= 0.")
+    if neg_weight < 0:
+        raise ValueError("neg_weight must be >= 0.")
+    if not 0.0 <= neg_threshold <= 1.25:
+        raise ValueError("neg_threshold must be in [0, 1.25].")
+    if not 0.0 <= quorum <= 1.0:
+        raise ValueError("quorum must be in [0, 1].")
+    if ood_dist_ratio < 0:
+        raise ValueError("ood_dist_ratio must be >= 0.")
+    if ood_k_core < 1:
+        raise ValueError("ood_k_core must be >= 1.")
+    if temperature <= 0:
+        raise ValueError("temperature must be > 0.")
+    if min_markers_present < 1:
+        raise ValueError("min_markers_present must be >= 1.")
+
+    z_base: np.ndarray | None = None
+    if use_rep is not None:
+        if use_rep not in adata.obsm:
+            raise KeyError(
+                f"adata.obsm[{use_rep!r}] not found; run model.annotate() first or pass "
+                "use_rep='X_pca' / use_rep=None."
+            )
+        z_base = np.asarray(adata.obsm[use_rep], dtype=np.float32)
+        if z_base.ndim != 2 or z_base.shape[0] != adata.n_obs:
+            raise ValueError(f"adata.obsm[{use_rep!r}] has invalid shape {z_base.shape}.")
+
+    # Resolve optional batch vector for ambient soup subtraction.
+    eff_batch_key = batch_key
+    if eff_batch_key is None:
+        pre_meta = adata.uns.get("pathvelo_preprocess")
+        if isinstance(pre_meta, Mapping):
+            bk = pre_meta.get("batch_key")
+            if isinstance(bk, str) and bk in adata.obs and not adata.obs[bk].isna().any():
+                eff_batch_key = bk
+    batches: np.ndarray | None = None
+    if eff_batch_key is not None:
+        if eff_batch_key not in adata.obs:
+            raise KeyError(f"adata.obs[{eff_batch_key!r}] not found.")
+        if adata.obs[eff_batch_key].isna().any():
+            raise ValueError(f"adata.obs[{eff_batch_key!r}] contains missing (NaN) batch labels.")
+        batches = adata.obs[eff_batch_key].astype(str).to_numpy()
+
+    prior_spec, prior_meta = pp._resolve_cell_type_prior(prior)
+
+    # Collect union of all requested marker symbols preserving deterministic order.
+    all_req: list[str] = list(
+        dict.fromkeys(
+            g for info in prior_spec.values() for g in list(info["pos"]) + list(info["neg"])
+        )
+    )
+    y_raw, matched_names, gene_to_col, source_desc = _extract_marker_matrix_cp10k(
+        adata,
+        all_req,
+        raw_adata=raw_adata,
+        use_raw=use_raw,
+        layer=layer,
+        case_sensitive=case_sensitive,
+    )
+
+    def _lookup_key(g: str) -> str:
+        return g if case_sensitive else g.upper()
+
+    cts: list[str] = []
+    dropped_cts: list[str] = []
+    used_markers: dict[str, dict[str, list[str]]] = {}
+    missing_markers: dict[str, list[str]] = {}
+    total_pos_req = 0
+    total_pos_hit = 0
+
+    for ct, info in prior_spec.items():
+        pos_req = info["pos"]
+        neg_req = info["neg"]
+        pos_hit = [g for g in pos_req if _lookup_key(g) in gene_to_col]
+        neg_hit = [g for g in neg_req if _lookup_key(g) in gene_to_col]
+        pos_miss = [g for g in pos_req if _lookup_key(g) not in gene_to_col]
+        total_pos_req += len(pos_req)
+        total_pos_hit += len(pos_hit)
+        req = 1 if len(pos_req) == 1 else min_markers_present
+        if len(pos_hit) >= req:
+            cts.append(ct)
+            used_markers[ct] = {
+                "pos": [matched_names[gene_to_col[_lookup_key(g)]] for g in pos_hit],
+                "neg": [matched_names[gene_to_col[_lookup_key(g)]] for g in neg_hit],
+            }
+            if pos_miss:
+                missing_markers[ct] = pos_miss
+        else:
+            dropped_cts.append(ct)
+            missing_markers[ct] = pos_miss
+
+    if not cts:
+        raise ValueError(
+            f"No cell types in prior had enough matched markers in {source_desc} "
+            f"(matched {len(matched_names)}/{len(all_req)} markers). Check gene symbols, "
+            "pass raw_adata=..., or run pp.preprocess(..., mode='expression', save_raw=True)."
+        )
+
+    miss_frac = 1.0 - (total_pos_hit / max(total_pos_req, 1))
+    if dropped_cts or miss_frac > 0.20:
+        warnings.warn(
+            f"Matched {total_pos_hit}/{total_pos_req} ({1.0 - miss_frac:.1%}) prior positive "
+            f"markers in {source_desc}"
+            + (
+                f"; dropped {len(dropped_cts)} cell type(s) ({dropped_cts[:5]})"
+                if dropped_cts
+                else ""
+            )
+            + ". For full marker coverage after HVG subsetting, keep save_raw=True in "
+            "pp.preprocess(..., mode='expression') or pass raw_adata=...",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    n_cells, n_feat = y_raw.shape
+    n_ct = len(cts)
+    pm = np.zeros((n_ct, n_feat), dtype=np.float32)
+    nm = np.zeros((n_ct, n_feat), dtype=np.float32)
+    for ci, ct in enumerate(cts):
+        for g in prior_spec[ct]["pos"]:
+            k = _lookup_key(g)
+            if k in gene_to_col:
+                pm[ci, gene_to_col[k]] = 1.0
+        for g in prior_spec[ct]["neg"]:
+            k = _lookup_key(g)
+            if k in gene_to_col and pm[ci, gene_to_col[k]] == 0.0:
+                nm[ci, gene_to_col[k]] = 1.0
+
+    # Step 1: Safe bimodal ambient soup subtraction.
+    if ambient_correction:
+        y_clean, soup_log = _subtract_bimodal_ambient(y_raw, matched_names, batches)
+    else:
+        y_clean, soup_log = y_raw.astype(np.float32, copy=True), {}
+
+    # Step 2: Two-stage specificity-weighted hybrid diffusion on use_rep.
+    tau_amb = 0.05
+    kappa = 0.50
+    norm_den = float(np.log1p(4.0 / kappa))
+    y_bar = y_clean.astype(np.float32, copy=True)
+    z_graph: np.ndarray | None = None
+    if z_base is not None and n_diffusion_steps > 0 and n_cells > 1:
+        p1 = _row_knn_transition(z_base, k=n_neighbors)
+        y1 = 0.25 * y_clean + 0.75 * (p1 @ y_clean)
+        if n_diffusion_steps >= 2 and marker_block_weight > 0.0:
+            y_hyb_in = 0.35 * y_clean + 0.65 * y1
+            act_hyb = np.clip(
+                np.log1p(np.maximum(y_hyb_in - tau_amb, 0.0) / kappa) / norm_den,
+                0.0,
+                1.25,
+            ).astype(np.float32)
+            freq_m = np.maximum(pm.sum(axis=0), 1.0)
+            is_neg_m = (nm.sum(axis=0) > 0).astype(np.float32)
+            g_spec = (1.0 / freq_m) * (1.0 + 1.5 * is_neg_m)
+            m_block = act_hyb * g_spec[None, :]
+            z_norm = float(np.median(np.linalg.norm(z_base, axis=1)))
+            m_norm = float(np.median(np.linalg.norm(m_block, axis=1)))
+            if z_norm > 1e-6 and m_norm > 1e-6:
+                scale = (float(marker_block_weight) * z_norm) / m_norm
+                z_graph = np.hstack([z_base, m_block * scale]).astype(np.float32)
+                p2 = _row_knn_transition(z_graph, k=n_neighbors)
+            else:
+                z_graph = z_base
+                p2 = p1
+            y_bar = y_clean.astype(np.float32, copy=True)
+            for _ in range(n_diffusion_steps):
+                y_bar = 0.25 * y_bar + 0.75 * (p2 @ y_bar)
+        else:
+            z_graph = z_base
+            y_bar = y1
+            for _ in range(n_diffusion_steps - 1):
+                y_bar = 0.25 * y_bar + 0.75 * (p1 @ y_bar)
+    elif z_base is not None:
+        z_graph = z_base
+
+    # Step 3: Zero-anchored soft-capped activation + IDF pos + thresholded veto + 2-marker quorum.
+    act = np.clip(
+        np.log1p(np.maximum(y_bar - tau_amb, 0.0) / kappa) / norm_den,
+        0.0,
+        1.25,
+    ).astype(np.float32)
+
+    n_pos = np.maximum(pm.sum(axis=1), 1.0)
+    freq = np.maximum(pm.sum(axis=0), 1.0)
+    pw = pm * (1.0 / np.sqrt(freq))[None, :]
+    pw /= np.maximum(pw.sum(axis=1, keepdims=True), 1e-6)
+
+    pos_s = act @ pw.T
+    if nm.sum() > 0 and neg_weight > 0:
+        neg_s = float(neg_weight) * (np.maximum(act - float(neg_threshold), 0.0) @ nm.T)
+    else:
+        neg_s = np.zeros_like(pos_s)
+
+    afrac = ((act > 0.15).astype(np.float32) @ pm.T) / n_pos[None, :]
+    eff_quorum = np.where(n_pos >= 3.0, np.maximum(float(quorum), 2.0 / n_pos), float(quorum))[
+        None, :
+    ]
+    qpen = np.where(afrac < eff_quorum, (eff_quorum - afrac) * 1.5, 0.0)
+    sc_mat = (pos_s - neg_s - qpen).astype(np.float32)
+
+    # Step 4: High-quorum core-NN OOD penalty across ALL (i, c) pairs >= unassigned_threshold.
+    sc_adj = sc_mat.copy()
+    best_i = sc_mat.argmax(axis=1)
+    best_v = sc_mat.max(axis=1)
+    if z_graph is not None and ood_dist_ratio > 0 and n_cells > 1:
+        for ci in range(n_ct):
+            high_q = (afrac[:, ci] > 0.55) if n_pos[ci] >= 4.0 else (afrac[:, ci] >= 0.50)
+            core = (best_i == ci) & (best_v >= float(ood_core_score)) & high_q
+            n_core = int(core.sum())
+            if n_core < max(10, int(ood_k_core) + 1):
+                continue
+            k_eff = min(int(ood_k_core), n_core - 1)
+            z_core = z_graph[core]
+            nn_core = NearestNeighbors(n_neighbors=k_eff + 1, metric="euclidean", n_jobs=-1)
+            nn_core.fit(z_core)
+            d_cc, _ = nn_core.kneighbors(z_core, n_neighbors=k_eff + 1)
+            med_d = max(float(np.median(d_cc[:, 1:].mean(axis=1))), 1e-3)
+
+            cand = (~core) & (sc_mat[:, ci] >= float(unassigned_threshold))
+            if np.any(cand):
+                idx_c = np.where(cand)[0]
+                d_cand, _ = nn_core.kneighbors(z_graph[idx_c], n_neighbors=k_eff)
+                cand_mean_d = d_cand.mean(axis=1)
+                thresh_d = float(ood_dist_ratio) * med_d
+                ood_mask = cand_mean_d > thresh_d
+                if np.any(ood_mask):
+                    excess = cand_mean_d[ood_mask] / thresh_d - 1.0
+                    ood_idx = idx_c[ood_mask]
+                    sc_adj[ood_idx, ci] = np.minimum(
+                        sc_adj[ood_idx, ci],
+                        float(unassigned_threshold) - 0.05 - 0.5 * excess,
+                    )
+
+    # Step 5: Softmax-consistent probabilities, labels, confidence, and (C + 1) margin.
+    full_scores = np.concatenate(
+        [np.full((n_cells, 1), float(unassigned_threshold), dtype=np.float32), sc_adj],
+        axis=1,
+    )
+    logits = float(temperature) * full_scores
+    ex = np.exp(logits - logits.max(axis=1, keepdims=True))
+    probs = (ex / np.maximum(ex.sum(axis=1, keepdims=True), 1e-12)).astype(np.float32)
+
+    labels = ["Unassigned"] + cts
+    arg = probs.argmax(axis=1)
+    pred_arr = np.array([labels[i] for i in arg], dtype=object)
+    conf = probs.max(axis=1).astype(np.float32)
+    part = np.partition(full_scores, -2, axis=1)
+    margin = np.maximum(part[:, -1] - part[:, -2], 0.0).astype(np.float32)
+
+    present_cats = [lbl for lbl in labels if np.any(pred_arr == lbl)]
+    adata.obs[key_added] = pd.Categorical(pred_arr, categories=present_cats)
+    adata.obs[f"{key_added}_confidence"] = conf
+    adata.obs[f"{key_added}_margin"] = margin
+    adata.obsm[f"{key_added}_probs"] = probs
+    adata.obsm[f"{key_added}_scores"] = sc_adj
+    adata.uns[key_added] = {
+        "labels": labels,
+        "cell_types": cts,
+        "dropped_cell_types": dropped_cts,
+        "source": source_desc,
+        "use_rep": use_rep,
+        "batch_key": eff_batch_key,
+        "used_markers": used_markers,
+        "missing_markers": missing_markers,
+        "soup_subtracted": soup_log,
+        "prior_metadata": prior_meta,
+        "params": {
+            "n_neighbors": int(n_neighbors),
+            "n_diffusion_steps": int(n_diffusion_steps),
+            "marker_block_weight": float(marker_block_weight),
+            "ambient_correction": bool(ambient_correction),
+            "neg_weight": float(neg_weight),
+            "neg_threshold": float(neg_threshold),
+            "quorum": float(quorum),
+            "unassigned_threshold": float(unassigned_threshold),
+            "ood_core_score": float(ood_core_score),
+            "ood_dist_ratio": float(ood_dist_ratio),
+            "ood_k_core": int(ood_k_core),
+            "temperature": float(temperature),
+            "min_markers_present": int(min_markers_present),
+        },
+    }
+
+    summary_rows = []
+    for li, lbl in enumerate(labels):
+        m = arg == li
+        n_m = int(m.sum())
+        if lbl == "Unassigned":
+            pos_matched, pos_total, neg_matched = 0, 0, 0
+            med_score = float(unassigned_threshold) if n_m else float("nan")
+        else:
+            ci = li - 1
+            pos_matched = len(used_markers[lbl]["pos"])
+            pos_total = len(prior_spec[lbl]["pos"])
+            neg_matched = len(used_markers[lbl]["neg"])
+            med_score = float(np.median(sc_adj[m, ci])) if n_m else float("nan")
+        summary_rows.append(
+            {
+                "cell_type": lbl,
+                "n_cells": n_m,
+                "fraction": round(n_m / max(n_cells, 1), 4),
+                "median_score": round(med_score, 4) if np.isfinite(med_score) else np.nan,
+                "median_confidence": round(float(np.median(conf[m])), 4) if n_m else np.nan,
+                "median_margin": round(float(np.median(margin[m])), 4) if n_m else np.nan,
+                "pos_markers_matched": pos_matched,
+                "pos_markers_total": pos_total,
+                "neg_markers_matched": neg_matched,
+            }
+        )
+    return pd.DataFrame(summary_rows)

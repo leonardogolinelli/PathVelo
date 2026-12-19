@@ -1,0 +1,163 @@
+{
+  "format": "pathvelo_cell_type_prior_v1",
+  "name": "asctb_pancreas",
+  "source": "HuBMAP ASCT+B",
+  "source_url": "https://purl.humanatlas.io/asct-b/pancreas",
+  "title": "pancreas (v1.5) graph data",
+  "version": "v1.5",
+  "license": "CC BY 4.0",
+  "license_url": "https://creativecommons.org/licenses/by/4.0/",
+  "build_params": {
+    "min_genes": 3,
+    "drop_subsets": true,
+    "hgnc_resolved": true
+  },
+  "cell_types": {
+    "Acinar cell": {
+      "cl_id": "CL:0002064",
+      "pos": [
+        "AMY2A",
+        "CELA3A",
+        "CTRB1",
+        "KRT18",
+        "KRT8",
+        "PRSS1"
+      ],
+      "neg": []
+    },
+    "Adipocyte": {
+      "cl_id": "CL:0000136",
+      "pos": [
+        "FABP4",
+        "LIPE",
+        "PNLIP"
+      ],
+      "neg": []
+    },
+    "Alpha cell": {
+      "cl_id": "CL:0000171",
+      "pos": [
+        "ARX",
+        "CHGA",
+        "GCG",
+        "IRX2",
+        "SYP",
+        "UCHL1"
+      ],
+      "neg": []
+    },
+    "B lymphocyte": {
+      "cl_id": "CL:0000236",
+      "pos": [
+        "CD19",
+        "MS4A1",
+        "PTPRC"
+      ],
+      "neg": []
+    },
+    "Beta cell": {
+      "cl_id": "CL:0000169",
+      "pos": [
+        "CHGA",
+        "ENTPD3",
+        "INS",
+        "MAFA",
+        "NKX6-1",
+        "PDX1",
+        "SYP",
+        "UCHL1"
+      ],
+      "neg": []
+    },
+    "Delta cell": {
+      "cl_id": "CL:0000173",
+      "pos": [
+        "CHGA",
+        "HHEX",
+        "SST",
+        "SYP",
+        "UCHL1"
+      ],
+      "neg": []
+    },
+    "Enterochromaffin cell": {
+      "cl_id": "CL:0000577",
+      "pos": [
+        "CHGA",
+        "SYP",
+        "TPH1"
+      ],
+      "neg": []
+    },
+    "Epsilon cell": {
+      "cl_id": "CL:0005019",
+      "pos": [
+        "CHGA",
+        "GHRL",
+        "SYP",
+        "UCHL1"
+      ],
+      "neg": []
+    },
+    "Gastrin cell": {
+      "cl_id": "CL:0000509",
+      "pos": [
+        "CHGA",
+        "GAST",
+        "SYP"
+      ],
+      "neg": []
+    },
+    "Macrophage": {
+      "cl_id": "CL:0000235",
+      "pos": [
+        "AIF1",
+        "CD163",
+        "CD68",
+        "MRC1"
+      ],
+      "neg": []
+    },
+    "PP cell": {
+      "cl_id": "CL:0002275",
+      "pos": [
+        "CHGA",
+        "PPY",
+        "SYP",
+        "UCHL1"
+      ],
+      "neg": []
+    },
+    "Pancreatic stellate cell": {
+      "cl_id": "CL:0002410",
+      "pos": [
+        "ACTA2",
+        "HOXC8",
+        "HOXC9",
+        "LAMA2",
+        "PDGFRB"
+      ],
+      "neg": []
+    },
+    "Simple columnar epithelial cell": {
+      "cl_id": "CL:0000146",
+      "pos": [
+        "CFTR",
+        "KRT19",
+        "KRT7",
+        "PDX1"
+      ],
+      "neg": []
+    },
+    "T lymphocyte": {
+      "cl_id": "CL:0000084",
+      "pos": [
+        "CD3E",
+        "CD4",
+        "CD8A",
+        "PTPRC"
+      ],
+      "neg": []
+    }
+  }
+}

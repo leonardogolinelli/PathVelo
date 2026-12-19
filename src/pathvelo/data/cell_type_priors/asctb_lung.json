@@ -1,0 +1,871 @@
+{
+  "format": "pathvelo_cell_type_prior_v1",
+  "name": "asctb_lung",
+  "source": "HuBMAP ASCT+B",
+  "source_url": "https://purl.humanatlas.io/asct-b/lung",
+  "title": "lung (v1.6) graph data",
+  "version": "v1.6",
+  "license": "CC BY 4.0",
+  "license_url": "https://creativecommons.org/licenses/by/4.0/",
+  "build_params": {
+    "min_genes": 3,
+    "drop_subsets": true,
+    "hgnc_resolved": true
+  },
+  "cell_types": {
+    "B cell": {
+      "cl_id": "CL:0000236",
+      "pos": [
+        "BANK1",
+        "CD19",
+        "CD22",
+        "CD53",
+        "CD79A",
+        "CORO1A",
+        "MS4A1",
+        "PTPRC"
+      ],
+      "neg": []
+    },
+    "CAP1 general capillary gCap": {
+      "cl_id": "CL:4028002",
+      "pos": [
+        "APLNR",
+        "CLDN5",
+        "CLEC14A",
+        "DTL",
+        "ECSCR",
+        "GPIHBP1",
+        "IL7R",
+        "NOTCH4",
+        "PLVAP"
+      ],
+      "neg": []
+    },
+    "CAP2 aerocyte capillary aCap": {
+      "cl_id": "CL:4028003",
+      "pos": [
+        "APLN",
+        "CA4",
+        "CLDN5",
+        "CLEC14A",
+        "ECSCR",
+        "EDNRB",
+        "NOTCH4"
+      ],
+      "neg": []
+    },
+    "CD4+ T cell resident memory": {
+      "cl_id": "CL:4033038",
+      "pos": [
+        "CD3E",
+        "CD4",
+        "CD44",
+        "CD53",
+        "CD69",
+        "CORO1A",
+        "IL7R",
+        "PTPRC"
+      ],
+      "neg": []
+    },
+    "CD8+ T cell resident memory": {
+      "cl_id": "CL:4033039",
+      "pos": [
+        "CD3E",
+        "CD53",
+        "CD69",
+        "CD8A",
+        "CORO1A",
+        "IL7R",
+        "ITGA1",
+        "ITGAE",
+        "NOTCH1",
+        "PTPRC"
+      ],
+      "neg": []
+    },
+    "Interstitial macrophage": {
+      "cl_id": "CL:4033043",
+      "pos": [
+        "CD163",
+        "CD53",
+        "CORO1A",
+        "FOLR2",
+        "IGSF21",
+        "ITGAM",
+        "MRC1",
+        "PTPRC",
+        "SIGLEC1",
+        "STAB1"
+      ],
+      "neg": []
+    },
+    "NK CD56bright": {
+      "cl_id": "CL:0000938",
+      "pos": [
+        "CD53",
+        "CORO1A",
+        "IL7R",
+        "NCAM1",
+        "PTPRC",
+        "SPTSSB",
+        "XCL1",
+        "XCL2"
+      ],
+      "neg": []
+    },
+    "adventitial fibroblast": {
+      "cl_id": "CL:4028006",
+      "pos": [
+        "COL1A2",
+        "COL6A3",
+        "DCLK1",
+        "DCN",
+        "FBLN1",
+        "LUM",
+        "MFAP4",
+        "MFAP5",
+        "PI16",
+        "PLA2G2A",
+        "SCARA5",
+        "SLPI"
+      ],
+      "neg": []
+    },
+    "airway deuterosomal cell": {
+      "cl_id": "CL:4033044",
+      "pos": [
+        "CDC20B",
+        "CDH1",
+        "DEUP1",
+        "ELF3",
+        "EPCAM",
+        "FOXJ1",
+        "FOXN4",
+        "FXYD3",
+        "TSPAN1",
+        "TYMS"
+      ],
+      "neg": []
+    },
+    "airway submucosal gland collecting duct epithelial cell": {
+      "cl_id": "CL:4033023",
+      "pos": [
+        "ALDH1A3",
+        "BPIFA1",
+        "CDH1",
+        "ELF3",
+        "EPCAM",
+        "FXYD3",
+        "MIA",
+        "RARRES1",
+        "SOX9",
+        "TSPAN1"
+      ],
+      "neg": []
+    },
+    "airway submucosal gland duct basal cell": {
+      "cl_id": "CL:4033024",
+      "pos": [
+        "CDH1",
+        "ELF3",
+        "EPCAM",
+        "FOXC1",
+        "FXYD3",
+        "KRT14",
+        "KRT5",
+        "NGFR",
+        "SOX9",
+        "TP63",
+        "TSPAN1"
+      ],
+      "neg": []
+    },
+    "airway submucosal gland multiciliated duct cell": {
+      "cl_id": "CL:4033055",
+      "pos": [
+        "CDH1",
+        "DYNLRB2",
+        "ELF3",
+        "EPCAM",
+        "FOXJ1",
+        "FXYD3",
+        "RSPH1",
+        "TSPAN1",
+        "TUBA1A",
+        "TUBB4B"
+      ],
+      "neg": []
+    },
+    "alveolar macrophage CCL3+": {
+      "cl_id": "CL:4033041",
+      "pos": [
+        "CCL3",
+        "CD163",
+        "CD53",
+        "CORO1A",
+        "CYP27A1",
+        "FABP4",
+        "MARCO",
+        "MRC1",
+        "PPARG",
+        "PTPRC",
+        "SIGLEC1"
+      ],
+      "neg": []
+    },
+    "alveolar macrophage MT-positive": {
+      "cl_id": "CL:4033042",
+      "pos": [
+        "CD163",
+        "CD53",
+        "CORO1A",
+        "CYP27A1",
+        "FABP4",
+        "MARCO",
+        "MRC1",
+        "MT1E",
+        "PPARG",
+        "PTPRC",
+        "SIGLEC1"
+      ],
+      "neg": []
+    },
+    "alveolar macrophage proliferating": {
+      "cl_id": "CL:4033077",
+      "pos": [
+        "CD163",
+        "CD53",
+        "CDK1",
+        "CORO1A",
+        "CYP27A1",
+        "FABP4",
+        "MARCO",
+        "MRC1",
+        "PPARG",
+        "PTPRC",
+        "SIGLEC1"
+      ],
+      "neg": []
+    },
+    "alveolar type 1 fibroblast cell": {
+      "cl_id": "CL:4028004",
+      "pos": [
+        "CES1",
+        "COL1A2",
+        "COL6A3",
+        "DCN",
+        "FBLN1",
+        "FGFR4",
+        "INMT",
+        "LUM",
+        "MFAP4",
+        "SAA1",
+        "TCF21",
+        "VEGFD",
+        "WNT2"
+      ],
+      "neg": []
+    },
+    "alveolar type I cell": {
+      "cl_id": "CL:0002062",
+      "pos": [
+        "AGER",
+        "AQP4",
+        "CDH1",
+        "CLIC5",
+        "ELF3",
+        "EPCAM",
+        "FXYD3",
+        "GRAMD2A",
+        "HOPX",
+        "RTKN2",
+        "SCEL",
+        "SFTA2",
+        "SLC39A8"
+      ],
+      "neg": []
+    },
+    "alveolar type II cell": {
+      "cl_id": "CL:0002063",
+      "pos": [
+        "ABCA3",
+        "BMP1",
+        "CDH1",
+        "ELF3",
+        "EPCAM",
+        "FXYD3",
+        "HOPX",
+        "LAMP3",
+        "MFSD2A",
+        "SFTA2",
+        "SFTPA2",
+        "SLC39A8"
+      ],
+      "neg": []
+    },
+    "basal cell of epithelium of respiratory bronchiole": {
+      "cl_id": "CL:1000351",
+      "pos": [
+        "CDH1",
+        "ELF3",
+        "EPCAM",
+        "FXYD3",
+        "KLK11",
+        "SCGB1A1",
+        "SCGB3A2",
+        "SOX4",
+        "TSPAN1"
+      ],
+      "neg": []
+    },
+    "blood vessel smooth muscle cell": {
+      "cl_id": "CL:0019018",
+      "pos": [
+        "COL1A2",
+        "DCN",
+        "HEY2",
+        "MFAP4",
+        "NOTCH3",
+        "NTRK3",
+        "PLN"
+      ],
+      "neg": []
+    },
+    "bronchial smooth muscle cell": {
+      "cl_id": "CL:0002598",
+      "pos": [
+        "ACTA2",
+        "CNN1",
+        "COL1A2",
+        "DCN",
+        "DES",
+        "LGR6",
+        "MFAP4",
+        "MYH11",
+        "PLN",
+        "SACK1D"
+      ],
+      "neg": []
+    },
+    "bronchiolar smooth muscle cell": {
+      "cl_id": "CL:4033017",
+      "pos": [
+        "ACTA2",
+        "CNN1",
+        "COL1A2",
+        "DCN",
+        "DES",
+        "LGR6",
+        "MFAP4",
+        "MYH11",
+        "PLN",
+        "TAGLN"
+      ],
+      "neg": []
+    },
+    "cDC1 CD141-positive myeloid dendritic cell": {
+      "cl_id": "CL:0002394",
+      "pos": [
+        "C1orf162",
+        "CADM1",
+        "CD53",
+        "CLEC7A",
+        "CLEC9A",
+        "CORO1A",
+        "FCER1G",
+        "FLT3",
+        "HLA-DRB1",
+        "PTPRC",
+        "THBD"
+      ],
+      "neg": []
+    },
+    "cDC2 CD1c-positive myeloid dendritic cell": {
+      "cl_id": "CL:0002399",
+      "pos": [
+        "C1orf162",
+        "CD1C",
+        "CD53",
+        "CLEC10A",
+        "CLEC7A",
+        "CORO1A",
+        "FCER1G",
+        "FCGR2B",
+        "HLA-DRB1",
+        "PTPRC",
+        "SIRPA"
+      ],
+      "neg": []
+    },
+    "classical inflammatory monocyte": {
+      "cl_id": "CL:0000860",
+      "pos": [
+        "C1orf162",
+        "CCR2",
+        "CD14",
+        "CD53",
+        "CLEC7A",
+        "CORO1A",
+        "FCER1G",
+        "FCN1",
+        "PTPRC",
+        "S100A9",
+        "VCAN"
+      ],
+      "neg": []
+    },
+    "club cell": {
+      "cl_id": "CL:0000158",
+      "pos": [
+        "CDH1",
+        "CYP2F1",
+        "ELF3",
+        "EPCAM",
+        "FXYD3",
+        "SCGB1A1",
+        "SCGB3A2",
+        "TSPAN1"
+      ],
+      "neg": []
+    },
+    "connective tissue type mast cell": {
+      "cl_id": "CL:0000484",
+      "pos": [
+        "CMA1",
+        "CPA3",
+        "KIT",
+        "MS4A2",
+        "RGS13",
+        "SLC18A2",
+        "TPSAB1"
+      ],
+      "neg": []
+    },
+    "effector memory CD8-positive, alpha-beta T cell": {
+      "cl_id": "CL:0000913",
+      "pos": [
+        "CD3D",
+        "CD3E",
+        "CD53",
+        "CD8A",
+        "CORO1A",
+        "PTPRC"
+      ],
+      "neg": []
+    },
+    "endothelial cell of artery": {
+      "cl_id": "CL:1000413",
+      "pos": [
+        "CLDN5",
+        "CLEC14A",
+        "DKK2",
+        "ECSCR",
+        "EFNB2",
+        "GJA5",
+        "HEY1",
+        "NOTCH4",
+        "SOX17"
+      ],
+      "neg": []
+    },
+    "endothelial cell of respiratory system lymphatic vessel": {
+      "cl_id": "CL:0009086",
+      "pos": [
+        "CCL21",
+        "CLDN5",
+        "ECSCR",
+        "LYVE1",
+        "MMRN1",
+        "PROX1"
+      ],
+      "neg": []
+    },
+    "goblet cell of epithelium of lobar bronchus": {
+      "cl_id": "CL:4033009",
+      "pos": [
+        "AGR2",
+        "CDH1",
+        "ELF3",
+        "EPCAM",
+        "FXYD3",
+        "MUC5AC",
+        "MUC5B",
+        "SPDEF",
+        "TFF2",
+        "TSPAN1"
+      ],
+      "neg": []
+    },
+    "lung megakaryocyte": {
+      "cl_id": "CL:4033018",
+      "pos": [
+        "GP1BA",
+        "ITGA2B",
+        "ITGB3",
+        "PF4"
+      ],
+      "neg": []
+    },
+    "lung parenchyma resident eosinophil": {
+      "cl_id": "CL:0019015",
+      "pos": [
+        "CD53",
+        "CORO1A",
+        "EPX",
+        "PTPRC",
+        "RNASE3"
+      ],
+      "neg": []
+    },
+    "lung perichondrial fibroblast": {
+      "cl_id": "CL:4033026",
+      "pos": [
+        "COL1A2",
+        "COL2A1",
+        "COL6A3",
+        "DCN",
+        "FBLN1",
+        "LUM",
+        "MFAP4"
+      ],
+      "neg": []
+    },
+    "lung pericyte": {
+      "cl_id": "CL:0009089",
+      "pos": [
+        "COL1A2",
+        "COX4I2",
+        "DCN",
+        "HIGD1B",
+        "LAMC3",
+        "PDGFRB",
+        "TRPC6"
+      ],
+      "neg": []
+    },
+    "mature NK T cell": {
+      "cl_id": "CL:0000814",
+      "pos": [
+        "CD3E",
+        "CD53",
+        "CORO1A",
+        "IL7R",
+        "NCAM1",
+        "PTPRC"
+      ],
+      "neg": []
+    },
+    "mesothelial cell of visceral pleura": {
+      "cl_id": "CL:1000493",
+      "pos": [
+        "COL1A2",
+        "DCN",
+        "ITLN1",
+        "MFAP4",
+        "UPK3B",
+        "WT1"
+      ],
+      "neg": []
+    },
+    "migratory dendritic cell": {
+      "cl_id": "CL:4033045",
+      "pos": [
+        "C1orf162",
+        "CCL19",
+        "CCR7",
+        "CD53",
+        "CLEC7A",
+        "CORO1A",
+        "FCER1G",
+        "LAD1",
+        "PTPRC"
+      ],
+      "neg": []
+    },
+    "mucosal-associated invariant T cell": {
+      "cl_id": "CL:0000940",
+      "pos": [
+        "CD3E",
+        "CD53",
+        "CORO1A",
+        "IL7R",
+        "KLRB1",
+        "KLRG1",
+        "PRF1",
+        "PTPRC"
+      ],
+      "neg": []
+    },
+    "myoepithelial cell of bronchus submucosal gland": {
+      "cl_id": "CL:4033003",
+      "pos": [
+        "ACTA2",
+        "CDH1",
+        "CNN1",
+        "ELF3",
+        "EPCAM",
+        "FXYD3",
+        "KRT14",
+        "KRT5",
+        "MYH11"
+      ],
+      "neg": []
+    },
+    "naive thymus-derived CD4-positive, alpha-beta T cell": {
+      "cl_id": "CL:0000895",
+      "pos": [
+        "CCR7",
+        "CD3E",
+        "CD53",
+        "CORO1A",
+        "IL7R",
+        "LEF1",
+        "PTPRC"
+      ],
+      "neg": []
+    },
+    "naive thymus-derived CD8-positive, alpha-beta T cell": {
+      "cl_id": "CL:0000900",
+      "pos": [
+        "CCR7",
+        "CD3E",
+        "CD53",
+        "CD8B",
+        "CORO1A",
+        "GMNN",
+        "IL7R",
+        "MYC",
+        "PTPRC"
+      ],
+      "neg": []
+    },
+    "natural killer cell": {
+      "cl_id": "CL:0000623",
+      "pos": [
+        "CD53",
+        "CORO1A",
+        "EOMES",
+        "KLRD1",
+        "NCR1",
+        "NKG7",
+        "PTPRC",
+        "TBX21"
+      ],
+      "neg": []
+    },
+    "nerve associated fibroblast": {
+      "cl_id": null,
+      "pos": [
+        "EBF2",
+        "FBLN1",
+        "MFAP5"
+      ],
+      "neg": []
+    },
+    "neural cell": {
+      "cl_id": "CL:0002319",
+      "pos": [
+        "LAMA2",
+        "NRXN1",
+        "TIMP3"
+      ],
+      "neg": []
+    },
+    "neuroendocrine cell of epithelium of lobar bronchus": {
+      "cl_id": "CL:4033010",
+      "pos": [
+        "ASCL1",
+        "CALCA",
+        "CDH1",
+        "CHGA",
+        "ELF3",
+        "EPCAM",
+        "FXYD3",
+        "GRP"
+      ],
+      "neg": []
+    },
+    "neutrophil": {
+      "cl_id": "CL:0000775",
+      "pos": [
+        "C1orf162",
+        "CD53",
+        "CLEC7A",
+        "CORO1A",
+        "CSF3R",
+        "FCER1G",
+        "FCGR3B",
+        "PTPRC"
+      ],
+      "neg": []
+    },
+    "non-classical or patrolling monocyte": {
+      "cl_id": "CL:0000875",
+      "pos": [
+        "C1orf162",
+        "CD53",
+        "CLEC7A",
+        "CORO1A",
+        "CSF1R",
+        "FCER1G",
+        "MS4A7",
+        "PTPRC",
+        "RGS18"
+      ],
+      "neg": []
+    },
+    "plasma cell": {
+      "cl_id": "CL:0000786",
+      "pos": [
+        "BANK1",
+        "CD38",
+        "CD53",
+        "CORO1A",
+        "DERL3",
+        "MS4A1",
+        "MZB1",
+        "PTPRC",
+        "SDC1"
+      ],
+      "neg": []
+    },
+    "plasmacytoid dendritic cell": {
+      "cl_id": "CL:0000784",
+      "pos": [
+        "C1orf162",
+        "CD53",
+        "CLEC4C",
+        "CLEC7A",
+        "CORO1A",
+        "CXCR3",
+        "FCER1G",
+        "HLA-DRB1",
+        "IL3RA",
+        "NRP1",
+        "PTPRC"
+      ],
+      "neg": []
+    },
+    "pulmonary ionocyte": {
+      "cl_id": "CL:0017000",
+      "pos": [
+        "ASCL3",
+        "BSND",
+        "CDH1",
+        "CLCNKB",
+        "ELF3",
+        "EPCAM",
+        "FOXI1",
+        "FXYD3",
+        "TSPAN1"
+      ],
+      "neg": []
+    },
+    "regulatory T cell": {
+      "cl_id": "CL:0000815",
+      "pos": [
+        "CD3E",
+        "CD53",
+        "CORO1A",
+        "CTLA4",
+        "FANK1",
+        "FOXP3",
+        "IL7R",
+        "PTPRC",
+        "RTKN2",
+        "TNFRSF4"
+      ],
+      "neg": []
+    },
+    "respiratory tract suprabasal cell": {
+      "cl_id": "CL:4033048",
+      "pos": [
+        "CDH1",
+        "ELF3",
+        "EPCAM",
+        "FXYD3",
+        "KRT19",
+        "KRT4",
+        "KRT5",
+        "NGFR",
+        "NOTCH3",
+        "TP63",
+        "TSPAN1"
+      ],
+      "neg": []
+    },
+    "secondary crest myofibroblast": {
+      "cl_id": "CL:4033016",
+      "pos": [
+        "ACTA2",
+        "C1QTNF7",
+        "COL1A2",
+        "DCN",
+        "LTBP2",
+        "MFAP4",
+        "MYH11",
+        "PDGFRB"
+      ],
+      "neg": []
+    },
+    "serous secreting cell of bronchus submucosal gland": {
+      "cl_id": "CL:4033005",
+      "pos": [
+        "CDH1",
+        "ELF3",
+        "EPCAM",
+        "FXYD3",
+        "LPO",
+        "LTF",
+        "LYZ",
+        "PIGR",
+        "TSPAN1"
+      ],
+      "neg": []
+    },
+    "tissue resident mucosal type mast cell": {
+      "cl_id": "CL:0000485",
+      "pos": [
+        "KIT",
+        "MS4A2",
+        "RGS13",
+        "SLC18A2",
+        "TPSAB1",
+        "TPSB2"
+      ],
+      "neg": []
+    },
+    "tuft cell": {
+      "cl_id": "CL:0002208",
+      "pos": [
+        "ASCL2",
+        "CDH1",
+        "DCLK1",
+        "ELF3",
+        "EPCAM",
+        "FXYD3",
+        "POU2F3",
+        "TRPM5",
+        "TSPAN1"
+      ],
+      "neg": []
+    },
+    "vein endothelial cell of respiratory system": {
+      "cl_id": "CL:4033008",
+      "pos": [
+        "ACKR1",
+        "CLDN5",
+        "CLEC14A",
+        "ECSCR",
+        "MMRN1",
+        "NOTCH4",
+        "NR2F2",
+        "PDZRN4",
+        "PLVAP"
+      ],
+      "neg": []
+    }
+  }
+}

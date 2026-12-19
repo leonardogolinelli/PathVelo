@@ -4,7 +4,7 @@ from . import datasets, metrics, pl, pp, tl
 from .model import PathVelo, PerturbationResult, convex_program_signs
 from .module import PathVeloModule
 
-__version__ = "0.18.0"
+__version__ = "0.19.0"
 
 __all__ = [
     "PathVelo",

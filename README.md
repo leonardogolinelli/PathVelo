@@ -134,6 +134,10 @@ q_model = ref.map_query(
     query_adata, batch_key="sample", epochs=100
 )  # epochs=0 for zero-shot; prior="standard_normal" for perturbed/disease queries on healthy atlases
 q_model.annotate()
+
+# Prior-guided de novo marker annotation in gene-program space (no labeled reference needed):
+pv.pp.list_builtin_cell_type_priors()  # CC BY 4.0: "pbmc", "immune", "asctb_pancreas", "asctb_lung"
+summary = pv.tl.annotate_cell_types(adata, prior="pbmc")  # or custom {ct: {"pos": [...], "neg": [...]}}
 ```
 
 ### Tutorials & CLI

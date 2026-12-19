@@ -1,0 +1,283 @@
+{
+  "format": "pathvelo_cell_type_prior_v1",
+  "name": "immune",
+  "source": "Cell Ontology canonical markers (PathVelo)",
+  "source_url": "https://obophenotype.github.io/cell-ontology/",
+  "title": "Human PBMC and bone marrow immune lineages (Cell Ontology)",
+  "version": "1.0",
+  "license": "CC BY 4.0",
+  "license_url": "https://creativecommons.org/licenses/by/4.0/",
+  "build_params": {
+    "has_negatives": true
+  },
+  "cell_types": {
+    "CD4+ T cells": {
+      "cl_id": "CL:0000624",
+      "pos": [
+        "CD3D",
+        "CD3E",
+        "IL7R",
+        "LTB",
+        "CD4",
+        "TRAC"
+      ],
+      "neg": [
+        "CD8A",
+        "CD8B",
+        "MS4A1",
+        "CD14",
+        "FCGR3A"
+      ]
+    },
+    "CD8+ T cells": {
+      "cl_id": "CL:0000625",
+      "pos": [
+        "CD3D",
+        "CD3E",
+        "CD8A",
+        "CD8B",
+        "CCL5",
+        "GZMK"
+      ],
+      "neg": [
+        "CD4",
+        "MS4A1",
+        "CD14",
+        "FCGR3A",
+        "CD19"
+      ]
+    },
+    "NK cells": {
+      "cl_id": "CL:0000623",
+      "pos": [
+        "NKG7",
+        "GNLY",
+        "KLRD1",
+        "KLRB1",
+        "PRF1",
+        "GZMB",
+        "FCGR3A"
+      ],
+      "neg": [
+        "CD3D",
+        "CD3E",
+        "MS4A1",
+        "CD14",
+        "CD19"
+      ]
+    },
+    "B cells": {
+      "cl_id": "CL:0000236",
+      "pos": [
+        "MS4A1",
+        "CD79A",
+        "CD19",
+        "CD74",
+        "HLA-DRA",
+        "PAX5"
+      ],
+      "neg": [
+        "CD3D",
+        "CD3E",
+        "CD14",
+        "NKG7",
+        "FCGR3A"
+      ]
+    },
+    "CD14+ Monocytes": {
+      "cl_id": "CL:0001054",
+      "pos": [
+        "CD14",
+        "LYZ",
+        "S100A8",
+        "S100A9",
+        "FCN1",
+        "VCAN",
+        "CST3"
+      ],
+      "neg": [
+        "CD3D",
+        "CD3E",
+        "MS4A1",
+        "NKG7",
+        "FCGR3A"
+      ]
+    },
+    "CD16+ Monocytes": {
+      "cl_id": "CL:0002396",
+      "pos": [
+        "FCGR3A",
+        "MS4A7",
+        "LST1",
+        "CXCL16",
+        "CST3",
+        "HES4"
+      ],
+      "neg": [
+        "CD3D",
+        "CD3E",
+        "MS4A1",
+        "NKG7",
+        "GNLY",
+        "S100A8"
+      ]
+    },
+    "Dendritic cells": {
+      "cl_id": "CL:0000451",
+      "pos": [
+        "FCER1A",
+        "CST3",
+        "CD1C",
+        "CLEC10A",
+        "HLA-DPB1",
+        "HLA-DQA1"
+      ],
+      "neg": [
+        "CD3D",
+        "CD3E",
+        "MS4A1",
+        "CD14",
+        "FCGR3A",
+        "NKG7",
+        "S100A8"
+      ]
+    },
+    "CD10+ B cells": {
+      "cl_id": "CL:0000816",
+      "pos": [
+        "MME",
+        "DNTT",
+        "VPREB1",
+        "CD79A",
+        "TCL1A",
+        "SOX4"
+      ],
+      "neg": [
+        "CD3D",
+        "CD14",
+        "HBB",
+        "SDC1",
+        "MS4A1"
+      ]
+    },
+    "Plasma cells": {
+      "cl_id": "CL:0000786",
+      "pos": [
+        "MZB1",
+        "SDC1",
+        "DERL3",
+        "JCHAIN",
+        "XBP1",
+        "TNFRSF17"
+      ],
+      "neg": [
+        "CD3D",
+        "CD14",
+        "MS4A1",
+        "HBB"
+      ]
+    },
+    "Plasmacytoid dendritic cells": {
+      "cl_id": "CL:0000784",
+      "pos": [
+        "LILRA4",
+        "IL3RA",
+        "IRF8",
+        "PLD4",
+        "GZMB",
+        "SERPINF1"
+      ],
+      "neg": [
+        "CD3D",
+        "MS4A1",
+        "CD14",
+        "NKG7"
+      ]
+    },
+    "Erythrocytes": {
+      "cl_id": "CL:0000232",
+      "pos": [
+        "HBB",
+        "HBA1",
+        "HBA2",
+        "ALAS2",
+        "AHSP",
+        "GYPA"
+      ],
+      "neg": [
+        "PTPRC",
+        "CD3D",
+        "CD14",
+        "MS4A1",
+        "CD34",
+        "MPO"
+      ]
+    },
+    "Erythroid progenitors": {
+      "cl_id": "CL:0000038",
+      "pos": [
+        "GATA1",
+        "KLF1",
+        "TFRC",
+        "CA1",
+        "CNRIP1",
+        "APOC1"
+      ],
+      "neg": [
+        "CD3D",
+        "MS4A1",
+        "CD14",
+        "NKG7"
+      ]
+    },
+    "HSPCs": {
+      "cl_id": "CL:0000037",
+      "pos": [
+        "CD34",
+        "SPINK2",
+        "CRHBP",
+        "AVP",
+        "HLF",
+        "PRSS57"
+      ],
+      "neg": [
+        "CD3D",
+        "MS4A1",
+        "CD14",
+        "NKG7"
+      ]
+    },
+    "Megakaryocyte progenitors": {
+      "cl_id": "CL:0000553",
+      "pos": [
+        "PF4",
+        "PPBP",
+        "ITGA2B",
+        "GP9",
+        "CLEC1B",
+        "GATA2"
+      ],
+      "neg": [
+        "CD3D",
+        "MS4A1",
+        "CD14"
+      ]
+    },
+    "Monocyte progenitors": {
+      "cl_id": "CL:0000559",
+      "pos": [
+        "MPO",
+        "ELANE",
+        "AZU1",
+        "PRTN3",
+        "CTSG",
+        "MS4A3"
+      ],
+      "neg": [
+        "CD3D",
+        "MS4A1",
+        "NKG7"
+      ]
+    }
+  }
+}

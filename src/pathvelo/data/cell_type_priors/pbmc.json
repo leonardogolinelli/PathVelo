@@ -1,0 +1,146 @@
+{
+  "format": "pathvelo_cell_type_prior_v1",
+  "name": "pbmc",
+  "source": "Cell Ontology canonical markers (PathVelo)",
+  "source_url": "https://obophenotype.github.io/cell-ontology/",
+  "title": "Human PBMC canonical lineages (Cell Ontology)",
+  "version": "1.0",
+  "license": "CC BY 4.0",
+  "license_url": "https://creativecommons.org/licenses/by/4.0/",
+  "build_params": {
+    "has_negatives": true
+  },
+  "cell_types": {
+    "CD4+ T cells": {
+      "cl_id": "CL:0000624",
+      "pos": [
+        "CD3D",
+        "CD3E",
+        "IL7R",
+        "LTB",
+        "CD4",
+        "TRAC"
+      ],
+      "neg": [
+        "CD8A",
+        "CD8B",
+        "MS4A1",
+        "CD14",
+        "FCGR3A"
+      ]
+    },
+    "CD8+ T cells": {
+      "cl_id": "CL:0000625",
+      "pos": [
+        "CD3D",
+        "CD3E",
+        "CD8A",
+        "CD8B",
+        "CCL5",
+        "GZMK"
+      ],
+      "neg": [
+        "CD4",
+        "MS4A1",
+        "CD14",
+        "FCGR3A",
+        "CD19"
+      ]
+    },
+    "NK cells": {
+      "cl_id": "CL:0000623",
+      "pos": [
+        "NKG7",
+        "GNLY",
+        "KLRD1",
+        "KLRB1",
+        "PRF1",
+        "GZMB",
+        "FCGR3A"
+      ],
+      "neg": [
+        "CD3D",
+        "CD3E",
+        "MS4A1",
+        "CD14",
+        "CD19"
+      ]
+    },
+    "B cells": {
+      "cl_id": "CL:0000236",
+      "pos": [
+        "MS4A1",
+        "CD79A",
+        "CD19",
+        "CD74",
+        "HLA-DRA",
+        "PAX5"
+      ],
+      "neg": [
+        "CD3D",
+        "CD3E",
+        "CD14",
+        "NKG7",
+        "FCGR3A"
+      ]
+    },
+    "CD14+ Monocytes": {
+      "cl_id": "CL:0001054",
+      "pos": [
+        "CD14",
+        "LYZ",
+        "S100A8",
+        "S100A9",
+        "FCN1",
+        "VCAN",
+        "CST3"
+      ],
+      "neg": [
+        "CD3D",
+        "CD3E",
+        "MS4A1",
+        "NKG7",
+        "FCGR3A"
+      ]
+    },
+    "CD16+ Monocytes": {
+      "cl_id": "CL:0002396",
+      "pos": [
+        "FCGR3A",
+        "MS4A7",
+        "LST1",
+        "CXCL16",
+        "CST3",
+        "HES4"
+      ],
+      "neg": [
+        "CD3D",
+        "CD3E",
+        "MS4A1",
+        "NKG7",
+        "GNLY",
+        "S100A8"
+      ]
+    },
+    "Dendritic cells": {
+      "cl_id": "CL:0000451",
+      "pos": [
+        "FCER1A",
+        "CST3",
+        "CD1C",
+        "CLEC10A",
+        "HLA-DPB1",
+        "HLA-DQA1"
+      ],
+      "neg": [
+        "CD3D",
+        "CD3E",
+        "MS4A1",
+        "CD14",
+        "FCGR3A",
+        "NKG7",
+        "S100A8"
+      ]
+    }
+  }
+}

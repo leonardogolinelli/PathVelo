@@ -12,8 +12,10 @@ controls (:func:`program_summary`, :func:`program_overlap`,
 
 from __future__ import annotations
 
+import json
 import warnings
-from collections.abc import Iterable, Mapping
+from collections import defaultdict
+from collections.abc import Iterable, Mapping, Sequence
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -31,6 +33,13 @@ BUILTIN_GENE_SETS: dict[str, str] = {
     "reactome": "Reactome_Pathways_2024.gmt",
     "hallmark": "MSigDB_Hallmark_2020.gmt",
     "go_bp": "GO_Biological_Process_2025.gmt",
+}
+
+BUILTIN_CELL_TYPE_PRIORS: dict[str, str] = {
+    "pbmc": "pbmc.json",
+    "immune": "immune.json",
+    "asctb_pancreas": "asctb_pancreas.json",
+    "asctb_lung": "asctb_lung.json",
 }
 
 
@@ -93,6 +102,326 @@ def _resolve_gene_sets(
     if isinstance(gene_sets, Path):
         return read_gmt(gene_sets)
     return gene_sets
+
+
+def _drop_subset_cell_types(
+    entries: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Deterministically drop cell types whose positive markers are a subset of another."""
+    items = [(k, frozenset(v["pos"]), v) for k, v in entries.items()]
+    items.sort(key=lambda t: (-len(t[1]), t[0]))
+    kept: list[tuple[str, frozenset[str], dict[str, Any]]] = []
+    for k, s, v in items:
+        if any(s.issubset(prev_s) for _, prev_s, _ in kept):
+            continue
+        kept.append((k, s, v))
+    kept.sort(key=lambda t: t[0])
+    return {k: v for k, _, v in kept}
+
+
+def _read_builtin_prior_payload(name: str) -> dict[str, Any]:
+    key = name.strip().lower()
+    if key not in BUILTIN_CELL_TYPE_PRIORS:
+        avail = ", ".join(repr(k) for k in BUILTIN_CELL_TYPE_PRIORS)
+        raise ValueError(f"Unknown built-in cell-type prior {name!r}; choose from {avail}.")
+    res = resources.files("pathvelo").joinpath(
+        "data", "cell_type_priors", BUILTIN_CELL_TYPE_PRIORS[key]
+    )
+    with resources.as_file(res) as path:
+        return json.loads(path.read_text(encoding="utf-8"))
+
+
+def list_builtin_cell_type_priors() -> pd.DataFrame:
+    """Return metadata for PathVelo's bundled offline CC BY 4.0 cell-type priors.
+
+    Any name in the returned ``name`` column (``"pbmc"``, ``"immune"``,
+    ``"asctb_pancreas"``, ``"asctb_lung"``) can be passed directly to
+    :func:`load_builtin_cell_type_prior` or :func:`pathvelo.tl.annotate_cell_types`
+    without internet access.
+    """
+    rows = []
+    for name in BUILTIN_CELL_TYPE_PRIORS:
+        payload = _read_builtin_prior_payload(name)
+        cts = payload.get("cell_types", {})
+        all_genes = {
+            g
+            for info in cts.values()
+            for g in list(info.get("pos", [])) + list(info.get("neg", []))
+        }
+        has_neg = any(bool(info.get("neg")) for info in cts.values())
+        rows.append(
+            {
+                "name": name,
+                "n_cell_types": len(cts),
+                "n_genes": len(all_genes),
+                "has_negatives": has_neg,
+                "source": str(payload.get("source", "")),
+                "version": str(payload.get("version", "")),
+                "license": str(payload.get("license", "")),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def load_builtin_cell_type_prior(
+    name: str,
+    *,
+    include_metadata: bool = False,
+) -> dict[str, dict[str, list[str]]] | tuple[dict[str, dict[str, list[str]]], dict[str, Any]]:
+    """Load one of PathVelo's bundled offline CC BY 4.0 cell-type prior packs.
+
+    Parameters
+    ----------
+    name
+        One of ``"pbmc"``, ``"immune"``, ``"asctb_pancreas"``, or ``"asctb_lung"``
+        (see :func:`list_builtin_cell_type_priors`).
+    include_metadata
+        If ``True``, return ``(prior_dict, metadata)`` including source, version,
+        license, and Cell Ontology ``cl_id`` mappings.
+    """
+    payload = _read_builtin_prior_payload(name)
+    cts = payload.get("cell_types", {})
+    prior = {
+        str(ct): {
+            "pos": [str(g) for g in info.get("pos", [])],
+            "neg": [str(g) for g in info.get("neg", [])],
+        }
+        for ct, info in cts.items()
+    }
+    if not include_metadata:
+        return prior
+    meta = {
+        "name": payload.get("name", name),
+        "source": payload.get("source"),
+        "source_url": payload.get("source_url"),
+        "title": payload.get("title"),
+        "version": payload.get("version"),
+        "license": payload.get("license"),
+        "license_url": payload.get("license_url"),
+        "cl_ids": {
+            str(ct): info.get("cl_id") for ct, info in cts.items() if info.get("cl_id") is not None
+        },
+    }
+    return prior, meta
+
+
+def parse_asctb_json(
+    source: str | Path | Mapping[str, Any],
+    *,
+    hgnc_map: Mapping[str, str] | None = None,
+    min_genes: int = 3,
+    drop_subsets: bool = True,
+    include_metadata: bool = False,
+) -> dict[str, dict[str, list[str]]] | tuple[dict[str, dict[str, list[str]]], dict[str, Any]]:
+    """Parse a HuBMAP Human Reference Atlas ASCT+B JSON-LD table into a cell-type prior.
+
+    Uses strictly ``gene_marker_list`` entries (ignoring flow-cytometry
+    ``protein_marker_list`` isoform annotations), filters to cell types with at
+    least ``min_genes`` unique symbols, and optionally drops degenerate
+    strict-subset or exact-duplicate entries.
+
+    Parameters
+    ----------
+    source
+        Path to a local HuBMAP ASCT+B JSON-LD file or an already-parsed mapping.
+    hgnc_map
+        Optional mapping from ``"HGNC:xxxxx"`` identifiers to official HGNC gene
+        symbols (recommended for ASCT+B tables whose ``ccf_pref_label`` entries
+        use prose gene names, such as ``pancreas v1.5``). When omitted, gene
+        symbols are read from ``ccf_pref_label``.
+    min_genes
+        Minimum number of unique gene markers required per cell type (default ``3``).
+    drop_subsets
+        If ``True`` (default), drop cell types whose positive marker set is a
+        subset of (or identical to) another cell type in the same table.
+    include_metadata
+        If ``True``, return ``(prior_dict, metadata)``.
+    """
+    if min_genes < 1:
+        raise ValueError("min_genes must be >= 1.")
+    if isinstance(source, (str, Path)):
+        raw = json.loads(Path(source).read_text(encoding="utf-8"))
+    else:
+        raw = dict(source)
+    if not isinstance(raw.get("data"), Mapping) or "asctb_record" not in raw["data"]:
+        raise ValueError(
+            "Input does not look like a HuBMAP ASCT+B JSON-LD document "
+            "(missing data['asctb_record'])."
+        )
+
+    meta_in = raw.get("metadata", {}) if isinstance(raw.get("metadata"), Mapping) else {}
+    data = raw["data"]
+    ct_label: dict[str, str] = {
+        str(c["id"]): str(c.get("ccf_pref_label", c["id"]))
+        for c in data.get("cell_types", [])
+        if isinstance(c, Mapping) and "id" in c
+    }
+    ct_pos: dict[str, set[str]] = defaultdict(set)
+
+    for rec in data.get("asctb_record", []):
+        if not isinstance(rec, Mapping):
+            continue
+        cts = rec.get("cell_type_list", [])
+        if not cts:
+            continue
+        leaf = cts[-1]
+        cid = str(leaf.get("source_concept") or leaf.get("ccf_pref_label") or "").strip()
+        if not cid:
+            continue
+        if cid not in ct_label:
+            ct_label[cid] = str(leaf.get("ccf_pref_label", cid)).strip() or cid
+        for bm in rec.get("gene_marker_list", []):
+            if not isinstance(bm, Mapping):
+                continue
+            bid = str(bm.get("source_concept", "")).strip()
+            lbl = str(bm.get("ccf_pref_label", "")).strip()
+            sym = hgnc_map.get(bid) if (hgnc_map is not None and bid) else None
+            if not sym and lbl:
+                sym = lbl
+            if sym:
+                ct_pos[cid].add(str(sym))
+
+    by_label: dict[str, dict[str, Any]] = {}
+    for cid, genes in sorted(ct_pos.items()):
+        if len(genes) < min_genes:
+            continue
+        label = ct_label.get(cid, cid).strip() or cid
+        if label in by_label:
+            by_label[label]["pos"] = sorted(set(by_label[label]["pos"]) | genes)
+        else:
+            by_label[label] = {
+                "cl_id": cid if cid.startswith("CL:") else None,
+                "pos": sorted(genes),
+                "neg": [],
+            }
+
+    if drop_subsets:
+        by_label = _drop_subset_cell_types(by_label)
+
+    prior = {
+        lbl: {"pos": list(info["pos"]), "neg": list(info["neg"])} for lbl, info in by_label.items()
+    }
+    if not include_metadata:
+        return prior
+    meta_out = {
+        "source": "HuBMAP ASCT+B",
+        "title": meta_in.get("title"),
+        "version": meta_in.get("version"),
+        "license": meta_in.get("license"),
+        "cl_ids": {
+            lbl: info["cl_id"] for lbl, info in by_label.items() if info.get("cl_id") is not None
+        },
+    }
+    return prior, meta_out
+
+
+def _normalize_prior_mapping(
+    raw: Mapping[str, Sequence[str] | Mapping[str, Sequence[str]]],
+) -> dict[str, dict[str, list[str]]]:
+    """Normalize a user prior mapping into ``{ct: {'pos': [...], 'neg': [...]}}``."""
+    out: dict[str, dict[str, list[str]]] = {}
+    for ct, spec in raw.items():
+        ct_name = str(ct).strip()
+        if not ct_name:
+            raise ValueError("Cell-type names in prior must be non-empty strings.")
+        if ct_name == "Unassigned":
+            raise ValueError(
+                "'Unassigned' is reserved for abstained cells and cannot be a prior key."
+            )
+        if isinstance(spec, Mapping):
+            unknown = set(spec) - {"pos", "neg", "cl_id"}
+            if unknown:
+                raise ValueError(
+                    f"Prior entry for {ct_name!r} has unsupported keys {sorted(unknown)!r}; "
+                    "expected 'pos' and optional 'neg'."
+                )
+            pos_raw = spec.get("pos", [])
+            neg_raw = spec.get("neg", [])
+            if isinstance(pos_raw, (str, bytes)) or isinstance(neg_raw, (str, bytes)):
+                raise TypeError(
+                    f"Prior 'pos'/'neg' for {ct_name!r} must be sequences of gene names, not str."
+                )
+            pos = list(dict.fromkeys(str(g).strip() for g in pos_raw if str(g).strip()))
+            pos_set = set(pos)
+            neg = list(
+                dict.fromkeys(
+                    str(g).strip()
+                    for g in neg_raw
+                    if str(g).strip() and str(g).strip() not in pos_set
+                )
+            )
+        elif isinstance(spec, (str, bytes)):
+            raise TypeError(
+                f"Prior entry for {ct_name!r} must be a sequence of gene names or a "
+                "{'pos': ..., 'neg': ...} mapping, not str."
+            )
+        else:
+            pos = list(dict.fromkeys(str(g).strip() for g in spec if str(g).strip()))
+            neg = []
+        if not pos:
+            raise ValueError(f"Prior entry for {ct_name!r} has no positive markers.")
+        out[ct_name] = {"pos": pos, "neg": neg}
+    if not out:
+        raise ValueError("Cell-type prior is empty.")
+    return out
+
+
+def _resolve_cell_type_prior(
+    prior: str | Path | Mapping[str, Sequence[str] | Mapping[str, Sequence[str]]],
+) -> tuple[dict[str, dict[str, list[str]]], dict[str, Any]]:
+    """Resolve built-in prior pack, local JSON/ASCT+B/GMT path, or Python mapping."""
+    if isinstance(prior, str):
+        key = prior.strip().lower()
+        if key in BUILTIN_CELL_TYPE_PRIORS and not Path(prior).is_file():
+            return load_builtin_cell_type_prior(key, include_metadata=True)
+        path = Path(prior)
+        if not path.is_file():
+            avail = ", ".join(repr(k) for k in BUILTIN_CELL_TYPE_PRIORS)
+            raise FileNotFoundError(
+                f"Cell-type prior file {prior!r} not found. Pass an existing .json/.gmt file, "
+                f"a Python mapping, or one of the built-in priors: {avail}."
+            )
+        return _resolve_cell_type_prior(path)
+    if isinstance(prior, Path):
+        suffix = prior.suffix.lower()
+        if suffix == ".gmt":
+            raw_gmt = read_gmt(prior)
+            return _normalize_prior_mapping(raw_gmt), {"source": "gmt", "path": str(prior.name)}
+        payload = json.loads(prior.read_text(encoding="utf-8"))
+        if (
+            isinstance(payload, Mapping)
+            and isinstance(payload.get("data"), Mapping)
+            and ("asctb_record" in payload["data"])
+        ):
+            return parse_asctb_json(payload, include_metadata=True)
+        if isinstance(payload, Mapping) and payload.get("format") == "pathvelo_cell_type_prior_v1":
+            cts = payload.get("cell_types", {})
+            norm = _normalize_prior_mapping(cts)
+            meta = {
+                k: payload.get(k)
+                for k in ("name", "source", "source_url", "title", "version", "license")
+                if payload.get(k) is not None
+            }
+            return norm, meta
+        if isinstance(payload, Mapping):
+            return _normalize_prior_mapping(payload), {"source": "json", "path": str(prior.name)}
+        raise ValueError(f"Unsupported JSON prior structure in {prior}.")
+    if isinstance(prior, Mapping):
+        return _normalize_prior_mapping(prior), {"source": "custom_mapping"}
+    raise TypeError(
+        "prior must be a built-in prior name, a path to a .json/.gmt file, or a mapping."
+    )
+
+
+def _log1p_sparse_safe(matrix: Any) -> Any:
+    """Apply ``log1p`` in-place on a copied CSR matrix without densifying (or dense float32)."""
+    if sp.issparse(matrix):
+        out = matrix.tocsr().astype(np.float32, copy=True)
+        np.maximum(out.data, 0.0, out=out.data)
+        np.log1p(out.data, out=out.data)
+        return out
+    arr = np.asarray(matrix, dtype=np.float32)
+    return np.log1p(np.maximum(arr, 0.0)).astype(np.float32)
 
 
 def list_enrichr_libraries() -> pd.DataFrame:
@@ -787,6 +1116,7 @@ def preprocess(
     batch_key: str | None = None,
     new_layer: str = "new",
     total_layer: str = "total",
+    save_raw: bool = True,
 ) -> AnnData:
     """Standard pipeline from raw counts (or log1p expression) to model-ready data.
 
@@ -875,6 +1205,14 @@ def preprocess(
     new_layer, total_layer
         Raw count layer names used when ``mode='labeling'`` (default
         ``'new'`` and ``'total'``).
+    save_raw
+        When ``True`` (default) and ``mode='expression'`` with ``adata.raw is None``,
+        snapshot the unsubsetted full-transcriptome expression matrix into
+        ``adata.raw`` (normalised to ``log1p(CP10K)`` for raw/non-integer counts,
+        without densifying sparse matrices) before pathway and HVG subsetting so
+        downstream marker-based annotation (:func:`pathvelo.tl.annotate_cell_types`)
+        and gene plotting retain full marker coverage. Ignored in kinetic modes and
+        never overwrites a pre-existing ``adata.raw``.
 
     Returns
     -------
@@ -935,6 +1273,27 @@ def preprocess(
             if input_scale in ("raw_counts", "non_integer_counts")
             else None
         )
+
+        # Preserve full-transcriptome expression in adata.raw before pathway/HVG subsetting
+        # so downstream marker annotation & plotting never lose markers outside Reactome/HVGs.
+        raw_saved = False
+        raw_saved_cp10k = False
+        if save_raw and adata.raw is None:
+            if input_scale in ("raw_counts", "non_integer_counts"):
+                assert total_size is not None
+                cp10k_factors = 1e4 / np.where(total_size > 0, total_size, 1.0)
+                raw_x = _log1p_sparse_safe(_scale_rows(adata.X, cp10k_factors))
+                raw_saved_cp10k = True
+            elif input_scale == "normalized_linear":
+                raw_x = _log1p_sparse_safe(adata.X)
+            else:
+                raw_x = adata.X.copy() if sp.issparse(adata.X) else np.array(adata.X, copy=True)
+            adata.raw = AnnData(
+                X=raw_x,
+                obs=adata.obs[[]].copy(),
+                var=adata.var[[]].copy(),
+            )
+            raw_saved = True
 
         add_gene_programs(
             adata, gene_sets, min_genes=min_genes_per_program, max_genes=max_genes_per_program
@@ -1059,6 +1418,8 @@ def preprocess(
             "logged": logged,
             "target_sum": target_sum,
             "raw_looks_valid": bool(chk["looks_raw"]),
+            "raw_saved": raw_saved,
+            "raw_saved_cp10k": raw_saved_cp10k,
         }
         return adata
 

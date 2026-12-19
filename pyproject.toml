@@ -53,7 +53,12 @@ version = { attr = "pathvelo.__version__" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-pathvelo = ["data/gene_sets/*.gmt", "data/gene_sets/ATTRIBUTION.md"]
+pathvelo = [
+  "data/gene_sets/*.gmt",
+  "data/gene_sets/ATTRIBUTION.md",
+  "data/cell_type_priors/*.json",
+  "data/cell_type_priors/ATTRIBUTION.md",
+]
 
 [tool.ruff]
 line-length = 100

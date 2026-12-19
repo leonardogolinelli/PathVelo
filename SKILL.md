@@ -99,6 +99,10 @@ q_model = ref.map_query(
     query_adata, batch_key="sample", epochs=100, ridge_in_subspace=0.5
 )  # pass prior="standard_normal" for strongly perturbed/disease queries onto healthy atlases
 q_model.annotate()  # writes obsm["X_pathvelo"] and uns["terms"]
+
+# Unsupervised prior-guided marker annotation in gene-program space (zero labeled reference needed)
+pv.pp.list_builtin_cell_type_priors()  # CC BY 4.0: "pbmc", "immune", "asctb_pancreas", "asctb_lung"
+summary = pv.tl.annotate_cell_types(adata, prior="pbmc")  # reads full markers from adata.raw (saved by pp.preprocess)
 ```
 
 ### Gene attribution & counterfactual perturbation
