@@ -380,6 +380,18 @@ def test_scale_parity_save_raw_false_preexisting_raw_and_scaled_negative():
         atol=1e-4,
     )
 
+    # Non-e log1p base (e.g. sc.pp.log1p(adata, base=2)) must convert cleanly to natural-log CP10K.
+    x_log2_2k = (x_log_2k / np.log(2.0)).astype(np.float32)
+    ad_b2 = ad.AnnData(X=sp.csr_matrix(x_log2_2k))
+    ad_b2.var_names = ft_names
+    ad_b2.uns["log1p"] = {"base": 2}
+    pv.tl.annotate_cell_types(ad_b2, pr_ab, use_rep=None, ambient_correction=False)
+    assert np.allclose(
+        ad_b2.obsm["pathvelo_cell_type_scores"],
+        ad_10k.obsm["pathvelo_cell_type_scores"],
+        atol=1e-4,
+    )
+
 
 def test_skewed_biopsy_ambient_soup_and_map_query_integration():
     """Zero-anchored scoring resists 95% skew, strips bimodal soup, and works after map_query."""

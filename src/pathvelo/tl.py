@@ -804,23 +804,44 @@ def _extract_marker_matrix_cp10k(
         else:
             y = np.log1p(np.maximum(sub.astype(np.float64), 0.0)).astype(np.float32)
     else:
-        # Already log1p; bring full-transcriptome log1p matrices (e.g. Scanpy median-normalized
-        # or unnormalized log1p counts) onto exact log1p(CP10K) so fixed thresholds stay calibrated,
-        # and analytically rescale HVG-subsetted adata.X via pre_meta['target_sum'] when available.
+        # Already log1p; honor non-e log1p bases (e.g. sc.pp.log1p(adata, base=2)), bring
+        # full-transcriptome log1p matrices (e.g. Scanpy median-normalized or unnormalized
+        # log1p counts) onto exact natural-log CP10K in bounded-RAM 4,096-row chunks, and
+        # analytically rescale HVG-subsetted adata.X via pre_meta['target_sum'] when available.
+        base_uns = src_uns if src_uns else adata.uns
+        log_scale = 1.0
+        log1p_meta = base_uns.get("log1p") if isinstance(base_uns, Mapping) else None
+        if isinstance(log1p_meta, Mapping):
+            raw_base = log1p_meta.get("base")
+            if raw_base is not None:
+                b_val = float(raw_base)
+                if b_val > 0.0 and b_val != 1.0 and abs(b_val - np.e) > 1e-6:
+                    log_scale = float(np.log(b_val))
+
         y_f = np.maximum(sub.astype(np.float64), 0.0)
+        if log_scale != 1.0:
+            y_f *= log_scale
+
         rescaled = False
         if len(src_var_names) >= 5000:
-            if sp.issparse(src_mat):
-                tmp = src_mat.tocsr().astype(np.float64, copy=True)
-                np.clip(tmp.data, 0.0, 20.0, out=tmp.data)
-                np.expm1(tmp.data, out=tmp.data)
-                lib_lin = np.asarray(tmp.sum(axis=1)).ravel()
-            else:
-                lib_lin = np.empty(adata.n_obs, dtype=np.float64)
-                for s in range(0, adata.n_obs, 4096):
-                    e = min(s + 4096, adata.n_obs)
-                    blk = np.clip(np.asarray(src_mat[s:e], dtype=np.float64), 0.0, 20.0)
-                    lib_lin[s:e] = np.expm1(blk).sum(axis=1)
+            lib_lin = np.empty(adata.n_obs, dtype=np.float64)
+            is_sp = sp.issparse(src_mat)
+            for s in range(0, adata.n_obs, 4096):
+                e = min(s + 4096, adata.n_obs)
+                if is_sp:
+                    blk = src_mat[s:e].tocsr().astype(np.float64, copy=True)
+                    np.maximum(blk.data, 0.0, out=blk.data)
+                    if log_scale != 1.0:
+                        blk.data *= log_scale
+                    np.minimum(blk.data, 20.0, out=blk.data)
+                    np.expm1(blk.data, out=blk.data)
+                    lib_lin[s:e] = np.asarray(blk.sum(axis=1)).ravel()
+                else:
+                    blk_d = np.maximum(np.asarray(src_mat[s:e], dtype=np.float64), 0.0)
+                    if log_scale != 1.0:
+                        blk_d *= log_scale
+                    np.minimum(blk_d, 20.0, out=blk_d)
+                    lib_lin[s:e] = np.expm1(blk_d).sum(axis=1)
             med_lin = float(np.median(lib_lin)) if len(lib_lin) else 0.0
             q10_lin = float(np.quantile(lib_lin, 0.10)) if len(lib_lin) else 0.0
             q90_lin = float(np.quantile(lib_lin, 0.90)) if len(lib_lin) else 0.0
