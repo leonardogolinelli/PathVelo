@@ -147,7 +147,7 @@ def resolve_preprocess_mode(
     stacklevel: int = 3,
 ) -> str:
     """Resolve ``mode`` (including ``'auto'``) for ``pp.preprocess()``."""
-    norm = normalize_mode(mode, allow_auto=True, warn=warn, stacklevel=stacklevel)
+    norm = normalize_mode(mode, allow_auto=True, warn=warn, stacklevel=stacklevel + 1)
     if norm != "auto":
         return norm
 
@@ -196,7 +196,7 @@ def resolve_model_mode(
     stacklevel: int = 3,
 ) -> str:
     """Resolve ``mode`` (including ``'auto'``) for ``PathVelo(...)``."""
-    norm = normalize_mode(mode, allow_auto=True, warn=warn, stacklevel=stacklevel)
+    norm = normalize_mode(mode, allow_auto=True, warn=warn, stacklevel=stacklevel + 1)
     if norm != "auto":
         return norm
 

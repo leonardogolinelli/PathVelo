@@ -609,7 +609,7 @@ class PathVelo:
             cluster_key=cluster_key,
             depth_conditioning=depth_conditioning,
             warn=(_saved_program_names is None),
-            stacklevel=2,
+            stacklevel=3,
         )
         if program_projection not in _PROGRAM_PROJECTIONS:
             raise ValueError(f"program_projection must be one of {_PROGRAM_PROJECTIONS}.")

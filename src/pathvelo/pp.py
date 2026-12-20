@@ -1244,7 +1244,7 @@ def preprocess(
         new_layer=new_layer,
         total_layer=total_layer,
         warn=True,
-        stacklevel=2,
+        stacklevel=3,
     )
     if n_unannotated < 0:
         raise ValueError("n_unannotated must be non-negative.")

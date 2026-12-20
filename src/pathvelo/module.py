@@ -244,7 +244,7 @@ class PathVeloModule(nn.Module):
             raise ValueError("program_projection must be 'pinv', 'jvp' or 'dual'.")
         if projection_ridge <= 0:
             raise ValueError("projection_ridge must be strictly positive.")
-        mode = normalize_mode(mode, allow_auto=False, warn=True, stacklevel=2)
+        mode = normalize_mode(mode, allow_auto=False, warn=True, stacklevel=3)
         if time_scale <= 0:
             raise ValueError("time_scale must be strictly positive.")
         if n_batches < 0 or n_batches == 1:
