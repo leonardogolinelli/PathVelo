@@ -27,7 +27,7 @@ Key capabilities included out of the box (requiring only PyTorch, AnnData, Scanp
 - **Bundled offline pathway panels:** ships `"reactome"` (default, CC0 1.0), `"hallmark"` (CC BY 4.0), and `"go_bp"` (CC BY 4.0), plus support for custom `.gmt` files or Python dictionaries.
 - **Native root/terminal states & velocity pseudotime:** `pv.tl.pseudotime` computes velocity-tilted Markov root/terminal scores and global Helmholtz-Hodge pseudotime without `scVelo` or `CellRank`.
 - **Orthogonal *de novo* residual discovery:** `model.fit_residual_programs("auto")` captures structured expression variance missing from the chosen pathway panel without altering the annotated programs.
-- **Per-gene attributions, counterfactual clamps, & uncertainty:** exact additive gene contributions (`model.program_contributions`), in-silico gene and pathway perturbations (`model.perturb_genes`, `model.perturb_programs`), and posterior directional uncertainty (`model.velocity_uncertainty`).
+- **Per-gene attributions & directional uncertainty:** exact additive gene contributions (`model.program_contributions`) and posterior directional uncertainty (`model.velocity_uncertainty`).
 - **Headless CLI & agent interface:** `pathvelo` command-line tool (`panels`, `inspect`, `run`) emitting machine-readable JSON summaries alongside [`SKILL.md`](SKILL.md) and [`llms.txt`](llms.txt).
 
 Reproducibility scripts and environment lockfiles for the companion benchmark suite live in [`PathVelo-benchmarks`](https://github.com/leonardogolinelli/PathVelo-benchmarks).
@@ -91,7 +91,6 @@ pv.tl.pseudotime(adata)
 
 # Gene attribution (filter contrib[contrib["member"]] for direct pathway members)
 contrib = model.program_contributions("program_1")
-knockout = model.perturb_programs("program_1", mode="clamp_low", groupby="stage", group="mid")
 
 # Plot program activity and velocity along pseudotime
 pv.pl.program_trends(adata, ["program_1", "program_2"], color="stage")
@@ -205,10 +204,10 @@ control = pv.PathVelo(adata, mask_key="mask_shuffled")
 
 | Module | Contents |
 | --- | --- |
-| `pv.PathVelo` | `fit`, `map_query`, `fit_residual_programs`, `get_outputs`, `annotate`, `to_program_adata`, `program_weights`, `residual_weights`, `residual_summary`, `program_contributions`, `perturb_genes`, `perturb_programs`, `velocity_uncertainty`, `diagnostics`, `save` / `load` / `load_reference` |
+| `pv.PathVelo` | `fit`, `map_query`, `fit_residual_programs`, `get_outputs`, `annotate`, `to_program_adata`, `program_weights`, `residual_weights`, `residual_summary`, `program_contributions`, `perturb_programs`, `velocity_uncertainty`, `diagnostics`, `save` / `load` / `load_reference` |
 | `pv.convex_program_signs` | deterministic `Convex1S` per-membership `+1 / -1` decoder sign rule |
-| `pv.pp` | `preprocess`, `list_builtin_gene_sets`, `load_builtin_gene_sets`, `splicing_signal_quality`, `add_gene_programs`, `moments`, `neighbor_graph`, `knn_indices`, `read_gmt`, Enrichr & redundancy/shuffle helpers |
-| `pv.tl` | `pseudotime` (Markov roots/terminals + Helmholtz-Hodge potential + `gradient_fraction`), `differential` (one-vs-rest test) |
+| `pv.pp` | `preprocess`, `list_builtin_gene_sets`, `load_builtin_gene_sets`, `list_builtin_cell_type_priors`, `load_builtin_cell_type_prior`, `parse_asctb_json`, `splicing_signal_quality`, `add_gene_programs`, `moments`, `neighbor_graph`, `knn_indices`, `read_gmt`, Enrichr & redundancy/shuffle helpers |
+| `pv.tl` | `pseudotime` (Markov roots/terminals + Helmholtz-Hodge potential + `gradient_fraction`), `differential` (one-vs-rest test), `annotate_cell_types` (prior-guided *de novo* marker annotation) |
 | `pv.metrics` | `cross_boundary_correctness` (`score`, `reverse`, `net`), `steady_state_agreement`, `in_cluster_coherence`, `trend_consistency`, `velocity_agreement` |
 | `pv.pl` | `phase_plane`, `program_trends`, `program_scatter`, `program_hist`, `loss_curves` |
 | `pv.datasets` | `simulate` (splicing) and `simulate_labeling` (metabolic pulse labeling) with analytic ground truth |

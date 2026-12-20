@@ -46,7 +46,8 @@ def test_differential_finds_a_planted_shift(adata):
 
 
 def test_gene_perturbation(trained):
-    result = trained.perturb_genes(["gene_0", "gene_6"], groupby="stage", group="late")
+    with pytest.warns(DeprecationWarning, match="deprecated"):
+        result = trained.perturb_genes(["gene_0", "gene_6"], groupby="stage", group="late")
     n_late = (trained.adata.obs["stage"] == "late").sum()
     assert len(result.cells) == n_late
     assert result.after["velocity"].shape == (n_late, trained.adata.n_vars)

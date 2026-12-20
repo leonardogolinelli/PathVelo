@@ -107,18 +107,12 @@ summary = pv.tl.annotate_cell_types(
 )  # writes labels, status ('confident'/'ambiguous'/'unassigned'), runner_up
 ```
 
-### Gene attribution & counterfactual perturbation
+### Exact additive per-gene attribution
 
 ```python
 # Exact additive gene contributions to a program's velocity
 contrib = model.program_contributions("My Program", groupby="clusters", group="Beta")
 member_only = contrib[contrib["member"]]  # separate direct members from pinv deconvolution terms
-
-# In-silico downward-clamped program perturbation (associative, not causal)
-ko = model.perturb_programs(
-    "My Program", mode="clamp_low", groupby="clusters", group="Pre-endocrine"
-)
-ko.programs.head()
 ```
 
 ### Shuffled-mask control (recommended for every new dataset)
@@ -156,5 +150,5 @@ ctrl.fit()
 5. **Do not trust one-way `score` or `gradient_fraction` alone.** Always read `net` in `cross_boundary_correctness`, `coherence_gene`/`coherence_program` (`in_cluster_coherence`), `backflow_fraction`, `wrap_fraction`, and compare against a cell-shuffled velocity null on potentially steady-state tissues (e.g., mature PBMCs).
 6. **Sparse/focused GMTs and sparse mature datasets.** Use `n_unannotated=16` with narrow GMTs (e.g., WikiPathways) so Regime 2 retains dynamic HVGs without distorting annotated programs. On sparse mature populations where default `min_shared_counts=20` leaves very few genes, lower `min_shared_counts` (e.g., `2`–`5`) and verify `r_auto` and null coherence.
 7. **Relative program scale.** `X_pathvelo` is roughly zero-centered (`0` is population mean, not biological "off"). Compare a program across cells/clusters rather than comparing raw magnitudes across different programs.
-8. **Perturbations are associative, not causal.** `perturb_programs(mode="clamp_low")` reflects manifold-learned covariation; inspect `result.after["velocity_gp"]` or `result.after["velocity_total"]` (since `alpha(z)` enters `du/dt`) and calibrate against single-program clamp controls.
+8. **Latent clamping is associative sensitivity, not causal perturbation prediction.** PathVelo trains on observational scRNA-seq without Perturb-seq supervision or directed GRNs. `perturb_programs(mode="clamp_low")` is kept strictly as an exploratory associative sensitivity helper (calibrate against single-program clamp nulls); `perturb_genes()` is deprecated in `v0.19.0`.
 9. **Offline smoke tests.** Use `pv.datasets.simulate()` (splicing) or `pv.datasets.simulate_labeling()` (metabolic labeling) to verify pipelines in seconds without network access.

@@ -2455,11 +2455,22 @@ class PathVelo:
     ) -> PerturbationResult:
         """Set the abundance of some genes to ``value`` and recompute velocities.
 
-        With the default ``value=0`` this is an in-silico knock-out. The
-        perturbed abundances pass through the whole model, so the effect
-        reaches other genes via the latent gene-program state.
+        .. deprecated:: 0.19.0
+            ``perturb_genes()`` is deprecated and will be removed in a future
+            release. Overriding single-gene abundances produces instantaneous
+            spliced-velocity shifts without transcription-rate feedback or
+            causal regulatory structure. For exploratory associative
+            latent-clamp sensitivity analysis, use ``perturb_programs()``.
         """
         self._check_velocity("perturb_genes")
+        warnings.warn(
+            "PathVelo.perturb_genes() is deprecated and will be removed in a future release "
+            "(instantaneous gene overrides lack transcription-rate feedback and causal "
+            "regulatory structure). Use perturb_programs() for exploratory associative "
+            "latent-clamp sensitivity analysis.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         cells = self._select_cells(groupby, group)
         columns = positions(self.var_names, genes, "genes")
         if self.module.mode == "labeling" and unspliced and not spliced:
@@ -2489,7 +2500,13 @@ class PathVelo:
         groupby: str | None = None,
         group: str | None = None,
     ) -> PerturbationResult:
-        """Perturb latent activities of one or more gene programs and recompute velocities.
+        """Exploratory associative latent-clamp sensitivity analysis on gene programs.
+
+        Clamps one or more latent program activities and recomputes velocities
+        from the frozen observational rate decoder. Because PathVelo is trained
+        on observational scRNA-seq without interventional Perturb-seq labels or
+        directed regulatory networks, outputs measure manifold-learned
+        covariation rather than causal knockout effects.
 
         Because ``Convex1S`` VAE latents are roughly zero-centered, setting a
         program to ``0.0`` pulls active cells to the population mean while
