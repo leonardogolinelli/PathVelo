@@ -113,7 +113,7 @@ def _fit_reference(
     pv.pp.preprocess(
         ref_adata,
         gsets,
-        mode="expression",
+        mode="static",
         batch_key=batch_key,
         n_top_genes=None,
         min_counts=5,
@@ -121,7 +121,7 @@ def _fit_reference(
     )
     ref = pv.PathVelo(
         ref_adata,
-        mode="expression",
+        mode="static",
         batch_key=batch_key,
         n_hidden=32,
         n_layers=1,
@@ -459,11 +459,11 @@ def test_map_query_validation_and_kinetic_rejection(tmp_path):
     kin_model = pv.PathVelo(kin_adata, mode="splicing", n_hidden=16, n_layers=1, seed=0)
     kin_model.fit(epochs_vae=5, epochs_velocity=5, batch_size=32, seed=0)
 
-    with pytest.raises(RuntimeError, match="mode='expression'"):
+    with pytest.raises(RuntimeError, match="mode='static'"):
         kin_model.map_query(kin_adata)
     kin_ckpt = tmp_path / "kin.pt"
     kin_model.save(kin_ckpt)
-    with pytest.raises(ValueError, match="mode='expression'"):
+    with pytest.raises(ValueError, match="mode='static'"):
         pv.PathVelo.load_reference(kin_ckpt, device="cpu")
 
     # Input validation on expression reference.
@@ -509,7 +509,7 @@ def test_map_query_targeted_panel_and_presubsetted_scaling(tmp_path):
     pv.pp.preprocess(
         ref_ad,
         gsets,
-        mode="expression",
+        mode="static",
         batch_key="batch",
         n_top_genes=None,
         min_counts=5,
@@ -517,7 +517,7 @@ def test_map_query_targeted_panel_and_presubsetted_scaling(tmp_path):
     )
     ref = pv.PathVelo(
         ref_ad,
-        mode="expression",
+        mode="static",
         batch_key="batch",
         n_hidden=32,
         n_layers=1,

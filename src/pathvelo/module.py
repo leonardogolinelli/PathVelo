@@ -22,6 +22,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from ._utils import normalize_mode
+
 
 def mlp(n_in: int, n_hidden: int, n_layers: int, dropout: float = 0.0) -> nn.Sequential:
     """Stack of ``Linear -> LayerNorm -> ReLU [-> Dropout]`` blocks."""
@@ -242,20 +244,19 @@ class PathVeloModule(nn.Module):
             raise ValueError("program_projection must be 'pinv', 'jvp' or 'dual'.")
         if projection_ridge <= 0:
             raise ValueError("projection_ridge must be strictly positive.")
-        if mode not in ("splicing", "labeling", "expression"):
-            raise ValueError("mode must be 'splicing', 'labeling', or 'expression'.")
+        mode = normalize_mode(mode, allow_auto=False, warn=True, stacklevel=2)
         if time_scale <= 0:
             raise ValueError("time_scale must be strictly positive.")
         if n_batches < 0 or n_batches == 1:
             raise ValueError("n_batches must be 0 or at least 2.")
-        if n_batches > 0 and mode != "expression":
-            raise ValueError("n_batches > 0 is only supported in mode='expression'.")
-        if depth_conditioning and mode != "expression":
-            raise ValueError("depth_conditioning is only supported in mode='expression'.")
+        if n_batches > 0 and mode != "static":
+            raise ValueError("n_batches > 0 is only supported in mode='static'.")
+        if depth_conditioning and mode != "static":
+            raise ValueError("depth_conditioning is only supported in mode='static'.")
         if n_query_batches < 0:
             raise ValueError("n_query_batches must be non-negative.")
-        if n_query_batches > 0 and mode != "expression":
-            raise ValueError("n_query_batches > 0 is only supported in mode='expression'.")
+        if n_query_batches > 0 and mode != "static":
+            raise ValueError("n_query_batches > 0 is only supported in mode='static'.")
         if n_prior_components < 0:
             raise ValueError("n_prior_components must be non-negative.")
         n_genes, n_latent = mask.shape
@@ -323,7 +324,7 @@ class PathVeloModule(nn.Module):
 
         self.cluster_embedding: nn.Embedding | None = None
         self.rate_decoder: RateDecoder | None = None
-        if mode != "expression":
+        if mode != "static":
             n_rate_input = n_latent
             if n_clusters > 0:
                 self.cluster_embedding = nn.Embedding(n_clusters, cluster_embedding_dim)
@@ -550,7 +551,7 @@ class PathVeloModule(nn.Module):
         """
         if self.rate_decoder is None:
             raise RuntimeError(
-                "Velocity is not available in mode='expression'; initialize PathVelo with "
+                "Velocity is not available in mode='static'; initialize PathVelo with "
                 "mode='splicing' or mode='labeling'."
             )
         h = z

@@ -18,12 +18,20 @@ import torch.nn.functional as F
 from anndata import AnnData
 
 from . import pp, training
-from ._utils import bh_adjust, positions, signed_rank_pvalues, to_dense
+from ._utils import (
+    CANONICAL_MODES,
+    bh_adjust,
+    normalize_mode,
+    positions,
+    resolve_model_mode,
+    signed_rank_pvalues,
+    to_dense,
+)
 from .module import PathVeloModule, _cell_positive_q25_torch
 
 _PROGRAM_PROJECTIONS = ("pinv", "jvp", "dual")
 _KINETIC_MODES = ("splicing", "labeling")
-_MODES = ("splicing", "labeling", "expression")
+_MODES = CANONICAL_MODES
 _QUERY_PRIORS = ("reference", "standard_normal")
 
 #: Model outputs that are averaged over posterior samples when ``n_samples > 0``.
@@ -79,7 +87,7 @@ def _python_scalar(val):
 def _resolve_scale_genes(scale_genes: bool | str | None, mode: str) -> bool | str:
     """Resolve mode-aware ``scale_genes`` setting to ``True``, ``False``, or ``'rms'``."""
     if scale_genes is None:
-        return "rms" if mode == "expression" else True
+        return "rms" if mode == "static" else True
     if isinstance(scale_genes, bool):
         return scale_genes
     if isinstance(scale_genes, str):
@@ -450,26 +458,30 @@ class PathVelo:
     adata
         Annotated data with smoothed unspliced and spliced abundances in
         ``adata.layers`` (or single-matrix expression in ``adata.X`` /
-        ``adata.layers[layer]`` when ``mode='expression'``), a binary
+        ``adata.layers[layer]`` when ``mode='static'``), a binary
         gene x program mask in ``adata.varm`` and, in kinetic modes,
         nearest-neighbour indices in ``adata.obsm``. See
         :func:`pathvelo.pp.preprocess` for a pipeline that produces these.
     mode
-        ``'splicing'`` (default, ``unspliced``/``spliced``), ``'labeling'``
-        (``new``/``total`` metabolic-labelling kinetics), or ``'expression'``
-        (Regime-1 gene-program VAE on a single expression matrix without
-        splicing layers or velocity).
+        ``'auto'`` (default; inherits ``adata.uns['pathvelo_preprocess']['mode']``
+        or auto-detects ``'splicing'``, ``'labeling'``, or ``'static'`` from
+        ``adata.layers`` and mode-specific kwargs), ``'splicing'``
+        (``unspliced``/``spliced``), ``'labeling'`` (``new``/``total``
+        metabolic-labelling kinetics), or ``'static'`` (Regime-1 gene-program
+        VAE on a single expression matrix without splicing layers or velocity).
+        Legacy ``'expression'`` is accepted as a deprecated alias for
+        ``'static'`` (emits ``FutureWarning``).
     layer
-        Optional key in ``adata.layers`` read when ``mode='expression'``
+        Optional key in ``adata.layers`` read when ``mode='static'``
         (default ``None`` reads ``adata.X``). Note that
-        ``pp.preprocess(..., mode='expression', layer='counts')`` writes
+        ``pp.preprocess(..., mode='static', layer='counts')`` writes
         processed log1p-normalised expression to ``adata.X`` while preserving
         raw counts in ``adata.layers['counts']``; leave ``layer=None`` here
         after calling ``pp.preprocess``.
     n_hidden, n_layers, dropout
         Size of the encoder and rate-decoder MLPs. When ``n_hidden`` or
         ``n_layers`` is ``None`` (default), resolves to ``(256, 2)`` in
-        ``mode='expression'`` and ``(128, 1)`` in kinetic modes.
+        ``mode='static'`` and ``(128, 1)`` in kinetic modes.
     cluster_key
         Optional column of ``adata.obs``. If given, a learned embedding of each
         cell's cluster is passed to the rate decoder alongside the latent state.
@@ -481,24 +493,24 @@ class PathVelo:
         targets are computed strictly within each batch using per-batch
         empirical unspliced-to-spliced calibration ``k_{g,b}`` shrunk toward
         the global ratio (do not pass confounded developmental timepoints).
-        In ``mode='expression'`` (with at least 2 batches), enables batch-
+        In ``mode='static'`` (with at least 2 batches), enables batch-
         conditioned VAE integration: a zero-centered additive per-gene decoder
         offset ``delta_{b,g}`` subtracted at the encoder input alongside a
         batch indicator, within-batch gene scaling and ``Convex1S`` signs,
         and a batch-shared Mixture-of-Gaussians latent prior.
     n_prior_components
         Number of components in the batch-shared Mixture-of-Gaussians prior
-        used when ``mode='expression'`` and ``batch_key`` has at least 2
+        used when ``mode='static'`` and ``batch_key`` has at least 2
         batches (default ``32``; ignored otherwise). Set to ``0`` to fall back
         to a unimodal standard normal prior.
     depth_conditioning
         Per-cell heteroscedastic MSE precision weighting and encoder depth
-        conditioning in ``mode='expression'`` (compensating for ``log1p``
+        conditioning in ``mode='static'`` (compensating for ``log1p``
         1-UMI shot-noise inflation in shallow cells). ``None`` (default)
         automatically enables it on non-negative zero-inflated expression
         matrices (at least 15% zeros with cell-to-cell depth variation) and
         disables it on dense/negative inputs and kinetic modes. Pass ``True``
-        or ``False`` to override explicitly in ``mode='expression'``.
+        or ``False`` to override explicitly in ``mode='static'``.
     unspliced_layer, spliced_layer
         Keys in ``adata.layers``.
     mask_key
@@ -533,7 +545,7 @@ class PathVelo:
     scale_genes
         How total expression is scaled inside the autoencoder:
 
-        * ``None`` (default): resolves to ``'rms'`` in ``mode='expression'``
+        * ``None`` (default): resolves to ``'rms'`` in ``mode='static'``
           (dividing all genes by their global root-mean-square within-batch
           standard deviation, which preserves ``log1p`` signal-to-noise across
           marker and sparse genes while calibrating mean gene variance to 1)
@@ -560,7 +572,7 @@ class PathVelo:
         self,
         adata: AnnData,
         *,
-        mode: str = "splicing",
+        mode: str = "auto",
         layer: str | None = None,
         n_hidden: int | None = None,
         n_layers: int | None = None,
@@ -587,27 +599,37 @@ class PathVelo:
         _saved_cluster_categories: list[str] | None = None,
         _saved_batch_categories: list[str] | None = None,
     ):
-        if mode not in _MODES:
-            raise ValueError(f"mode must be one of {_MODES}.")
+        mode = resolve_model_mode(
+            adata,
+            mode,
+            layer=layer,
+            unspliced_layer=unspliced_layer,
+            spliced_layer=spliced_layer,
+            labeling_time_key=labeling_time_key,
+            cluster_key=cluster_key,
+            depth_conditioning=depth_conditioning,
+            warn=(_saved_program_names is None),
+            stacklevel=2,
+        )
         if program_projection not in _PROGRAM_PROJECTIONS:
             raise ValueError(f"program_projection must be one of {_PROGRAM_PROJECTIONS}.")
         if degradation not in ("gene", "cell"):
             raise ValueError("degradation must be 'gene' or 'cell'.")
-        n_hidden_val = (256 if mode == "expression" else 128) if n_hidden is None else int(n_hidden)
-        n_layers_val = (2 if mode == "expression" else 1) if n_layers is None else int(n_layers)
+        n_hidden_val = (256 if mode == "static" else 128) if n_hidden is None else int(n_hidden)
+        n_layers_val = (2 if mode == "static" else 1) if n_layers is None else int(n_layers)
         scale_mode = _resolve_scale_genes(scale_genes, mode)
 
-        if mode == "expression":
+        if mode == "static":
             if cluster_key is not None:
                 raise ValueError(
                     "cluster_key is only used by the kinetic rate decoder and cannot be set in "
-                    "mode='expression'."
+                    "mode='static'."
                 )
             if labeling_time_key is not None:
                 raise ValueError("labeling_time_key can only be used with mode='labeling'.")
             if unspliced_layer is not None or spliced_layer is not None:
                 raise ValueError(
-                    "unspliced_layer and spliced_layer are not used in mode='expression'; "
+                    "unspliced_layer and spliced_layer are not used in mode='static'; "
                     "pass layer=... (or leave layer=None to use adata.X)."
                 )
             if batch_key is not None and batch_key not in adata.obs:
@@ -619,17 +641,17 @@ class PathVelo:
             if mask_key not in adata.varm:
                 raise KeyError(
                     f"adata.varm[{mask_key!r}] not found; run "
-                    "pathvelo.pp.preprocess(adata, mode='expression') or "
+                    "pathvelo.pp.preprocess(adata, mode='static') or "
                     "pathvelo.pp.add_gene_programs(adata, ...) first."
                 )
         else:
             if layer is not None:
                 raise ValueError(
-                    "layer is only used with mode='expression'; use unspliced_layer and "
+                    "layer is only used with mode='static'; use unspliced_layer and "
                     "spliced_layer for kinetic modes."
                 )
             if depth_conditioning:
-                raise ValueError("depth_conditioning is only supported in mode='expression'.")
+                raise ValueError("depth_conditioning is only supported in mode='static'.")
             if cluster_key is not None and cluster_key not in adata.obs:
                 raise KeyError(f"adata.obs[{cluster_key!r}] not found.")
             if batch_key is not None and batch_key not in adata.obs:
@@ -666,17 +688,24 @@ class PathVelo:
         pre_meta = adata.uns.get("pathvelo_preprocess")
         if _saved_program_names is None and isinstance(pre_meta, dict):
             pre_mode = pre_meta.get("mode")
-            if pre_mode is not None and str(pre_mode) != str(mode):
-                warnings.warn(
-                    f"adata was preprocessed with mode={pre_mode!r}, but PathVelo was initialized "
-                    f"with mode={mode!r}.",
-                    UserWarning,
-                    stacklevel=2,
+            if pre_mode is not None:
+                pre_mode_str = str(pre_mode)
+                pre_mode_norm = (
+                    normalize_mode(pre_mode_str, warn=False)
+                    if pre_mode_str in (*CANONICAL_MODES, "expression")
+                    else pre_mode_str
                 )
+                if pre_mode_norm != str(mode):
+                    warnings.warn(
+                        f"adata was preprocessed with mode={pre_mode!r}, but PathVelo was "
+                        f"initialized with mode={mode!r}.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
             if "batch_key" in pre_meta and pre_meta.get("batch_key") != batch_key:
                 detail = (
                     "so batch-aware HVG selection and batch-conditioned expression modeling match."
-                    if mode == "expression"
+                    if mode == "static"
                     else "so neighbor smoothing and splicing calibration match."
                 )
                 warnings.warn(
@@ -714,7 +743,7 @@ class PathVelo:
 
         self.batch_categories: list[str] | None = None
         expr_batch_codes: np.ndarray | None = None
-        if mode == "expression":
+        if mode == "static":
             if _saved_batch_categories is not None:
                 if len(_saved_batch_categories) > 0:
                     self.batch_categories = [str(c) for c in _saved_batch_categories]
@@ -760,11 +789,11 @@ class PathVelo:
             if _saved_program_names is None and layer is not None:
                 if (
                     isinstance(pre_meta, dict)
-                    and pre_meta.get("mode") == "expression"
+                    and pre_meta.get("mode") in ("static", "expression")
                     and pre_meta.get("source_layer") == layer
                 ):
                     warnings.warn(
-                        f"adata was preprocessed with mode='expression' from layer={layer!r}, "
+                        f"adata was preprocessed with mode='static' from layer={layer!r}, "
                         "which wrote log1p-normalized expression to adata.X while preserving raw "
                         f"counts in adata.layers[{layer!r}]; omit layer= (use default layer=None) "
                         "to train on the preprocessed adata.X.",
@@ -775,7 +804,7 @@ class PathVelo:
                     warnings.warn(
                         f"adata.layers[{layer!r}] looks like raw integer counts; Gaussian MSE "
                         "training works best on log1p library-normalized expression (run "
-                        f"pathvelo.pp.preprocess(adata, mode='expression', layer={layer!r}) and "
+                        f"pathvelo.pp.preprocess(adata, mode='static', layer={layer!r}) and "
                         "pass layer=None to PathVelo).",
                         UserWarning,
                         stacklevel=2,
@@ -895,7 +924,7 @@ class PathVelo:
                 mask,
                 ridge=float(sign_ridge),
                 n_annotated=n_annotated,
-                batch=expr_batch_codes if mode == "expression" else None,
+                batch=expr_batch_codes if mode == "static" else None,
             )
         )
 
@@ -980,12 +1009,7 @@ class PathVelo:
             else None
         )
         ref_gene_lin_mean: np.ndarray | None = None
-        if (
-            mode == "expression"
-            and s.size > 0
-            and float(s.min()) >= -1e-6
-            and float(s.max()) <= 20.0
-        ):
+        if mode == "static" and s.size > 0 and float(s.min()) >= -1e-6 and float(s.max()) <= 20.0:
             lin_sum = np.zeros(s.shape[1], dtype=np.float64)
             for start in range(0, len(s), 8192):
                 blk = np.maximum(s[start : start + 8192].astype(np.float64), 0.0)
@@ -1124,16 +1148,16 @@ class PathVelo:
                 "call ref.map_query(query_adata) or PathVelo.load(path, adata)."
             )
         if epochs_velocity is None:
-            epochs_velocity = 0 if self.module.mode == "expression" else 150
-        if self.module.mode == "expression" and epochs_velocity > 0:
+            epochs_velocity = 0 if self.module.mode == "static" else 150
+        if self.module.mode == "static" and epochs_velocity > 0:
             raise ValueError(
-                "Velocity training (epochs_velocity > 0) is not available in mode='expression'; "
+                "Velocity training (epochs_velocity > 0) is not available in mode='static'; "
                 "initialize PathVelo with mode='splicing' or mode='labeling'."
             )
 
         u, s, cluster = self._arrays(self.adata)
         fit_seed = int(self._hparams["seed"] if seed is None else seed)
-        if self.module.mode == "expression":
+        if self.module.mode == "static":
             b_codes = self._batch_codes(self.adata)
             s_t = torch.from_numpy(s).to(self.device)
             c_weight: torch.Tensor | None = None
@@ -1259,7 +1283,7 @@ class PathVelo:
         seed: int = 0,
         verbose: bool = False,
     ) -> PathVelo:
-        """Map an unseen query AnnData onto this frozen ``mode='expression'`` reference.
+        """Map an unseen query AnnData onto this frozen ``mode='static'`` reference.
 
         Freezes 100% of reference weights (masked pathway decoder ``W``, intercept,
         centered reference batch offsets, MoG prior, gene scale, depth stats, and
@@ -1320,8 +1344,8 @@ class PathVelo:
             Print adapter training progress every 25 epochs.
         """
         self._check_fitted()
-        if self.module.mode != "expression":
-            raise RuntimeError("map_query() requires a model fitted in mode='expression'.")
+        if self.module.mode != "static":
+            raise RuntimeError("map_query() requires a model fitted in mode='static'.")
         if self._is_mapped_query:
             raise RuntimeError(
                 "map_query() must be called on a reference model, not a mapped query model."
@@ -1462,7 +1486,7 @@ class PathVelo:
             program_projection=str(self._hparams["program_projection"]),
             projection_ridge=float(self._hparams["projection_ridge"]),
             degradation=str(self._hparams["degradation"]),
-            mode="expression",
+            mode="static",
             time_scale=float(ref_state["time_scale"].item()),
         ).to(self.device)
         missing_keys, unexpected_keys = q_module.load_state_dict(ref_state, strict=False)
@@ -1910,7 +1934,7 @@ class PathVelo:
             stop = min(start + chunk, n_cells)
             blk = (
                 s[start:stop]
-                if self.module.mode in ("labeling", "expression")
+                if self.module.mode in ("labeling", "static")
                 else (u[start:stop] + s[start:stop])
             )
             blk = blk / gscale[None, :]
@@ -2018,7 +2042,7 @@ class PathVelo:
             # candidate factor against Horn's parallel analysis on the unsmoothed orthogonal
             # residual so kNN-graph smoothing noise never passes as biological structure.
             have_raw = False
-            if self.module.mode != "expression":
+            if self.module.mode != "static":
                 raw_first, raw_second = self._raw_layer_names()
                 have_raw = (
                     cand > 0
@@ -2197,7 +2221,7 @@ class PathVelo:
             stop = min(start + chunk, n_cells)
             blk = (
                 s[start:stop]
-                if self.module.mode in ("labeling", "expression")
+                if self.module.mode in ("labeling", "static")
                 else (u[start:stop] + s[start:stop])
             )
             x_sc = blk / gscale[None, :]
@@ -2218,7 +2242,7 @@ class PathVelo:
         if use_val_split:
             blk_val = (
                 s[val_idx]
-                if self.module.mode in ("labeling", "expression")
+                if self.module.mode in ("labeling", "static")
                 else (u[val_idx] + s[val_idx])
             ) / gscale[None, :]
             blk_val = _subtract_batch_offset(
@@ -2940,6 +2964,8 @@ class PathVelo:
         raw_hparams.setdefault("degradation", "cell")
         raw_hparams.setdefault("program_projection", "dual")
         raw_hparams.setdefault("mode", "splicing")
+        if raw_hparams["mode"] == "expression":
+            raw_hparams["mode"] = "static"
         raw_hparams.setdefault("layer", None)
         raw_hparams.setdefault("labeling_time_key", None)
         raw_hparams.setdefault("n_prior_components", 16)
@@ -2958,7 +2984,7 @@ class PathVelo:
 
     @classmethod
     def load_reference(cls, path: str | Path, device: str | torch.device | None = None) -> PathVelo:
-        """Load a fitted ``mode='expression'`` reference checkpoint without ``ref_adata``.
+        """Load a fitted ``mode='static'`` reference checkpoint without ``ref_adata``.
 
         Use the returned reference model directly with :meth:`map_query`,
         :meth:`program_weights`, or :meth:`get_outputs` (passing ``adata=...``).
@@ -2969,9 +2995,9 @@ class PathVelo:
                 "Checkpoint is a mapped query model; load it with PathVelo.load(path, query_adata)."
             )
         raw_hparams, state = cls._normalize_checkpoint_hparams(checkpoint)
-        if raw_hparams.get("mode") != "expression":
+        if raw_hparams.get("mode") != "static":
             raise ValueError(
-                "load_reference() only supports mode='expression' checkpoints; pass adata to "
+                "load_reference() only supports mode='static' checkpoints; pass adata to "
                 "PathVelo.load(path, adata) for kinetic checkpoints."
             )
         dev = torch.device(
@@ -3004,7 +3030,7 @@ class PathVelo:
             program_projection=str(raw_hparams["program_projection"]),
             projection_ridge=float(raw_hparams["projection_ridge"]),
             degradation=str(raw_hparams["degradation"]),
-            mode="expression",
+            mode="static",
             time_scale=float(state["time_scale"].item()),
         ).to(dev)
         module.load_state_dict(state)
@@ -3103,7 +3129,7 @@ class PathVelo:
             program_projection=str(raw_hparams["program_projection"]),
             projection_ridge=float(raw_hparams["projection_ridge"]),
             degradation=str(raw_hparams["degradation"]),
-            mode="expression",
+            mode="static",
             time_scale=float(state["time_scale"].item()),
         ).to(dev)
         module.load_state_dict(state)
@@ -3229,7 +3255,7 @@ class PathVelo:
                 if len(model.history)
                 else True
             )
-            model._velocity_fitted = model.module.mode != "expression" and has_vel_hist
+            model._velocity_fitted = model.module.mode != "static" and has_vel_hist
         if not model._velocity_fitted:
             model._init_rate_fp = model._rate_weights_fingerprint()
         if (ref_ts := checkpoint.get("ref_target_sum")) is not None:
@@ -3251,16 +3277,16 @@ class PathVelo:
 
     @property
     def _has_velocity(self) -> bool:
-        if self.module.mode == "expression" or self.module.rate_decoder is None:
+        if self.module.mode == "static" or self.module.rate_decoder is None:
             return False
         return self._velocity_fitted or self._rate_weights_fingerprint() != self._init_rate_fp
 
     def _check_velocity(self, method_name: str) -> None:
         self._check_fitted()
-        if self.module.mode == "expression":
+        if self.module.mode == "static":
             raise RuntimeError(
                 f"{method_name}() requires a kinetic mode ('splicing' or 'labeling'); "
-                "not available in mode='expression'."
+                "not available in mode='static'."
             )
         if not self._has_velocity:
             raise RuntimeError(
@@ -3269,7 +3295,7 @@ class PathVelo:
             )
 
     def _raw_layer_names(self) -> tuple[str, str]:
-        if self.module.mode == "expression":
+        if self.module.mode == "static":
             raise RuntimeError("_raw_layer_names() is only valid for kinetic modes.")
         meta = self.adata.uns.get("pathvelo_raw_layers")
         if isinstance(meta, dict) and meta.get("mode") == self.module.mode:
@@ -3404,7 +3430,7 @@ class PathVelo:
             return None, s, None
         if adata is not self.adata and list(adata.var_names) != self.var_names:
             raise ValueError("adata.var_names do not match the genes the model was built with.")
-        if self.module.mode == "expression":
+        if self.module.mode == "static":
             layer = self._hparams["layer"]
             if layer is None:
                 if adata.X is None:

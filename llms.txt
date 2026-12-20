@@ -1,6 +1,6 @@
 # PathVelo
 
-> PathVelo estimates single-cell RNA velocity and static/multi-batch expression activities directly at the level of interpretable gene programs (pathways, GO terms, custom gene sets) for splicing (`unspliced`/`spliced`), metabolic-labeling (`new`/`total`), and expression-only (`mode="expression"`, Regime 1 without velocity, with optional multi-batch integration via `batch_key`, depth-conditioned heteroscedastic precision, and frozen-reference query-to-reference mapping via `map_query()` and `load_reference()`) datasets, using shared `(u+s)` library-size normalization, deterministic `Convex1S` signed masked VAEs, antisymmetric splicing-directed velocity calibration from random initialization, native Helmholtz–Hodge pseudotime, orthogonal residual program discovery, and counterfactual perturbations.
+> PathVelo estimates single-cell RNA velocity and static/multi-batch expression activities directly at the level of interpretable gene programs (pathways, GO terms, custom gene sets) for splicing (`unspliced`/`spliced`), metabolic-labeling (`new`/`total`), and static scRNA-seq (`mode="static"`, auto-detected when no kinetic layers are present; Regime 1 without velocity, with optional multi-batch integration via `batch_key`, depth-conditioned heteroscedastic precision, and frozen-reference query-to-reference mapping via `map_query()` and `load_reference()`) datasets, using shared `(u+s)` library-size normalization, deterministic `Convex1S` signed masked VAEs, antisymmetric splicing-directed velocity calibration from random initialization, native Helmholtz–Hodge pseudotime, orthogonal residual program discovery, and prior-guided de novo marker annotation.
 
 - Package: `pathvelo` (`pip install pathvelo`, `import pathvelo as pv`), MIT license, Python >= 3.10
 - PyPI: https://pypi.org/project/pathvelo/
@@ -14,7 +14,7 @@
 - [SKILL.md](SKILL.md): Concise agent workflow guide, AnnData I/O contract, and scientific guardrails.
 - [tutorials/pancreas_quickstart.ipynb](tutorials/pancreas_quickstart.ipynb): Executed end-to-end walkthrough on mouse pancreatic endocrinogenesis.
 - [tutorials/metabolic_labeling.ipynb](tutorials/metabolic_labeling.ipynb): Executed end-to-end walkthrough for `mode="labeling"` pulse-chase assays.
-- [tutorials/expression_programs.ipynb](tutorials/expression_programs.ipynb): Executed end-to-end walkthrough for `mode="expression"` (PBMC 3k, no splicing layers) with `program_scatter` and `program_hist`.
+- [tutorials/expression_programs.ipynb](tutorials/expression_programs.ipynb): Executed end-to-end walkthrough for `mode="static"` (PBMC 3k, no splicing layers) with `program_scatter`, `program_hist`, and `annotate_cell_types`.
 - [examples/pancreas.py](examples/pancreas.py): Headless CLI-style script on pancreas.
 - [examples/direction_of_time.py](examples/direction_of_time.py): Direction-of-time benchmark from random rate initialization on simulated trajectories.
 - [examples/gene_program_sensitivity.py](examples/gene_program_sensitivity.py): Multi-panel + `mask_shuffled` sensitivity comparison.
@@ -23,7 +23,7 @@
 
 - `pathvelo panels [--json]`: List bundled offline gene-set panels and licenses.
 - `pathvelo inspect input.h5ad [--panel NAME|GMT] [--json]`: Pre-flight check of layers, raw-count status, `obs` columns, and gene-set coverage.
-- `pathvelo run input.h5ad --out dir [--panel reactome] [--mode splicing|labeling|expression] [--layer LAYER] [--cluster-key COL] [--batch-key COL] [--transitions "A->B" ...] [--json]`: End-to-end run writing `summary.json`, `model.pt`, `annotated.h5ad`, CSV tables, and diagnostic plots.
+- `pathvelo run input.h5ad --out dir [--panel reactome] [--mode auto|splicing|labeling|static] [--layer LAYER] [--cluster-key COL] [--batch-key COL] [--transitions "A->B" ...] [--json]`: End-to-end run writing `summary.json`, `model.pt`, `annotated.h5ad`, CSV tables, and diagnostic plots.
 
 ## Core Python API
 

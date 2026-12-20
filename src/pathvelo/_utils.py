@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import warnings
+from collections.abc import Mapping, Sequence
 
 import numpy as np
 import scipy.sparse as sp
@@ -105,3 +106,147 @@ def signed_rank_pvalues(delta: np.ndarray) -> np.ndarray:
     if delta.shape[0] > 1 and informative.any():
         pvalues[informative] = stats.wilcoxon(delta[:, informative], axis=0).pvalue
     return np.nan_to_num(pvalues, nan=1.0)
+
+
+CANONICAL_MODES: tuple[str, ...] = ("splicing", "labeling", "static")
+ALL_USER_MODES: tuple[str, ...] = ("auto", "splicing", "labeling", "static", "expression")
+
+
+def normalize_mode(
+    mode: str,
+    *,
+    allow_auto: bool = False,
+    warn: bool = True,
+    stacklevel: int = 3,
+) -> str:
+    """Validate and normalize a mode name, mapping deprecated ``'expression'`` to ``'static'``."""
+    if mode == "expression":
+        if warn:
+            warnings.warn(
+                "mode='expression' is deprecated and will be removed in v1.0; "
+                "use mode='static' instead.",
+                FutureWarning,
+                stacklevel=stacklevel,
+            )
+        return "static"
+    valid = ("auto", *CANONICAL_MODES) if allow_auto else CANONICAL_MODES
+    if mode not in valid:
+        allowed = ", ".join(repr(m) for m in valid)
+        raise ValueError(f"mode must be one of ({allowed}); got {mode!r}.")
+    return mode
+
+
+def resolve_preprocess_mode(
+    adata: AnnData,
+    mode: str = "auto",
+    *,
+    layer: str | None = None,
+    new_layer: str = "new",
+    total_layer: str = "total",
+    warn: bool = True,
+    stacklevel: int = 3,
+) -> str:
+    """Resolve ``mode`` (including ``'auto'``) for ``pp.preprocess()``."""
+    norm = normalize_mode(mode, allow_auto=True, warn=warn, stacklevel=stacklevel)
+    if norm != "auto":
+        return norm
+
+    custom_labeling = new_layer != "new" or total_layer != "total"
+    if layer is not None and custom_labeling:
+        raise ValueError(
+            "Cannot pass both layer=... (static mode) and custom new_layer/total_layer "
+            "(labeling mode) with mode='auto'; specify mode explicitly."
+        )
+    if layer is not None:
+        return "static"
+    if custom_labeling:
+        return "labeling"
+
+    pre_meta = adata.uns.get("pathvelo_preprocess")
+    if isinstance(pre_meta, Mapping) and pre_meta.get("mode") in ("static", "expression"):
+        return "static"
+
+    layers = set(adata.layers.keys())
+    has_splicing = {"unspliced", "spliced"} <= layers
+    has_labeling = {new_layer, total_layer} <= layers
+    if has_splicing and has_labeling:
+        raise ValueError(
+            f"Both splicing ('unspliced', 'spliced') and labeling ({new_layer!r}, {total_layer!r}) "
+            "layers are present in adata.layers; specify mode='splicing', 'labeling', or 'static' "
+            "explicitly."
+        )
+    if has_splicing:
+        return "splicing"
+    if has_labeling:
+        return "labeling"
+    return "static"
+
+
+def resolve_model_mode(
+    adata: AnnData,
+    mode: str = "auto",
+    *,
+    layer: str | None = None,
+    unspliced_layer: str | None = None,
+    spliced_layer: str | None = None,
+    labeling_time_key: str | None = None,
+    cluster_key: str | None = None,
+    depth_conditioning: bool | None = None,
+    warn: bool = True,
+    stacklevel: int = 3,
+) -> str:
+    """Resolve ``mode`` (including ``'auto'``) for ``PathVelo(...)``."""
+    norm = normalize_mode(mode, allow_auto=True, warn=warn, stacklevel=stacklevel)
+    if norm != "auto":
+        return norm
+
+    has_static_kw = layer is not None or bool(depth_conditioning)
+    has_labeling_kw = labeling_time_key is not None
+    has_kinetic_kw = (
+        unspliced_layer is not None or spliced_layer is not None or cluster_key is not None
+    )
+    if has_static_kw and (has_labeling_kw or has_kinetic_kw):
+        raise ValueError(
+            "Conflicting static and kinetic keyword arguments with mode='auto'; "
+            "specify mode='splicing', 'labeling', or 'static' explicitly."
+        )
+    if has_static_kw:
+        return "static"
+    if has_labeling_kw:
+        return "labeling"
+
+    pre_meta = adata.uns.get("pathvelo_preprocess")
+    if isinstance(pre_meta, Mapping) and pre_meta.get("mode") is not None:
+        raw_pre = str(pre_meta["mode"])
+        if raw_pre in (*CANONICAL_MODES, "expression"):
+            return normalize_mode(raw_pre, allow_auto=False, warn=False)
+
+    layers = set(adata.layers.keys())
+    has_splicing_smooth = {"Mu", "Ms"} <= layers
+    has_labeling_smooth = {"Mn", "Mt"} <= layers
+    if has_splicing_smooth and has_labeling_smooth:
+        raise ValueError(
+            "Both splicing ('Mu', 'Ms') and labeling ('Mn', 'Mt') moment layers are present; "
+            "specify mode='splicing', 'labeling', or 'static' explicitly."
+        )
+    if has_splicing_smooth:
+        return "splicing"
+    if has_labeling_smooth:
+        return "labeling"
+
+    has_splicing_raw = {"unspliced", "spliced"} <= layers
+    has_labeling_raw = {"new", "total"} <= layers
+    if has_splicing_raw and has_labeling_raw:
+        raise ValueError(
+            "Both splicing ('unspliced', 'spliced') and labeling ('new', 'total') layers are "
+            "present; specify mode='splicing', 'labeling', or 'static' explicitly."
+        )
+    if has_splicing_raw:
+        return "splicing"
+    if has_labeling_raw:
+        return "labeling"
+
+    if has_kinetic_kw:
+        return "splicing"
+
+    return "static"

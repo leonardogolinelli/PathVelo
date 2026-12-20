@@ -70,16 +70,16 @@ def _make_raw_expression_adata(
 
 
 def test_preprocess_expression_scales_and_layers():
-    """pp.preprocess(..., mode='expression') handles raw, layer='counts', log1p, CP10K, scaled."""
+    """pp.preprocess(..., mode='static') handles raw, layer='counts', log1p, CP10K, scaled."""
     raw, gsets = _make_raw_expression_adata(seed=1)
 
     # 1. Raw integer counts in adata.X
     a_raw = raw.copy()
     pv.pp.preprocess(
-        a_raw, gsets, mode="expression", n_top_genes=None, min_counts=5, min_genes_per_program=10
+        a_raw, gsets, mode="static", n_top_genes=None, min_counts=5, min_genes_per_program=10
     )
     meta = a_raw.uns["pathvelo_preprocess"]
-    assert meta["mode"] == "expression"
+    assert meta["mode"] == "static"
     assert meta["input_scale"] == "raw_counts"
     assert meta["normalized"] is True and meta["logged"] is True
     assert "mask" in a_raw.varm
@@ -98,7 +98,7 @@ def test_preprocess_expression_scales_and_layers():
     pv.pp.preprocess(
         a_layer,
         gsets,
-        mode="expression",
+        mode="static",
         layer="counts",
         n_top_genes=None,
         min_counts=5,
@@ -119,7 +119,7 @@ def test_preprocess_expression_scales_and_layers():
     x_log = np.log1p(x_dense / np.maximum(rs, 1.0) * 1e4).astype(np.float32)
     a_log.X = x_log.copy()
     pv.pp.preprocess(
-        a_log, gsets, mode="expression", n_top_genes=None, min_cells=3, min_genes_per_program=10
+        a_log, gsets, mode="static", n_top_genes=None, min_cells=3, min_genes_per_program=10
     )
     assert a_log.uns["pathvelo_preprocess"]["input_scale"] == "log1p"
     assert a_log.uns["pathvelo_preprocess"]["normalized"] is False
@@ -132,7 +132,7 @@ def test_preprocess_expression_scales_and_layers():
     x_cp10k = (x_dense / np.maximum(rs, 1.0) * 1e4).astype(np.float32)
     a_cp10k.X = x_cp10k.copy()
     pv.pp.preprocess(
-        a_cp10k, gsets, mode="expression", n_top_genes=None, min_cells=3, min_genes_per_program=10
+        a_cp10k, gsets, mode="static", n_top_genes=None, min_cells=3, min_genes_per_program=10
     )
     assert a_cp10k.uns["pathvelo_preprocess"]["input_scale"] == "normalized_linear"
     assert a_cp10k.uns["pathvelo_preprocess"]["normalized"] is False
@@ -149,7 +149,7 @@ def test_preprocess_expression_scales_and_layers():
         pv.pp.preprocess(
             a_scaled,
             gsets,
-            mode="expression",
+            mode="static",
             n_top_genes=50,
             min_genes_per_program=8,
             n_unannotated=2,
@@ -167,7 +167,7 @@ def test_expression_mode_end_to_end_residual_diagnostics_and_persistence(tmp_pat
     pv.pp.preprocess(
         adata,
         gsets,
-        mode="expression",
+        mode="static",
         n_top_genes=None,
         min_counts=5,
         min_genes_per_program=10,
@@ -177,7 +177,7 @@ def test_expression_mode_end_to_end_residual_diagnostics_and_persistence(tmp_pat
     adata.uns["terms"] = list(adata.uns["terms"][:-1])
 
     with pytest.warns(UserWarning, match="belong to no program"):
-        model = pv.PathVelo(adata, mode="expression", n_hidden=32, seed=0, device="cpu")
+        model = pv.PathVelo(adata, mode="static", n_hidden=32, seed=0, device="cpu")
 
     # Memory efficiency checks: no RateDecoder, no dummy u matrix
     assert model.module.rate_decoder is None
@@ -187,7 +187,7 @@ def test_expression_mode_end_to_end_residual_diagnostics_and_persistence(tmp_pat
     assert u_arr is None and cl_arr is None and s_arr.shape == adata.shape
 
     # Velocity epochs > 0 rejected in expression mode
-    with pytest.raises(ValueError, match="mode='expression'"):
+    with pytest.raises(ValueError, match="mode='static'"):
         model.fit(epochs_vae=5, epochs_velocity=5)
 
     # Default epochs_velocity resolves to 0 cleanly
@@ -258,18 +258,18 @@ def test_expression_mode_end_to_end_residual_diagnostics_and_persistence(tmp_pat
     ckpt = tmp_path / "expr_model.pt"
     model.save(ckpt)
     loaded = pv.PathVelo.load(ckpt, adata, device="cpu")
-    assert loaded.module.mode == "expression"
+    assert loaded.module.mode == "static"
     assert loaded.module.rate_decoder is None
     assert loaded._has_velocity is False
     np.testing.assert_array_equal(loaded.get_outputs()["latent"], out["latent"])
     assert loaded.residual_ is not None and loaded.residual_["n_residual"] == res["n_residual"]
 
-    # Custom layer= in PathVelo(..., mode='expression', layer=...)
+    # Custom layer= in PathVelo(..., mode='static', layer=...)
     adata.layers["log_expr"] = adata.X.copy()
     adata.X = np.zeros(adata.shape, dtype=np.float32)
     with pytest.warns(UserWarning, match="belong to no program"):
         m_layer = pv.PathVelo(
-            adata, mode="expression", layer="log_expr", n_hidden=16, seed=0, device="cpu"
+            adata, mode="static", layer="log_expr", n_hidden=16, seed=0, device="cpu"
         )
     m_layer.fit(epochs_vae=5, batch_size=64)
     m_layer.save(tmp_path / "layer_model.pt")
@@ -309,12 +309,12 @@ def test_program_scatter_and_program_hist_ergonomics():
     """program_scatter & program_hist support keys, obs/program/gene colors, palettes, density."""
     raw, gsets = _make_raw_expression_adata(n_cells=100, seed=3)
     pv.pp.preprocess(
-        raw, gsets, mode="expression", n_top_genes=None, min_counts=5, min_genes_per_program=10
+        raw, gsets, mode="static", n_top_genes=None, min_counts=5, min_genes_per_program=10
     )
     raw.varm["mask"] = raw.varm["mask"][:, :-1].copy()
     raw.uns["terms"] = list(raw.uns["terms"][:-1])
     with pytest.warns(UserWarning, match="belong to no program"):
-        model = pv.PathVelo(raw, mode="expression", n_hidden=24, seed=0, device="cpu")
+        model = pv.PathVelo(raw, mode="static", n_hidden=24, seed=0, device="cpu")
     model.fit(epochs_vae=10, batch_size=64)
     model.annotate()
     model.fit_residual_programs(2, steps=40, seed=0)
@@ -371,9 +371,9 @@ def test_cli_inspect_and_run_expression_mode(tmp_path, capsys):
 
     assert cli.main(["inspect", str(in_path), "--panel", str(gmt_path), "--json"]) == 0
     insp = json.loads(capsys.readouterr().out)
-    assert insp["detected_mode"] == "expression"
+    assert insp["detected_mode"] == "static"
     assert insp["raw_counts_check"]["looks_raw"] is True
-    assert "--mode expression" in insp["recommended_command"]
+    assert "--mode static" in insp["recommended_command"]
 
     out_dir = tmp_path / "out_expr"
     rc = cli.main(
@@ -383,7 +383,7 @@ def test_cli_inspect_and_run_expression_mode(tmp_path, capsys):
             "--out",
             str(out_dir),
             "--mode",
-            "expression",
+            "static",
             "--panel",
             str(gmt_path),
             "--cluster-key",
@@ -401,7 +401,7 @@ def test_cli_inspect_and_run_expression_mode(tmp_path, capsys):
     )
     assert rc == 0
     summary = json.loads(capsys.readouterr().out)
-    assert summary["params"]["mode"] == "expression"
+    assert summary["params"]["mode"] == "static"
     assert summary["params"]["layer"] is None
     assert summary["params"]["epochs_velocity"] == 0
     assert summary["pseudotime"] is None
@@ -414,7 +414,7 @@ def test_cli_inspect_and_run_expression_mode(tmp_path, capsys):
     assert (out_dir / "program_scatter.png").is_file()
     assert (out_dir / "differential_program_activity.csv").is_file()
 
-    # inspect --layer counts reports expression mode + recommends --layer counts
+    # inspect --layer counts reports static mode + recommends --layer counts
     raw_with_layer = raw.copy()
     raw_with_layer.layers["counts"] = raw_with_layer.X.copy()
     raw_with_layer.X = np.log1p(raw_with_layer.X.toarray()).astype(np.float32)
@@ -422,9 +422,9 @@ def test_cli_inspect_and_run_expression_mode(tmp_path, capsys):
     raw_with_layer.write_h5ad(layer_path)
     assert cli.main(["inspect", str(layer_path), "--layer", "counts", "--json"]) == 0
     insp_layer = json.loads(capsys.readouterr().out)
-    assert insp_layer["detected_mode"] == "expression"
+    assert insp_layer["detected_mode"] == "static"
     assert insp_layer["raw_counts_check"]["looks_raw"] is True
-    assert "--mode expression --layer counts" in insp_layer["recommended_command"]
+    assert "--mode static --layer counts" in insp_layer["recommended_command"]
 
 
 def test_review_defensive_guards(tmp_path):
@@ -438,7 +438,7 @@ def test_review_defensive_guards(tmp_path):
     pv.pp.preprocess(
         raw,
         gsets,
-        mode="expression",
+        mode="static",
         layer="counts",
         n_top_genes=None,
         min_counts=5,
@@ -447,9 +447,7 @@ def test_review_defensive_guards(tmp_path):
 
     # 1. Passing layer='counts' to PathVelo right after preprocess(..., layer='counts') warns
     with pytest.warns(UserWarning, match="wrote log1p-normalized expression to adata.X"):
-        m_expr = pv.PathVelo(
-            raw, mode="expression", layer="counts", n_hidden=16, seed=0, device="cpu"
-        )
+        m_expr = pv.PathVelo(raw, mode="static", layer="counts", n_hidden=16, seed=0, device="cpu")
 
     # 2. Direct training.fit with neighbors=None raises RuntimeError, not AttributeError
     data_no_nb = training.TrainingData(
@@ -479,7 +477,7 @@ def test_review_defensive_guards(tmp_path):
     assert "velocity" not in loaded_kin.get_outputs()
 
     # 4a. program_scatter handles duplicate var_names when coloring by gene
-    m_clean = pv.PathVelo(raw, mode="expression", n_hidden=16, seed=0, device="cpu")
+    m_clean = pv.PathVelo(raw, mode="static", n_hidden=16, seed=0, device="cpu")
     m_clean.fit(epochs_vae=5, batch_size=64)
     m_clean.annotate()
     dup = raw.copy()
@@ -572,13 +570,11 @@ def test_expression_batch_conditioning_unbalanced_and_missing_types():
 
     # 1. Strong 85/15 vs 15/85 imbalance (would collapse/flip under unimodal N(0,I))
     ad_unbal, x_bio_u, c_u, b_u = _make_batched_expression_adata([(255, 45), (45, 255)], seed=42)
-    m_nb = pv.PathVelo(ad_unbal, mode="expression", n_hidden=64, seed=0, device="cpu")
+    m_nb = pv.PathVelo(ad_unbal, mode="static", n_hidden=64, seed=0, device="cpu")
     m_nb.fit(epochs_vae=120, batch_size=128, seed=0)
     r_nb, _, cb_nb = _metrics(m_nb.get_outputs()["latent"], c_u, b_u)
 
-    m_b = pv.PathVelo(
-        ad_unbal, mode="expression", batch_key="batch", n_hidden=64, seed=0, device="cpu"
-    )
+    m_b = pv.PathVelo(ad_unbal, mode="static", batch_key="batch", n_hidden=64, seed=0, device="cpu")
     m_b.fit(epochs_vae=120, batch_size=128, seed=0)
     r_b, pur_b, cb_b = _metrics(m_b.get_outputs()["latent"], c_u, b_u)
 
@@ -604,7 +600,7 @@ def test_expression_batch_conditioning_unbalanced_and_missing_types():
         [(120, 120, 120), (150, 150, 0), (180, 0, 0)], seed=42
     )
     m_miss = pv.PathVelo(
-        ad_miss, mode="expression", batch_key="batch", n_hidden=64, seed=0, device="cpu"
+        ad_miss, mode="static", batch_key="batch", n_hidden=64, seed=0, device="cpu"
     )
     m_miss.fit(epochs_vae=120, batch_size=128, seed=0)
     r_m, pur_m, cb_m = _metrics(m_miss.get_outputs()["latent"], c_m, b_m)
@@ -651,7 +647,7 @@ def test_expression_batch_residual_discovery_recovers_biology_not_batch():
 
     with pytest.warns(UserWarning, match="belong to no program"):
         model = pv.PathVelo(
-            adata, mode="expression", batch_key="batch", n_hidden=48, seed=0, device="cpu"
+            adata, mode="static", batch_key="batch", n_hidden=48, seed=0, device="cpu"
         )
     model.fit(epochs_vae=100, batch_size=64, seed=0)
     res = model.fit_residual_programs("auto", steps=150, seed=0)
@@ -682,7 +678,7 @@ def test_expression_batch_preprocess_and_edge_case_guards():
     a_nan.obs["batch"] = b_nan
     with pytest.raises(ValueError, match="missing \\(NaN\\)"):
         pv.pp.preprocess(
-            a_nan, gsets, mode="expression", batch_key="batch", n_top_genes=None, min_counts=5
+            a_nan, gsets, mode="static", batch_key="batch", n_top_genes=None, min_counts=5
         )
 
     # 2. Unused Categorical categories (from subsetting) do not crash Scanpy batch HVG
@@ -693,7 +689,7 @@ def test_expression_batch_preprocess_and_edge_case_guards():
     pv.pp.preprocess(
         a_cat,
         gsets,
-        mode="expression",
+        mode="static",
         batch_key="batch",
         n_top_genes=50,
         min_counts=5,
@@ -704,7 +700,7 @@ def test_expression_batch_preprocess_and_edge_case_guards():
 
     # 3. Forgetting batch_key in PathVelo after batch-aware preprocess emits mismatch warning
     with pytest.warns(UserWarning, match="preprocessed with batch_key='batch'"):
-        pv.PathVelo(a_cat, mode="expression", n_hidden=16, seed=0, device="cpu")
+        pv.PathVelo(a_cat, mode="static", n_hidden=16, seed=0, device="cpu")
 
     # 4. Tiny batch (< 10 cells) falls back to pooled within-batch variance + stratified split
     a_tiny = raw.copy()
@@ -712,7 +708,7 @@ def test_expression_batch_preprocess_and_edge_case_guards():
     pv.pp.preprocess(
         a_tiny,
         gsets,
-        mode="expression",
+        mode="static",
         batch_key="batch",
         n_top_genes=50,
         min_counts=5,
@@ -720,7 +716,7 @@ def test_expression_batch_preprocess_and_edge_case_guards():
     )
     assert a_tiny.uns["pathvelo_preprocess"]["batch_aware_hvg"] is True
     m_tiny = pv.PathVelo(
-        a_tiny, mode="expression", batch_key="batch", n_hidden=24, seed=0, device="cpu"
+        a_tiny, mode="static", batch_key="batch", n_hidden=24, seed=0, device="cpu"
     )
     hist = m_tiny.fit(epochs_vae=15, batch_size=64, seed=0)
     assert np.isfinite(hist["val_reconstruction"]).all()
@@ -735,7 +731,7 @@ def test_expression_batch_preprocess_and_edge_case_guards():
         pv.pp.preprocess(
             a_neg,
             gsets,
-            mode="expression",
+            mode="static",
             batch_key="batch",
             n_top_genes=50,
             min_genes_per_program=6,
@@ -747,7 +743,7 @@ def test_expression_batch_preprocess_and_edge_case_guards():
     a_cat_nan.obs["batch"] = a_cat_nan.obs["batch"].astype(object)
     a_cat_nan.obs.iloc[0, a_cat_nan.obs.columns.get_loc("batch")] = None
     with pytest.raises(ValueError, match="missing \\(NaN\\)"):
-        pv.PathVelo(a_cat_nan, mode="expression", batch_key="batch", device="cpu")
+        pv.PathVelo(a_cat_nan, mode="static", batch_key="batch", device="cpu")
 
 
 def test_expression_batch_persistence_query_legacy_and_cli(tmp_path, capsys):
@@ -758,7 +754,7 @@ def test_expression_batch_persistence_query_legacy_and_cli(tmp_path, capsys):
     ad_1b, _, _, _ = _make_batched_expression_adata([(60, 60)], seed=12)
     with pytest.warns(UserWarning, match="only 1 unique batch"):
         m_1b = pv.PathVelo(
-            ad_1b, mode="expression", batch_key="batch", n_hidden=24, seed=0, device="cpu"
+            ad_1b, mode="static", batch_key="batch", n_hidden=24, seed=0, device="cpu"
         )
     assert m_1b.batch_categories is None
     assert m_1b.module.n_batches == 0
@@ -782,9 +778,7 @@ def test_expression_batch_persistence_query_legacy_and_cli(tmp_path, capsys):
 
     # 3. 3-batch checkpoint roundtrip + 1-batch query AnnData + unseen batch rejection
     ad_3b, _, _, _ = _make_batched_expression_adata([(40, 40), (40, 40), (40, 40)], seed=14)
-    m_3b = pv.PathVelo(
-        ad_3b, mode="expression", batch_key="batch", n_hidden=32, seed=0, device="cpu"
-    )
+    m_3b = pv.PathVelo(ad_3b, mode="static", batch_key="batch", n_hidden=32, seed=0, device="cpu")
     m_3b.fit(epochs_vae=15, batch_size=64, seed=0)
     out_3b = m_3b.get_outputs()
     ckpt_3b = tmp_path / "three_batch.pt"
@@ -817,7 +811,7 @@ def test_expression_batch_persistence_query_legacy_and_cli(tmp_path, capsys):
     with pytest.raises(KeyError, match="batch"):
         loaded_3b.get_outputs(q_missing)
 
-    # 4. End-to-end CLI run with --mode expression --batch-key batch
+    # 4. End-to-end CLI run with --mode static --batch-key batch
     raw, gsets = _make_raw_expression_adata(n_cells=100, seed=15)
     raw.obs["batch"] = ["B0"] * 50 + ["B1"] * 50
     gmt_path = tmp_path / "panel.gmt"
@@ -835,7 +829,7 @@ def test_expression_batch_persistence_query_legacy_and_cli(tmp_path, capsys):
             "--out",
             str(out_dir),
             "--mode",
-            "expression",
+            "static",
             "--batch-key",
             "batch",
             "--cluster-key",
@@ -900,7 +894,7 @@ def test_kinetic_modes_untouched_by_expression_batch_conditioning():
 def test_expression_mode_aware_defaults_scale_modes_and_mog_sparsity(tmp_path):
     """Mode-aware defaults, scale_genes variants, save/load roundtrip, and Group-L1 MoG sparsity."""
     ad_expr, _, _, _ = _make_batched_expression_adata([(60, 60), (60, 60)], seed=21)
-    m_expr = pv.PathVelo(ad_expr, mode="expression", batch_key="batch", seed=0, device="cpu")
+    m_expr = pv.PathVelo(ad_expr, mode="static", batch_key="batch", seed=0, device="cpu")
     assert m_expr._hparams["n_hidden"] == 256
     assert m_expr._hparams["n_layers"] == 2
     assert m_expr._hparams["scale_genes"] == "rms"
@@ -910,20 +904,20 @@ def test_expression_mode_aware_defaults_scale_modes_and_mog_sparsity(tmp_path):
     assert float(np.ptp(m_expr.gene_scale)) == 0.0 and float(m_expr.gene_scale[0]) > 0.0
 
     # Explicit overrides and validation for scale_genes
-    m_gene = pv.PathVelo(ad_expr, mode="expression", scale_genes="gene", seed=0, device="cpu")
-    m_true = pv.PathVelo(ad_expr, mode="expression", scale_genes=True, seed=0, device="cpu")
+    m_gene = pv.PathVelo(ad_expr, mode="static", scale_genes="gene", seed=0, device="cpu")
+    m_true = pv.PathVelo(ad_expr, mode="static", scale_genes=True, seed=0, device="cpu")
     assert m_gene._hparams["scale_genes"] is True
     np.testing.assert_array_equal(m_gene.gene_scale, m_true.gene_scale)
     assert float(np.ptp(m_gene.gene_scale)) > 0.0
 
-    m_none = pv.PathVelo(ad_expr, mode="expression", scale_genes="none", seed=0, device="cpu")
+    m_none = pv.PathVelo(ad_expr, mode="static", scale_genes="none", seed=0, device="cpu")
     assert m_none._hparams["scale_genes"] is False
     np.testing.assert_array_equal(m_none.gene_scale, np.ones(ad_expr.n_vars, dtype=np.float32))
 
     with pytest.raises(ValueError, match="scale_genes"):
-        pv.PathVelo(ad_expr, mode="expression", scale_genes="invalid", device="cpu")
+        pv.PathVelo(ad_expr, mode="static", scale_genes="invalid", device="cpu")
     with pytest.raises(ValueError, match="scale_genes"):
-        pv.PathVelo(ad_expr, mode="expression", scale_genes=1, device="cpu")  # type: ignore[arg-type]
+        pv.PathVelo(ad_expr, mode="static", scale_genes=1, device="cpu")  # type: ignore[arg-type]
 
     # Save / load roundtrip preserves scale_genes='rms' and n_prior_components=32
     m_expr.fit(epochs_vae=10, batch_size=64, seed=0)
@@ -987,7 +981,7 @@ def test_expression_mode_aware_defaults_scale_modes_and_mog_sparsity(tmp_path):
     )
     ad_sparse.var_names = [f"G{i}" for i in range(n_genes)]
     m_sp = pv.PathVelo(
-        ad_sparse, mode="expression", batch_key="batch", n_hidden=64, seed=0, device="cpu"
+        ad_sparse, mode="static", batch_key="batch", n_hidden=64, seed=0, device="cpu"
     )
     m_sp.fit(epochs_vae=100, batch_size=128, seed=0)
     z_hat = m_sp.get_outputs()["latent"]
@@ -1025,7 +1019,7 @@ def test_expression_depth_conditioning_auto_gate_query_invariance_and_legacy_loa
 
     # 2. Dense / negative synthetic data auto-disables depth_conditioning
     ad_dense, _, _, _ = _make_batched_expression_adata([(50, 50), (50, 50)], seed=40)
-    m_dense = pv.PathVelo(ad_dense, mode="expression", batch_key="batch", seed=0, device="cpu")
+    m_dense = pv.PathVelo(ad_dense, mode="static", batch_key="batch", seed=0, device="cpu")
     assert m_dense.module.depth_conditioning is False
     assert m_dense.module.depth_stats is None
     assert m_dense.module.encoder.body[0].in_features == ad_dense.n_vars + 2
@@ -1051,9 +1045,7 @@ def test_expression_depth_conditioning_auto_gate_query_invariance_and_legacy_loa
     )
     ad_sp.var_names = [f"G{i}" for i in range(n_genes)]
 
-    m_sp = pv.PathVelo(
-        ad_sp, mode="expression", batch_key="batch", n_hidden=32, seed=0, device="cpu"
-    )
+    m_sp = pv.PathVelo(ad_sp, mode="static", batch_key="batch", n_hidden=32, seed=0, device="cpu")
     assert m_sp.module.depth_conditioning is True
     assert m_sp.module.depth_stats is not None
     assert m_sp.module.encoder.body[0].in_features == n_genes + 2 + 1
@@ -1084,7 +1076,7 @@ def test_expression_depth_conditioning_auto_gate_query_invariance_and_legacy_loa
     # 4. Legacy v0.16.0 checkpoint (no depth_conditioning/depth_stats) loads onto sparse adata
     m_nod = pv.PathVelo(
         ad_sp,
-        mode="expression",
+        mode="static",
         depth_conditioning=False,
         n_hidden=32,
         seed=0,
@@ -1108,5 +1100,228 @@ def test_expression_depth_conditioning_auto_gate_query_invariance_and_legacy_loa
 
     # 5. Kinetic modes reject depth_conditioning=True
     sim = pv.datasets.simulate(n_cells=60, n_genes=36, n_programs=3, seed=0)
-    with pytest.raises(ValueError, match="mode='expression'"):
+    with pytest.raises(ValueError, match="mode='static'"):
         pv.PathVelo(sim, mode="splicing", depth_conditioning=True, device="cpu")
+
+
+def test_mode_auto_resolution_and_expression_deprecation(tmp_path, capsys):
+    """mode='auto' default resolves static/splicing/labeling safely; 'expression' warns cleanly."""
+    import warnings
+
+    import torch
+
+    from pathvelo.module import PathVeloModule
+
+    raw, gsets = _make_raw_expression_adata(n_cells=90, seed=21)
+
+    # 1. Default mode='auto' on standard scRNA-seq resolves to 'static' end-to-end
+    ad_auto = raw.copy()
+    pv.pp.preprocess(ad_auto, gsets, n_top_genes=None, min_counts=5, min_genes_per_program=10)
+    assert ad_auto.uns["pathvelo_preprocess"]["mode"] == "static"
+    m_auto = pv.PathVelo(ad_auto, n_hidden=24, seed=0, device="cpu")
+    assert m_auto.module.mode == "static"
+    assert m_auto._hparams["mode"] == "static"
+    m_auto.fit(epochs_vae=5, batch_size=64, seed=0)
+
+    # 2. Default mode='auto' on raw splicing AnnData resolves to 'splicing'
+    rng = np.random.default_rng(7)
+    u = rng.poisson(2.0, size=(70, 40)).astype(np.float32)
+    s = rng.poisson(4.0, size=(70, 40)).astype(np.float32)
+    ad_spl = ad.AnnData(X=s.copy(), layers={"unspliced": u, "spliced": s})
+    ad_spl.var_names = [f"G{i}" for i in range(40)]
+    g_kin = {f"P{p}": [f"G{i}" for i in range(p * 10, (p + 1) * 10)] for p in range(4)}
+
+    # Guardrail #1: un-preprocessed splicing AnnData straight into PathVelo(adata) must NOT
+    # silently fall back to 'static' — it must resolve to 'splicing' and ask for Mu/Ms.
+    ad_unpre = ad_spl.copy()
+    pv.pp.add_gene_programs(ad_unpre, g_kin, min_genes=5)
+    with pytest.raises(KeyError, match="'Mu'"):
+        pv.PathVelo(ad_unpre, n_hidden=16, seed=0, device="cpu")
+
+    # Explicit override mode='static' on a dataset that still has unspliced/spliced layers:
+    # subsequent PathVelo(adata) inherits 'static' from uns['pathvelo_preprocess'].
+    ad_override = ad_spl.copy()
+    pv.pp.preprocess(
+        ad_override,
+        g_kin,
+        mode="static",
+        n_top_genes=None,
+        min_counts=1,
+        min_genes_per_program=5,
+    )
+    assert ad_override.uns["pathvelo_preprocess"]["mode"] == "static"
+    assert "unspliced" in ad_override.layers and "spliced" in ad_override.layers
+    m_ov = pv.PathVelo(ad_override, n_hidden=16, seed=0, device="cpu")
+    assert m_ov.module.mode == "static"
+
+    # Normal splicing auto-detection
+    ad_spl_ok = ad_spl.copy()
+    pv.pp.preprocess(
+        ad_spl_ok, g_kin, n_top_genes=None, min_shared_counts=1, min_genes_per_program=5
+    )
+    assert ad_spl_ok.uns["pathvelo_preprocess"]["mode"] == "splicing"
+    m_spl = pv.PathVelo(ad_spl_ok, n_hidden=16, seed=0, device="cpu")
+    assert m_spl.module.mode == "splicing"
+
+    # 3. Labeling auto-detection + custom new_layer/total_layer guardrail (#2)
+    ad_lab = ad.AnnData(X=s.copy(), layers={"new_rna": u, "tot_rna": u + s})
+    ad_lab.var_names = [f"G{i}" for i in range(40)]
+    pv.pp.preprocess(
+        ad_lab,
+        g_kin,
+        new_layer="new_rna",
+        total_layer="tot_rna",
+        n_top_genes=None,
+        min_shared_counts=1,
+        min_genes_per_program=5,
+    )
+    assert ad_lab.uns["pathvelo_preprocess"]["mode"] == "labeling"
+    m_lab = pv.PathVelo(ad_lab, n_hidden=16, seed=0, device="cpu")
+    assert m_lab.module.mode == "labeling"
+
+    # Typo in custom new_layer raises KeyError instead of silently falling back to static
+    with pytest.raises(KeyError, match="missing_new"):
+        pv.pp.preprocess(
+            ad_spl.copy(),
+            g_kin,
+            new_layer="missing_new",
+            total_layer="spliced",
+            n_top_genes=None,
+            min_genes_per_program=5,
+        )
+
+    # Dual splicing + labeling layers raises ValueError under mode='auto'
+    ad_dual = ad.AnnData(
+        X=s.copy(), layers={"unspliced": u, "spliced": s, "new": u, "total": u + s}
+    )
+    ad_dual.var_names = [f"G{i}" for i in range(40)]
+    with pytest.raises(ValueError, match="specify mode"):
+        pv.pp.preprocess(ad_dual, g_kin, n_top_genes=None, min_genes_per_program=5)
+
+    # 4. Deprecated mode='expression' emits FutureWarning and normalizes to 'static'
+    ad_dep = raw.copy()
+    with pytest.warns(FutureWarning, match="mode='expression' is deprecated"):
+        pv.pp.preprocess(
+            ad_dep,
+            gsets,
+            mode="expression",
+            n_top_genes=None,
+            min_counts=5,
+            min_genes_per_program=10,
+        )
+    assert ad_dep.uns["pathvelo_preprocess"]["mode"] == "static"
+    with pytest.warns(FutureWarning, match="mode='expression' is deprecated"):
+        m_dep = pv.PathVelo(ad_dep, mode="expression", n_hidden=24, seed=0, device="cpu")
+    assert m_dep.module.mode == "static"
+    with pytest.warns(FutureWarning, match="mode='expression' is deprecated"):
+        mod_dep = PathVeloModule(torch.ones(12, 3), mode="expression")
+    assert mod_dep.mode == "static"
+
+    # 5. Legacy v0.18 checkpoint (hparams['mode'] == 'expression') loads with ZERO warnings
+    ckpt_legacy = tmp_path / "legacy_v018_mode_expr.pt"
+    m_auto.save(ckpt_legacy)
+    payload = torch.load(ckpt_legacy, map_location="cpu", weights_only=True)
+    payload["hparams"]["mode"] = "expression"
+    torch.save(payload, ckpt_legacy)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        loaded_full = pv.PathVelo.load(ckpt_legacy, ad_auto, device="cpu")
+        loaded_ref = pv.PathVelo.load_reference(ckpt_legacy, device="cpu")
+    assert caught == []
+    assert loaded_full.module.mode == "static"
+    assert loaded_ref.module.mode == "static"
+
+    # Legacy .h5ad metadata (uns['pathvelo_preprocess']['mode'] == 'expression') also quiet
+    ad_legacy_meta = ad_auto.copy()
+    ad_legacy_meta.uns["pathvelo_preprocess"]["mode"] = "expression"
+    with warnings.catch_warnings(record=True) as caught_meta:
+        warnings.simplefilter("always")
+        m_leg = pv.PathVelo(ad_legacy_meta, n_hidden=24, seed=0, device="cpu")
+    assert caught_meta == []
+    assert m_leg.module.mode == "static"
+
+    # 6. CLI default --mode auto resolves to 'static' (both normal and --skip-preprocess)
+    gmt_path = tmp_path / "panel_auto.gmt"
+    gmt_path.write_text(
+        "\n".join(f"{name}\t\t" + "\t".join(genes) for name, genes in gsets.items()) + "\n",
+        encoding="utf-8",
+    )
+    raw_path = tmp_path / "raw_auto.h5ad"
+    raw.write_h5ad(raw_path)
+    out_auto = tmp_path / "cli_auto"
+    rc = cli.main(
+        [
+            "run",
+            str(raw_path),
+            "--out",
+            str(out_auto),
+            "--panel",
+            str(gmt_path),
+            "--cluster-key",
+            "cell_type",
+            "--min-shared-counts",
+            "5",
+            "--min-genes-per-program",
+            "10",
+            "--epochs-vae",
+            "5",
+            "--batch-size",
+            "64",
+            "--no-plots",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    s_auto = json.loads(capsys.readouterr().out)
+    assert s_auto["params"]["mode"] == "static"
+    assert s_auto["params"]["epochs_velocity"] == 0
+
+    # CLI --skip-preprocess with --cluster-key on static preprocessed .h5ad resolves to 'static'
+    pre_path = tmp_path / "pre_static.h5ad"
+    ad_auto.write_h5ad(pre_path)
+    out_skip = tmp_path / "cli_skip_auto"
+    rc_skip = cli.main(
+        [
+            "run",
+            str(pre_path),
+            "--out",
+            str(out_skip),
+            "--skip-preprocess",
+            "--cluster-key",
+            "cell_type",
+            "--epochs-vae",
+            "5",
+            "--batch-size",
+            "64",
+            "--no-plots",
+            "--json",
+        ]
+    )
+    assert rc_skip == 0
+    s_skip = json.loads(capsys.readouterr().out)
+    assert s_skip["params"]["mode"] == "static"
+    assert s_skip["params"]["epochs_velocity"] == 0
+
+    # CLI legacy --mode expression emits FutureWarning and resolves to 'static'
+    out_leg = tmp_path / "cli_legacy_expr"
+    with pytest.warns(FutureWarning, match="mode='expression' is deprecated"):
+        rc_leg = cli.main(
+            [
+                "run",
+                str(pre_path),
+                "--out",
+                str(out_leg),
+                "--skip-preprocess",
+                "--mode",
+                "expression",
+                "--epochs-vae",
+                "5",
+                "--batch-size",
+                "64",
+                "--no-plots",
+                "--json",
+            ]
+        )
+    assert rc_leg == 0
+    s_leg = json.loads(capsys.readouterr().out)
+    assert s_leg["params"]["mode"] == "static"

@@ -224,7 +224,7 @@ def test_builtin_cell_type_priors_and_asctb_parser(tmp_path: Path):
 
 
 def test_preprocess_save_raw_and_end_to_end_annotation_workflow(tmp_path: Path):
-    """pp.preprocess(..., mode='expression') preserves full markers in adata.raw at CP10K."""
+    """pp.preprocess(..., mode='static') preserves full markers in adata.raw at CP10K."""
     adata, pw_sets, prior_spec = _make_synthetic_tissue_adata(
         counts_per_type={"TypeA": 60, "TypeB": 60, "TypeC": 60}, seed=1
     )
@@ -232,7 +232,7 @@ def test_preprocess_save_raw_and_end_to_end_annotation_workflow(tmp_path: Path):
     pv.pp.preprocess(
         adata,
         pw_sets,
-        mode="expression",
+        mode="static",
         n_top_genes=None,
         min_counts=5,
         min_genes_per_program=10,
@@ -243,7 +243,7 @@ def test_preprocess_save_raw_and_end_to_end_annotation_workflow(tmp_path: Path):
     assert adata.uns["pathvelo_preprocess"]["raw_saved"] is True
     assert adata.uns["pathvelo_preprocess"]["raw_saved_cp10k"] is True
 
-    model = pv.PathVelo(adata, mode="expression", n_hidden=32, n_layers=1, seed=0, device="cpu")
+    model = pv.PathVelo(adata, mode="static", n_hidden=32, n_layers=1, seed=0, device="cpu")
     model.fit(epochs_vae=50, batch_size=64, seed=0)
     model.annotate()
 
@@ -300,7 +300,7 @@ def test_scale_parity_save_raw_false_preexisting_raw_and_scaled_negative():
     pv.pp.preprocess(
         ad_noraw,
         pw_plus,
-        mode="expression",
+        mode="static",
         n_top_genes=None,
         min_counts=5,
         min_genes_per_program=8,
@@ -322,7 +322,7 @@ def test_scale_parity_save_raw_false_preexisting_raw_and_scaled_negative():
     pv.pp.preprocess(
         ad_pre,
         pw_sets,
-        mode="expression",
+        mode="static",
         n_top_genes=None,
         min_counts=5,
         min_genes_per_program=10,
@@ -402,12 +402,12 @@ def test_skewed_biopsy_ambient_soup_and_map_query_integration():
     pv.pp.preprocess(
         ad_skew,
         pw_sets,
-        mode="expression",
+        mode="static",
         n_top_genes=None,
         min_counts=1,
         min_genes_per_program=10,
     )
-    m = pv.PathVelo(ad_skew, mode="expression", n_hidden=24, n_layers=1, seed=0, device="cpu")
+    m = pv.PathVelo(ad_skew, mode="static", n_hidden=24, n_layers=1, seed=0, device="cpu")
     m.fit(epochs_vae=40, batch_size=64, seed=0)
     m.annotate()
     pv.tl.annotate_cell_types(ad_skew, prior_spec)

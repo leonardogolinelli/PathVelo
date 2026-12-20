@@ -25,7 +25,7 @@ import pandas as pd
 import scipy.sparse as sp
 from anndata import AnnData
 
-from ._utils import to_dense
+from ._utils import resolve_preprocess_mode, to_dense
 
 ENRICHR_URL = "https://maayanlab.cloud/Enrichr"
 
@@ -1042,7 +1042,7 @@ def _within_batch_variance(matrix: Any, batch_codes: np.ndarray) -> np.ndarray:
 def _classify_expression_scale(
     matrix: Any, adata_uns: Mapping[str, Any], *, from_x: bool
 ) -> tuple[str, dict[str, Any]]:
-    """Classify a single expression matrix for ``mode='expression'`` preprocessing."""
+    """Classify a single expression matrix for ``mode='static'`` preprocessing."""
     chk = _check_counts_raw(matrix)
     reason = chk.get("reason")
     if reason in ("empty", "all zeros", "contains NaN or Inf"):
@@ -1110,7 +1110,7 @@ def preprocess(
     adata: AnnData,
     gene_sets: Mapping[str, Iterable[str]] | str | Path = "reactome",
     *,
-    mode: str = "splicing",
+    mode: str = "auto",
     layer: str | None = None,
     n_top_genes: int | None = 2000,
     min_shared_counts: int = 20,
@@ -1131,12 +1131,15 @@ def preprocess(
 ) -> AnnData:
     """Standard pipeline from raw counts (or log1p expression) to model-ready data.
 
-    Supports classical splicing RNA velocity (``mode='splicing'``, default,
-    using ``unspliced``/``spliced`` -> ``Mu``/``Ms``), metabolic-labelling RNA
+    Supports classical splicing RNA velocity (``mode='splicing'``, using
+    ``unspliced``/``spliced`` -> ``Mu``/``Ms``), metabolic-labelling RNA
     velocity (``mode='labeling'``, using ``new``/``total`` -> ``Mn``/``Mt``),
-    and expression-only Regime-1 gene-program modelling (``mode='expression'``,
-    using ``adata.X`` or ``adata.layers[layer]`` without requiring splicing or
-    kNN moment smoothing).
+    and static Regime-1 gene-program modelling (``mode='static'``, using
+    ``adata.X`` or ``adata.layers[layer]`` without requiring splicing or kNN
+    moment smoothing). By default (``mode='auto'``), the mode is inferred
+    deterministically from ``adata.layers`` (``unspliced``/``spliced`` ->
+    ``'splicing'``, ``new``/``total`` -> ``'labeling'``, otherwise ``'static'``);
+    pass ``mode=...`` explicitly to override.
 
     Steps performed in place:
 
@@ -1148,12 +1151,12 @@ def preprocess(
        annotated programs);
     2. filter lowly expressed genes: in kinetic modes keep genes with at least
        ``min_shared_counts`` counts in cells where both layers have positive
-       reads; in ``mode='expression'`` filter raw counts by ``min_counts``
+       reads; in ``mode='static'`` filter raw counts by ``min_counts``
        (defaulting to ``min_shared_counts``) or already-log1p matrices by
        ``min_cells`` detected cells;
     3. normalise each cell to the median total library size (applying the same
        per-cell factor to both layers when ``shared_normalization=True`` in
-       kinetic modes; in ``mode='expression'``, automatically detecting
+       kinetic modes; in ``mode='static'``, automatically detecting
        pre-normalized or pre-log1p matrices so they are never double-logged);
     4. log-transform total expression and keep the ``n_top_genes`` most
        variable genes;
@@ -1174,12 +1177,15 @@ def preprocess(
         :func:`list_builtin_gene_sets`), path to a local GMT file, or a
         mapping from program name to genes.
     mode
-        ``'splicing'`` (default, ``unspliced``/``spliced``), ``'labeling'``
-        (``new``/``total``), or ``'expression'`` (single expression matrix for
-        Regime-1 gene-program inference without RNA velocity).
+        ``'auto'`` (default; auto-detects ``'splicing'``, ``'labeling'``, or
+        ``'static'`` from ``adata.layers`` and layer kwargs), ``'splicing'``
+        (``unspliced``/``spliced``), ``'labeling'`` (``new``/``total``), or
+        ``'static'`` (single expression matrix for Regime-1 gene-program
+        inference without RNA velocity). Legacy ``'expression'`` is accepted as
+        a deprecated alias for ``'static'`` (emits ``FutureWarning``).
     layer
         Optional layer in ``adata.layers`` used as input when
-        ``mode='expression'`` (for example ``layer='counts'``). Processed
+        ``mode='static'`` (for example ``layer='counts'``). Processed
         log1p-normalised expression is written to ``adata.X`` while leaving
         ``adata.layers[layer]`` untouched.
     n_top_genes
@@ -1187,13 +1193,13 @@ def preprocess(
         subsetting.
     min_shared_counts
         Minimum counts of a gene in cells where both layers are detected
-        (kinetic modes), and fallback for ``min_counts`` in ``mode='expression'``.
+        (kinetic modes), and fallback for ``min_counts`` in ``mode='static'``.
     min_counts
         Minimum total counts per gene for raw-count inputs in
-        ``mode='expression'`` (defaults to ``min_shared_counts``).
+        ``mode='static'`` (defaults to ``min_shared_counts``).
     min_cells
         Minimum number of expressing cells per gene for pre-normalized or
-        pre-log1p inputs in ``mode='expression'`` (default ``3``).
+        pre-log1p inputs in ``mode='static'`` (default ``3``).
     min_genes_per_program, max_genes_per_program
         Size limits of a program, counted on the genes present in the data.
     max_program_overlap
@@ -1217,7 +1223,7 @@ def preprocess(
         Raw count layer names used when ``mode='labeling'`` (default
         ``'new'`` and ``'total'``).
     save_raw
-        When ``True`` (default) and ``mode='expression'`` with ``adata.raw is None``,
+        When ``True`` (default) and ``mode='static'`` with ``adata.raw is None``,
         snapshot the unsubsetted full-transcriptome expression matrix into
         ``adata.raw`` (normalised to ``log1p(CP10K)`` for raw/non-integer counts,
         without densifying sparse matrices) before pathway and HVG subsetting so
@@ -1231,8 +1237,15 @@ def preprocess(
     """
     import scanpy as sc
 
-    if mode not in ("splicing", "labeling", "expression"):
-        raise ValueError("mode must be 'splicing', 'labeling', or 'expression'.")
+    mode = resolve_preprocess_mode(
+        adata,
+        mode,
+        layer=layer,
+        new_layer=new_layer,
+        total_layer=total_layer,
+        warn=True,
+        stacklevel=2,
+    )
     if n_unannotated < 0:
         raise ValueError("n_unannotated must be non-negative.")
     if n_top_genes is not None and n_top_genes <= 0:
@@ -1240,7 +1253,7 @@ def preprocess(
     if batch_key is not None and batch_key not in adata.obs:
         raise KeyError(f"adata.obs[{batch_key!r}] not found.")
 
-    if mode == "expression":
+    if mode == "static":
         if batch_key is not None and adata.obs[batch_key].isna().any():
             raise ValueError(
                 f"adata.obs[{batch_key!r}] contains missing (NaN) batch labels; "
@@ -1256,12 +1269,12 @@ def preprocess(
         input_scale, chk = _classify_expression_scale(src, adata.uns, from_x=(layer is None))
         if (
             isinstance(prev_meta, dict)
-            and prev_meta.get("mode") == "expression"
+            and prev_meta.get("mode") in ("static", "expression")
             and input_scale == "log1p"
             and layer is None
         ):
             warnings.warn(
-                "adata appears to have already been preprocessed in mode='expression'; "
+                "adata appears to have already been preprocessed in mode='static'; "
                 "skipping library-size normalization and log1p.",
                 UserWarning,
                 stacklevel=2,
@@ -1420,7 +1433,7 @@ def preprocess(
             raw_looks_valid=True,
         )
         adata.uns["pathvelo_preprocess"] = {
-            "mode": "expression",
+            "mode": "static",
             "batch_key": batch_key,
             "batch_aware_hvg": bool(batch_aware_hvg),
             "source_layer": layer,
@@ -1436,7 +1449,7 @@ def preprocess(
 
     if layer is not None:
         raise ValueError(
-            "layer is only used with mode='expression'; kinetic modes use unspliced/spliced "
+            "layer is only used with mode='static'; kinetic modes use unspliced/spliced "
             "or new_layer/total_layer."
         )
     if batch_key is None and n_neighbors <= k:

@@ -16,6 +16,7 @@ import pandas as pd
 
 from . import __version__, metrics, pp, tl
 from . import model as pv_model
+from ._utils import ALL_USER_MODES, resolve_model_mode, resolve_preprocess_mode
 
 _PANEL_LICENSES: dict[str, str] = {
     "reactome": "CC0 1.0",
@@ -150,11 +151,11 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             raise KeyError(f"adata.layers[{inspect_layer!r}] not found.")
         pre_meta = adata.uns.get("pathvelo_preprocess")
         if "mask" in adata.varm or (
-            isinstance(pre_meta, dict) and pre_meta.get("mode") == "expression"
+            isinstance(pre_meta, dict) and pre_meta.get("mode") in ("static", "expression")
         ):
-            detected_mode = "preprocessed_expression"
+            detected_mode = "preprocessed_static"
         else:
-            detected_mode = "expression"
+            detected_mode = "static"
         check_layer = inspect_layer
     elif {"unspliced", "spliced"} <= layer_set:
         detected_mode = "splicing"
@@ -171,11 +172,11 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     elif adata.X is not None and adata.n_vars > 0:
         pre_meta = adata.uns.get("pathvelo_preprocess")
         if "mask" in adata.varm or (
-            isinstance(pre_meta, dict) and pre_meta.get("mode") == "expression"
+            isinstance(pre_meta, dict) and pre_meta.get("mode") in ("static", "expression")
         ):
-            detected_mode = "preprocessed_expression"
+            detected_mode = "preprocessed_static"
         else:
-            detected_mode = "expression"
+            detected_mode = "static"
         check_layer = "X"
     else:
         detected_mode = "unknown"
@@ -183,9 +184,9 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
     if check_layer in ("spliced", "total"):
         raw_check = _check_counts_raw(adata.layers[check_layer])
-    elif detected_mode == "expression" and inspect_layer is not None:
+    elif detected_mode == "static" and inspect_layer is not None:
         raw_check = _check_counts_raw(adata.layers[inspect_layer])
-    elif check_layer == "X" and detected_mode == "expression":
+    elif check_layer == "X" and detected_mode == "static":
         raw_check = _check_counts_raw(adata.X)
     else:
         raw_check = None
@@ -220,7 +221,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         expr_mask = shared >= 20
         if int(expr_mask.sum()) >= 50:
             expressed_names = list(adata.var_names[expr_mask])
-    elif detected_mode == "expression":
+    elif detected_mode == "static":
         expr_mat = adata.layers[inspect_layer] if inspect_layer is not None else adata.X
         if expr_mat is not None:
             if raw_check is not None and raw_check["looks_raw"]:
@@ -248,7 +249,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         warnings_list.append(
             "No standard count layers or expression matrix found; expected raw "
             "('unspliced', 'spliced') for splicing, ('new', 'total') for metabolic labeling, "
-            "or an expression matrix in adata.X for expression mode."
+            "or an expression matrix in adata.X for static mode."
         )
     if (
         detected_mode in ("splicing", "labeling")
@@ -293,14 +294,14 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     rec_parts = ["pathvelo", "run", str(path), "--out", "outputs/pathvelo"]
     if detected_mode in ("labeling", "preprocessed_labeling"):
         rec_parts.extend(["--mode", "labeling"])
-    elif detected_mode in ("expression", "preprocessed_expression"):
-        rec_parts.extend(["--mode", "expression"])
+    elif detected_mode in ("static", "preprocessed_static"):
+        rec_parts.extend(["--mode", "static"])
         if inspect_layer is not None:
             rec_parts.extend(["--layer", str(inspect_layer)])
     if detected_mode in (
         "preprocessed_splicing",
         "preprocessed_labeling",
-        "preprocessed_expression",
+        "preprocessed_static",
     ):
         rec_parts.append("--skip-preprocess")
     if args.panel:
@@ -422,23 +423,45 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     if transitions and not args.cluster_key:
         raise ValueError("--transitions requires --cluster-key.")
-    if transitions and args.mode == "expression":
+
+    adata = ad.read_h5ad(in_path)
+    if args.skip_preprocess:
+        mode = resolve_model_mode(
+            adata,
+            args.mode,
+            layer=args.layer,
+            labeling_time_key=args.labeling_time_key,
+            cluster_key=None,
+            warn=True,
+            stacklevel=2,
+        )
+    else:
+        mode = resolve_preprocess_mode(
+            adata,
+            args.mode,
+            layer=args.layer,
+            new_layer=args.new_layer,
+            total_layer=args.total_layer,
+            warn=True,
+            stacklevel=2,
+        )
+
+    if transitions and mode == "static":
         raise ValueError("--transitions requires a kinetic mode ('splicing' or 'labeling').")
 
     epochs_velocity = (
-        (0 if args.mode == "expression" else 250)
+        (0 if mode == "static" else 250)
         if args.epochs_velocity is None
         else int(args.epochs_velocity)
     )
 
-    adata = ad.read_h5ad(in_path)
     pre_warnings: list[str] = []
     if not args.skip_preprocess:
-        if args.mode == "expression":
+        if mode == "static":
             pp.preprocess(
                 adata,
                 args.panel,
-                mode="expression",
+                mode="static",
                 layer=args.layer,
                 n_top_genes=args.n_top_genes,
                 min_shared_counts=args.min_shared_counts,
@@ -449,8 +472,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 batch_key=args.batch_key,
             )
         else:
-            first_l = "unspliced" if args.mode == "splicing" else args.new_layer
-            second_l = "spliced" if args.mode == "splicing" else args.total_layer
+            first_l = "unspliced" if mode == "splicing" else args.new_layer
+            second_l = "spliced" if mode == "splicing" else args.total_layer
             for layer_name in (first_l, second_l):
                 if layer_name in adata.layers:
                     chk = _check_counts_raw(adata.layers[layer_name])
@@ -463,7 +486,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             pp.preprocess(
                 adata,
                 args.panel,
-                mode=args.mode,
+                mode=mode,
                 n_top_genes=args.n_top_genes,
                 min_shared_counts=args.min_shared_counts,
                 min_genes_per_program=args.min_genes_per_program,
@@ -479,10 +502,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     prog_summary = pp.program_summary(adata) if "mask" in adata.varm else None
 
-    model_layer = args.layer if (args.mode == "expression" and args.skip_preprocess) else None
+    model_layer = args.layer if (mode == "static" and args.skip_preprocess) else None
     model = pv_model.PathVelo(
         adata,
-        mode=args.mode,
+        mode=mode,
         layer=model_layer,
         batch_key=args.batch_key,
         labeling_time_key=args.labeling_time_key,
@@ -644,7 +667,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             "input": str(in_path),
             "out_dir": str(out_dir),
             "params": {
-                "mode": args.mode,
+                "mode": mode,
                 "layer": args.layer,
                 "panel": args.panel,
                 "skip_preprocess": bool(args.skip_preprocess),
@@ -766,7 +789,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inspect.add_argument(
         "--layer",
         default=None,
-        help="Optional adata.layers key to inspect for mode='expression' (e.g. 'counts').",
+        help="Optional adata.layers key to inspect for mode='static' (e.g. 'counts').",
     )
     p_inspect.add_argument("--json", action="store_true", help="Emit JSON to stdout.")
     p_inspect.set_defaults(func=_cmd_inspect)
@@ -784,15 +807,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument(
         "--mode",
-        choices=("splicing", "labeling", "expression"),
-        default="splicing",
-        help="Model mode: 'splicing' (unspliced/spliced), 'labeling' (new/total), "
-        "or 'expression' (single expression matrix, Regime 1 only).",
+        choices=ALL_USER_MODES,
+        default="auto",
+        help="Model mode: 'auto' (default, infers from layers), 'splicing' "
+        "(unspliced/spliced), 'labeling' (new/total), or 'static' (single expression "
+        "matrix, Regime 1 only; legacy 'expression' accepted with FutureWarning).",
     )
     p_run.add_argument(
         "--layer",
         default=None,
-        help="Optional adata.layers key to read in mode='expression' (defaults to adata.X).",
+        help="Optional adata.layers key to read in mode='static' (defaults to adata.X).",
     )
     p_run.add_argument(
         "--skip-preprocess",
@@ -804,7 +828,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--batch-key",
         default=None,
         help="obs column with technical batches/platforms (in kinetic modes, replicate batches "
-        "only — do NOT pass developmental timepoints; in mode='expression', enables multi-batch "
+        "only — do NOT pass developmental timepoints; in mode='static', enables multi-batch "
         "integration).",
     )
     p_run.add_argument(
@@ -843,7 +867,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--epochs-velocity",
         type=int,
         default=None,
-        help="Velocity epochs (default: 250 in kinetic modes, 0 in mode='expression').",
+        help="Velocity epochs (default: 250 in kinetic modes, 0 in mode='static').",
     )
     p_run.add_argument("--batch-size", type=int, default=256)
     p_run.add_argument("--seed", type=int, default=0)
@@ -862,7 +886,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help=(
             "Save diagnostic plots (loss_curves.png plus program_trends.png in kinetic modes, "
-            "or program_hist.png and program_scatter.png in expression mode; default: enabled)."
+            "or program_hist.png and program_scatter.png in static mode; default: enabled)."
         ),
     )
     p_run.add_argument("--json", action="store_true", help="Print summary.json to stdout.")

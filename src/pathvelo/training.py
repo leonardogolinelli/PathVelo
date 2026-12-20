@@ -381,12 +381,12 @@ def fit(
     Either regime can be skipped by setting its number of epochs to zero, for
     example to retrain only the velocity head on top of an existing VAE.
     When ``epochs_velocity`` is ``None`` it defaults to ``0`` in
-    ``mode='expression'`` and ``150`` in kinetic modes.
+    ``mode='static'`` and ``150`` in kinetic modes.
     """
     if not 0 < train_size <= 1:
         raise ValueError("train_size must be in (0, 1].")
     if epochs_velocity is None:
-        epochs_velocity = 0 if module.mode == "expression" else 150
+        epochs_velocity = 0 if module.mode == "static" else 150
     device = data.spliced.device
     generator = torch.Generator().manual_seed(seed)
     noise_generator = torch.Generator(device=device).manual_seed(seed)

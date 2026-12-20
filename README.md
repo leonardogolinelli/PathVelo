@@ -23,7 +23,7 @@ PathVelo runs in three stages:
 
 Key capabilities included out of the box (requiring only PyTorch, AnnData, Scanpy, SciPy, and scikit-learn):
 
-- **Splicing, metabolic-labeling, and expression-only modes:** classical `unspliced`/`spliced` (`mode="splicing"`), pulse-labeled `new`/`total` assays (`mode="labeling"`, with optional exact pulse-duration supervision via `labeling_time_key`), and Regime-1-only expression matrices (`mode="expression"`, using `adata.X` or a specified `layer`, with built-in multi-batch atlas integration via `batch_key`, depth-conditioned heteroscedastic precision, and frozen-reference query-to-reference mapping via `map_query()` and `PathVelo.load_reference()`).
+- **Splicing, metabolic-labeling, and static modes (`mode="auto"` default):** classical `unspliced`/`spliced` (`mode="splicing"`), pulse-labeled `new`/`total` assays (`mode="labeling"`, with optional exact pulse-duration supervision via `labeling_time_key`), and static scRNA-seq matrices (`mode="static"`, using `adata.X` or a specified `layer`, with built-in multi-batch atlas integration via `batch_key`, depth-conditioned heteroscedastic precision, and frozen-reference query-to-reference mapping via `map_query()` and `PathVelo.load_reference()`). By default `mode="auto"` detects the mode from `adata.layers` (pass `mode=...` explicitly to override).
 - **Bundled offline pathway panels:** ships `"reactome"` (default, CC0 1.0), `"hallmark"` (CC BY 4.0), and `"go_bp"` (CC BY 4.0), plus support for custom `.gmt` files or Python dictionaries.
 - **Native root/terminal states & velocity pseudotime:** `pv.tl.pseudotime` computes velocity-tilted Markov root/terminal scores and global Helmholtz-Hodge pseudotime without `scVelo` or `CellRank`.
 - **Orthogonal *de novo* residual discovery:** `model.fit_residual_programs("auto")` captures structured expression variance missing from the chosen pathway panel without altering the annotated programs.
@@ -114,11 +114,13 @@ lab_model.fit(epochs_vae=50, epochs_velocity=50)
 lab_model.annotate()
 ```
 
-For **standard scRNA-seq without splicing or labeling layers** (`mode="expression"`, raw counts or already `log1p`-normalized `adata.X` / `layer="counts"`, single-cohort or multi-batch atlases via `batch_key`), including **query-to-reference mapping** onto frozen references:
+For **standard static scRNA-seq without splicing or labeling layers** (`mode="static"`, auto-detected by default when no splicing/labeling layers are present; accepts raw counts or already `log1p`-normalized `adata.X` / `layer="counts"`, single-cohort or multi-batch atlases via `batch_key`), including **query-to-reference mapping** onto frozen references:
 
 ```python
-pv.pp.preprocess(adata, "reactome", mode="expression", max_program_overlap=0.5)
-model = pv.PathVelo(adata, mode="expression")  # pass batch_key="batch" for multi-batch atlases
+pv.pp.preprocess(
+    adata, "reactome", mode="static", max_program_overlap=0.5
+)  # mode="auto" also detects static
+model = pv.PathVelo(adata, mode="static")  # pass batch_key="batch" for multi-batch atlases
 model.fit()  # Regime 1 only (epochs_velocity defaults to 0)
 model.annotate()  # writes obsm["X_pathvelo"] only
 
@@ -147,7 +149,7 @@ Interactive notebooks with rendered figures:
 
 - **Mouse pancreas quickstart (splicing):** [`tutorials/pancreas_quickstart.ipynb`](tutorials/pancreas_quickstart.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/leonardogolinelli/PathVelo/blob/main/tutorials/pancreas_quickstart.ipynb)
 - **Metabolic labeling (`mode="labeling"`):** [`tutorials/metabolic_labeling.ipynb`](tutorials/metabolic_labeling.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/leonardogolinelli/PathVelo/blob/main/tutorials/metabolic_labeling.ipynb)
-- **Expression-only gene programs (PBMC 3k, `mode="expression"`):** [`tutorials/expression_programs.ipynb`](tutorials/expression_programs.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/leonardogolinelli/PathVelo/blob/main/tutorials/expression_programs.ipynb)
+- **Static gene programs & marker annotation (PBMC 3k, `mode="static"`):** [`tutorials/expression_programs.ipynb`](tutorials/expression_programs.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/leonardogolinelli/PathVelo/blob/main/tutorials/expression_programs.ipynb)
 
 Command-line interface and standalone scripts:
 
@@ -178,9 +180,9 @@ For datasets spanning multiple **technical batches or platforms** (lanes, plates
 pv.pp.preprocess(adata, batch_key="sample")
 model = pv.PathVelo(adata, batch_key="sample")
 
-# Expression mode: batch-aware HVGs, additive batch bias, and batch-shared MoG prior
-pv.pp.preprocess(adata, mode="expression", batch_key="batch")
-model = pv.PathVelo(adata, mode="expression", batch_key="batch")
+# Static mode: batch-aware HVGs, additive batch bias, and batch-shared MoG prior
+pv.pp.preprocess(adata, mode="static", batch_key="batch")
+model = pv.PathVelo(adata, mode="static", batch_key="batch")
 ```
 
 PathVelo bundles three offline pathway panels (case-insensitive symbol matching supports both human and mouse data):

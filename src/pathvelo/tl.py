@@ -679,7 +679,7 @@ def _extract_marker_matrix_cp10k(
 ) -> tuple[np.ndarray, list[str], dict[str, int], str, list[str]]:
     """Extract zero-anchored ``log1p(CP10K)`` expression strictly for present marker genes."""
     pre_meta = adata.uns.get("pathvelo_preprocess")
-    is_pre_expr = isinstance(pre_meta, Mapping) and pre_meta.get("mode") == "expression"
+    is_pre_expr = isinstance(pre_meta, Mapping) and pre_meta.get("mode") in ("static", "expression")
 
     source_desc: str
     from_adata_x = False
@@ -1118,7 +1118,7 @@ def annotate_cell_types(
         raise ValueError(
             f"No cell types in prior had enough matched markers in {source_desc} "
             f"(matched {len(matched_names)}/{len(all_req)} markers). Check gene symbols, "
-            "pass raw_adata=..., or run pp.preprocess(..., mode='expression', save_raw=True)."
+            "pass raw_adata=..., or run pp.preprocess(..., mode='static', save_raw=True)."
         )
 
     miss_frac = 1.0 - (total_pos_hit / max(total_pos_req, 1))
@@ -1132,7 +1132,7 @@ def annotate_cell_types(
                 else ""
             )
             + ". For full marker coverage after HVG subsetting, keep save_raw=True in "
-            "pp.preprocess(..., mode='expression') or pass raw_adata=...",
+            "pp.preprocess(..., mode='static') or pass raw_adata=...",
             UserWarning,
             stacklevel=2,
         )
