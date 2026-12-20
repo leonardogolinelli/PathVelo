@@ -307,26 +307,34 @@ def convex_program_signs(
     *,
     n_annotated: int | None = None,
     batch: np.ndarray | None = None,
+    prior_signs: np.ndarray | None = None,
+    prior_weight: float = 0.0,
 ) -> np.ndarray:
     """Deterministic, globally unique ``+1 / -1`` decoder weight signs from expression.
 
     Implements the Strictly Convex 1-Step Joint (``Convex1S``) sign rule on
-    annotated programs, plus orthogonal top-``r`` SVD signs on any trailing
-    block-diagonal unannotated residual factors (``n_annotated < n_programs``):
+    annotated programs (with optional soft MAP prior tilting ``Convex1S-MAP``
+    when signed target priors such as TF regulons are supplied), plus
+    orthogonal top-``r`` SVD signs on any trailing block-diagonal unannotated
+    residual factors (``n_annotated < n_programs``):
 
     1. Standardise every gene in ``expression`` to zero mean and unit variance.
     2. For each annotated program ``k``, compute the first principal component
        of its member genes via exact eigendecomposition of the member covariance
-       matrix, oriented canonically so the loading sum is non-negative, and
-       standardise the resulting program score ``A0[:, k]``.
+       matrix, oriented canonically so the loading sum is non-negative (or, when
+       ``prior_signs`` and ``prior_weight > 0`` are active on program ``k``, so
+       ``v1 @ s_prior[:, k] >= 0``, preventing inversion of pure repressors),
+       and standardise the resulting program score ``A0[:, k]``.
     3. Holding ``A0`` fixed, solve one strictly convex ridge regression per
        gene ``g`` over only the annotated programs ``p(g)`` that contain ``g``:
 
        .. math::
-           w_{g,p(g)} = \\left(A_{0,p(g)}^\\top A_{0,p(g)} + \\lambda N I\\right)^{-1}
-                        A_{0,p(g)}^\\top Z_{:,g}
+           \\left(A_{0,p(g)}^\\top A_{0,p(g)} + \\lambda N I
+           + \\gamma N\\,\\mathrm{diag}(\\mathbf{1}_{s_{\\text{prior}}\\neq 0})\\right)
+           w_{g,p(g)} = A_{0,p(g)}^\\top Z_{:,g} + \\gamma N s_{\\text{prior},g,p(g)}
 
-       and take ``sign(w_{g,k})`` (mapping exact zero to ``+1``).
+       and take ``sign(w_{g,k})`` (mapping exact zero to ``+1``). Unsigned edges
+       (``s_prior == 0``) reduce bit-for-bit to standard ``Convex1S``.
     4. If ``n_annotated`` is smaller than ``n_programs``, assign the signs of
        the trailing ``r = n_programs - n_annotated`` unannotated factors from
        the canonically oriented top-``r`` right singular vectors of the
@@ -339,6 +347,9 @@ def convex_program_signs(
     """
     if ridge <= 0:
         raise ValueError("ridge must be strictly positive.")
+    pw = float(prior_weight)
+    if math.isnan(pw) or pw < 0.0:
+        raise ValueError("prior_weight must be a non-negative number (or inf).")
     x = np.asarray(expression, dtype=np.float64)
     binary = np.asarray(mask, dtype=bool)
     n_cells, n_genes = x.shape
@@ -346,6 +357,18 @@ def convex_program_signs(
     n_ann = n_programs if n_annotated is None else int(n_annotated)
     if not (0 <= n_ann <= n_programs):
         raise ValueError("n_annotated must lie in [0, n_programs].")
+
+    p_signs: np.ndarray | None = None
+    if prior_signs is not None:
+        p_arr = np.asarray(prior_signs, dtype=np.float64)
+        if p_arr.shape != binary.shape:
+            raise ValueError(
+                f"prior_signs shape {p_arr.shape} must match mask shape {binary.shape}."
+            )
+        if not np.isfinite(p_arr).all():
+            raise ValueError("prior_signs contains NaN or infinite values.")
+        if pw > 0.0:
+            p_signs = np.sign(p_arr)
 
     if batch is not None:
         b_arr = np.asarray(batch)
@@ -372,13 +395,23 @@ def convex_program_signs(
             members = np.flatnonzero(bin_ann[:, k])
             if len(members) == 0:
                 continue
+            sk = p_signs[members, k] if p_signs is not None else None
             if len(members) == 1:
                 score = z[:, members[0]].copy()
+                if sk is not None and sk[0] < 0.0:
+                    score = -score
             else:
                 sub = z[:, members]
                 _, vecs = np.linalg.eigh((sub.T @ sub) / n_cells)
                 v1 = vecs[:, -1]
-                if v1.sum() < 0:
+                if sk is not None and np.any(sk != 0.0):
+                    dot = float(v1 @ sk)
+                    if abs(dot) > 1e-8:
+                        if dot < 0.0:
+                            v1 = -v1
+                    elif v1.sum() < 0.0:
+                        v1 = -v1
+                elif v1.sum() < 0.0:
                     v1 = -v1
                 score = sub @ v1
             s_std = score.std()
@@ -391,6 +424,26 @@ def convex_program_signs(
             progs = np.flatnonzero(bin_ann[g])
             if len(progs) == 0:
                 continue
+            if p_signs is not None:
+                sp = p_signs[g, progs]
+                has_p = (sp != 0.0).astype(np.float64)
+                if math.isinf(pw):
+                    gram = ata[np.ix_(progs, progs)] + penalty * np.eye(len(progs))
+                    w_emp = np.linalg.solve(gram, atz[progs, g])
+                    emp_s = np.where(w_emp >= 0, 1.0, -1.0)
+                    signs[g, progs] = np.where(has_p > 0.0, sp, emp_s).astype(np.float32)
+                    continue
+                if np.any(has_p > 0.0):
+                    pw_n = pw * n_cells
+                    gram = (
+                        ata[np.ix_(progs, progs)]
+                        + penalty * np.eye(len(progs))
+                        + pw_n * np.diag(has_p)
+                    )
+                    rhs = atz[progs, g] + pw_n * sp
+                    weights = np.linalg.solve(gram, rhs)
+                    signs[g, progs] = np.where(weights >= 0, 1.0, -1.0).astype(np.float32)
+                    continue
             gram = ata[np.ix_(progs, progs)] + penalty * np.eye(len(progs))
             weights = np.linalg.solve(gram, atz[progs, g])
             signs[g, progs] = np.where(weights >= 0, 1.0, -1.0).astype(np.float32)
@@ -524,6 +577,16 @@ class PathVelo:
         Ridge regularisation ``lambda`` passed to :func:`convex_program_signs`
         (``Convex1S``, default ``0.10``) to determine fixed per-membership
         ``+1 / -1`` decoder weight signs deterministically before training.
+    sign_prior_weight
+        Soft MAP prior strength ``gamma`` passed to :func:`convex_program_signs`
+        when signed target priors (e.g. TF regulons stored in
+        ``adata.varm[f"{mask_key}_signs"]``) are present (default ``0.10``).
+        Ignored when no prior signs are present; set to ``0.0`` to disable
+        prior tilting and use purely empirical ``Convex1S`` signs.
+    prior_signs_key
+        Optional key in ``adata.varm`` holding ``{-1, 0, +1}`` prior signs.
+        When ``None`` (default), automatically uses ``f"{mask_key}_signs"`` if
+        present with shape matching the mask.
     program_projection
         How total gene velocity is mapped into gene-program space:
 
@@ -589,6 +652,8 @@ class PathVelo:
         program_names_key: str = "terms",
         neighbors_key: str = "knn_indices",
         sign_ridge: float = 0.10,
+        sign_prior_weight: float = 0.10,
+        prior_signs_key: str | None = None,
         program_projection: str = "pinv",
         projection_ridge: float = 0.1,
         degradation: str = "cell",
@@ -916,7 +981,27 @@ class PathVelo:
                         stacklevel=2,
                     )
 
+        if math.isnan(float(sign_prior_weight)) or float(sign_prior_weight) < 0.0:
+            raise ValueError("sign_prior_weight must be non-negative (or inf).")
         n_annotated = pp._get_n_annotated(adata, mask_key, mask.shape[1])
+
+        prior_signs_arr: np.ndarray | None = None
+        if prior_signs_key is not None:
+            if prior_signs_key in adata.varm:
+                prior_signs_arr = to_dense(adata.varm[prior_signs_key], dtype=np.float32)
+                if prior_signs_arr.shape != mask.shape:
+                    raise ValueError(
+                        f"adata.varm[{prior_signs_key!r}] shape {prior_signs_arr.shape} "
+                        f"does not match mask shape {mask.shape}."
+                    )
+            elif _saved_program_names is None:
+                raise KeyError(f"adata.varm[{prior_signs_key!r}] not found.")
+        else:
+            auto_signs_key = f"{mask_key}_signs"
+            if auto_signs_key in adata.varm:
+                cand_signs = to_dense(adata.varm[auto_signs_key], dtype=np.float32)
+                if cand_signs.shape == mask.shape:
+                    prior_signs_arr = cand_signs
 
         sign_tensor = torch.from_numpy(
             convex_program_signs(
@@ -925,6 +1010,8 @@ class PathVelo:
                 ridge=float(sign_ridge),
                 n_annotated=n_annotated,
                 batch=expr_batch_codes if mode == "static" else None,
+                prior_signs=prior_signs_arr,
+                prior_weight=float(sign_prior_weight),
             )
         )
 
@@ -955,6 +1042,8 @@ class PathVelo:
                 program_names_key=str(program_names_key),
                 neighbors_key=str(neighbors_key),
                 sign_ridge=float(sign_ridge),
+                sign_prior_weight=float(sign_prior_weight),
+                prior_signs_key=None if prior_signs_key is None else str(prior_signs_key),
                 program_projection=str(program_projection),
                 projection_ridge=float(projection_ridge),
                 degradation=str(degradation),
@@ -2970,6 +3059,8 @@ class PathVelo:
         raw_hparams.setdefault("labeling_time_key", None)
         raw_hparams.setdefault("n_prior_components", 16)
         raw_hparams.setdefault("scale_genes", True)
+        raw_hparams.setdefault("sign_prior_weight", 0.0)
+        raw_hparams.setdefault("prior_signs_key", None)
         if "depth_conditioning" not in raw_hparams:
             raw_hparams["depth_conditioning"] = "depth_stats" in state
         if "decoder.signs" not in state:

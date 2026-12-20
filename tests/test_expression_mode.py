@@ -1325,3 +1325,161 @@ def test_mode_auto_resolution_and_expression_deprecation(tmp_path, capsys):
     assert rc_leg == 0
     s_leg = json.loads(capsys.readouterr().out)
     assert s_leg["params"]["mode"] == "static"
+
+
+def test_signed_regulons_and_convex1s_map(tmp_path):
+    """Signed regulon helper, mask_signs sync across n_unannotated/pruning, and Convex1S-MAP."""
+    import pandas as pd
+    import torch
+
+    # 1. regulons_from_dataframe: exclude_self, unit-sign dedup, exact-0 tie drop, unsigned mode
+    df_reg = pd.DataFrame(
+        {
+            "source": ["TF1", "TF1", "TF1", "TF1", "TF1", "TF1", "TF2", "TF2"],
+            "target": ["tf1", "G0", "G0", "G1", "G1", "G2", "G3", "G4"],
+            "weight": [1.0, 1.0, 1.0, 1.0, -1.0, -2.5, 1.0, -1.0],
+        }
+    )
+    reg_no_self = pv.pp.regulons_from_dataframe(df_reg, exclude_self=True)
+    assert "tf1" not in reg_no_self["TF1"]
+    assert reg_no_self["TF1"]["G0"] == 1.0  # +1 + +1 -> unit +1.0 (not 2.0)
+    assert "G1" not in reg_no_self["TF1"]  # +1 + -1 == 0 tie dropped
+    assert reg_no_self["TF1"]["G2"] == -1.0
+    reg_with_self = pv.pp.regulons_from_dataframe(df_reg, exclude_self=False)
+    assert reg_with_self["TF1"]["tf1"] == 1.0
+    reg_unsigned = pv.pp.regulons_from_dataframe(df_reg, weight_col=None, exclude_self=True)
+    assert isinstance(reg_unsigned["TF1"], list) and "G0" in reg_unsigned["TF1"]
+    with pytest.raises(ValueError, match="NaN or infinite"):
+        pv.pp.regulons_from_dataframe(
+            pd.DataFrame({"source": ["TF1"], "target": ["G0"], "weight": [np.nan]})
+        )
+
+    # 2. Convex1S-MAP math: pure repressor, single-gene negative prior, soft override vs inf clamp
+    rng = np.random.default_rng(42)
+    n_cells, n_genes = 200, 16
+    lat = rng.normal(size=(n_cells, 3))
+    # Program 0 (pure repressor: G0..G4 negatively driven by lat[:, 0])
+    # Program 1 (mixed activator: G5..G9 driven by lat[:, 1]; G9 opposes +1 prior)
+    # Program 2 (single-gene repressor: G10)
+    # Program 3 (unsigned: G11..G14)
+    x = rng.normal(scale=0.15, size=(n_cells, n_genes)).astype(np.float32)
+    for g in range(5):
+        x[:, g] += (-1.5 * lat[:, 0]).astype(np.float32)
+    for g in range(5, 9):
+        x[:, g] += (1.5 * lat[:, 1]).astype(np.float32)
+    x[:, 9] += (-2.5 * lat[:, 1]).astype(np.float32)  # strong opposite empirical signal
+    x[:, 10] += (-1.5 * lat[:, 2]).astype(np.float32)
+    for g in range(11, 15):
+        x[:, g] += (1.2 * lat[:, 2]).astype(np.float32)
+
+    mask = np.zeros((n_genes, 4), dtype=np.int8)
+    mask[0:5, 0] = 1
+    mask[5:10, 1] = 1
+    mask[10, 2] = 1
+    mask[11:15, 3] = 1
+    prior = np.zeros((n_genes, 4), dtype=np.int8)
+    prior[0:5, 0] = -1  # pure repressor
+    prior[5:10, 1] = +1  # G9 has out-of-context +1 literature sign
+    prior[10, 2] = -1  # single-gene negative prior (Guard 2)
+
+    s_base = pv.convex_program_signs(x, mask, ridge=0.10)
+    s_zero = pv.convex_program_signs(x, mask, ridge=0.10, prior_signs=prior, prior_weight=0.0)
+    np.testing.assert_array_equal(s_base, s_zero)
+
+    s_map = pv.convex_program_signs(x, mask, ridge=0.10, prior_signs=prior, prior_weight=0.10)
+    s_inf = pv.convex_program_signs(
+        x, mask, ridge=0.10, prior_signs=prior, prior_weight=float("inf")
+    )
+    # Unsigned column 3 stays bit-for-bit identical to baseline Convex1S
+    np.testing.assert_array_equal(s_map[:, 3], s_base[:, 3])
+    # Pure repressor (col 0) oriented as all -1 under MAP (baseline Convex1S flipped it to +1)
+    assert np.all(s_base[0:5, 0] == 1.0)
+    assert np.all(s_map[0:5, 0] == -1.0)
+    # Single-gene negative prior (col 2, Guard 2) gets -1
+    assert s_map[10, 2] == -1.0
+    # Strong opposite empirical signal on G9 overrides soft prior (+1 -> -1), while inf clamps to +1
+    assert np.all(s_map[5:9, 1] == 1.0)
+    assert s_map[9, 1] == -1.0
+    assert s_inf[9, 1] == 1.0
+
+    # 3. Signed add_gene_programs + mask_signs sync across n_unannotated > 0, pruning, shuffle
+    raw, gsets = _make_raw_expression_adata(n_cells=100, seed=31)
+    signed_sets = {
+        "TF_rep": {g: -1.0 for g in gsets["prog_0"]},
+        "TF_act": {g: 1.0 for g in gsets["prog_1"]},
+        "TF_dup": {g: 1.0 for g in gsets["prog_1"][:-1]},  # high overlap -> pruned by dedup
+        "Path_unsigned": list(gsets["prog_2"]),
+    }
+    ad_s = raw.copy()
+    pv.pp.add_gene_programs(ad_s, signed_sets, min_genes=10, n_unannotated=2)
+    assert ad_s.varm["mask_signs"].shape == ad_s.varm["mask"].shape
+    assert np.all(ad_s.varm["mask_signs"][:, -2:] == 0)  # trailing unannotated zero-padded
+    pv.pp.shuffle_gene_programs(ad_s, seed=0)
+    assert ad_s.varm["mask_shuffled_signs"].shape == ad_s.varm["mask_shuffled"].shape
+
+    # Full preprocess with n_unannotated=2 + max_program_overlap=0.5 (Guard 1 two-step sync)
+    ad_pre = raw.copy()
+    pv.pp.preprocess(
+        ad_pre,
+        signed_sets,
+        mode="static",
+        n_top_genes=None,
+        min_counts=5,
+        min_genes_per_program=10,
+        max_program_overlap=0.5,
+        n_unannotated=2,
+    )
+    assert ad_pre.varm["mask_signs"].shape == ad_pre.varm["mask"].shape
+    assert "TF_dup" not in ad_pre.uns["terms"]
+    assert np.all(ad_pre.varm["mask_signs"][:, -2:] == 0)
+    rep_col = ad_pre.uns["terms"].index("TF_rep")
+    uns_col = ad_pre.uns["terms"].index("Path_unsigned")
+    assert np.all(ad_pre.varm["mask_signs"][ad_pre.varm["mask"][:, rep_col] == 1, rep_col] == -1)
+    assert np.all(ad_pre.varm["mask_signs"][:, uns_col] == 0)
+
+    # PathVelo auto-uses mask_signs in static mode, respects sign_prior_weight=0.0, saves/loads
+    m_signed = pv.PathVelo(ad_pre, mode="static", n_hidden=24, seed=0, device="cpu")
+    m_uns = pv.PathVelo(
+        ad_pre, mode="static", n_hidden=24, sign_prior_weight=0.0, seed=0, device="cpu"
+    )
+    rep_rows = ad_pre.varm["mask"][:, rep_col] == 1
+    assert float(m_signed.module.decoder.signs[rep_rows, rep_col].mean()) < 0.0
+    assert float(m_uns.module.decoder.signs[rep_rows, rep_col].mean()) > 0.0
+    m_signed.fit(epochs_vae=5, batch_size=64, seed=0)
+    ckpt = tmp_path / "signed_static.pt"
+    m_signed.save(ckpt)
+    ad_no_signs = ad_pre.copy()
+    del ad_no_signs.varm["mask_signs"]
+    loaded = pv.PathVelo.load(ckpt, ad_no_signs, device="cpu")
+    loaded_ref = pv.PathVelo.load_reference(ckpt, device="cpu")
+    assert torch.equal(loaded.module.decoder.signs, m_signed.module.decoder.signs)
+    assert torch.equal(loaded_ref.module.decoder.signs, m_signed.module.decoder.signs)
+
+    # Re-calling add_gene_programs with unsigned sets clears stale mask_signs
+    pv.pp.add_gene_programs(ad_pre, gsets, min_genes=10)
+    assert "mask_signs" not in ad_pre.varm
+
+    # 4. Unconditional Regime 1: signed TF regulons + n_unannotated=2 work in splicing mode
+    u_kin = rng.poisson(2.0, size=(70, 50)).astype(np.float32)
+    s_kin = rng.poisson(4.0, size=(70, 50)).astype(np.float32)
+    ad_kin = ad.AnnData(X=s_kin.copy(), layers={"unspliced": u_kin, "spliced": s_kin})
+    ad_kin.var_names = [f"G{i}" for i in range(50)]
+    kin_reg = {
+        "TF_A": {f"G{i}": -1.0 for i in range(0, 15)},
+        "TF_B": {f"G{i}": 1.0 for i in range(15, 30)},
+    }
+    pv.pp.preprocess(
+        ad_kin,
+        kin_reg,
+        mode="splicing",
+        n_top_genes=None,
+        min_shared_counts=1,
+        min_genes_per_program=10,
+        n_unannotated=2,
+    )
+    assert ad_kin.varm["mask_signs"].shape == ad_kin.varm["mask"].shape
+    m_kin = pv.PathVelo(ad_kin, mode="splicing", n_hidden=16, seed=0, device="cpu")
+    m_kin.fit(epochs_vae=5, epochs_velocity=5, batch_size=32, seed=0)
+    m_kin.annotate()
+    assert "velocity_gp" in ad_kin.obsm
+    assert ad_kin.obsm["velocity_gp"].shape == (70, ad_kin.varm["mask"].shape[1])

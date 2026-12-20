@@ -86,8 +86,8 @@ def load_builtin_gene_sets(name: str = "reactome") -> dict[str, list[str]]:
 
 
 def _resolve_gene_sets(
-    gene_sets: Mapping[str, Iterable[str]] | str | Path,
-) -> Mapping[str, Iterable[str]]:
+    gene_sets: Mapping[str, Iterable[str] | Mapping[str, float]] | str | Path,
+) -> Mapping[str, Iterable[str] | Mapping[str, float]]:
     if isinstance(gene_sets, str):
         key = gene_sets.strip().lower()
         if key in BUILTIN_GENE_SETS and not Path(gene_sets).is_file():
@@ -461,9 +461,103 @@ def download_enrichr_library(name: str, path: str | Path) -> Path:
     return path
 
 
+def regulons_from_dataframe(
+    df: pd.DataFrame,
+    *,
+    source_col: str = "source",
+    target_col: str = "target",
+    weight_col: str | None = "weight",
+    exclude_self: bool = True,
+    case_sensitive: bool = False,
+) -> dict[str, dict[str, float]] | dict[str, list[str]]:
+    """Build a regulator -> target gene-set dictionary from an edge table.
+
+    Accepts any tidy DataFrame of TF-target or regulator-target edges (for
+    example CollecTRI, SIGNOR, or ChIP-Atlas target tables) and converts it into
+    the mapping format accepted by :func:`add_gene_programs` and
+    :func:`preprocess`.
+
+    Parameters
+    ----------
+    df
+        Edge table containing regulator and target columns (and optionally a
+        numeric activation/repression sign column).
+    source_col, target_col
+        Column names holding regulator (program) and target gene symbols.
+    weight_col
+        Optional column holding numeric edge signs/weights (default
+        ``'weight'``). Duplicate ``(source, target)`` entries are summed and
+        mapped through ``np.sign`` to unit ``+1.0`` / ``-1.0`` polarity
+        (exact ``0.0`` ties where contradictory signs cancel are dropped).
+        Pass ``None`` to build an unsigned ``dict[str, list[str]]``.
+    exclude_self
+        If ``True`` (default), drop autoregulatory self-edges where the
+        regulator appears in its own target list. Excluding regulators avoids
+        encoding noisy, high-dropout TF mRNA directly into its own regulon and
+        keeps TF-activity vs. TF-mRNA correlations strictly non-circular.
+    case_sensitive
+        Whether self-edge and duplicate-target matching are case-sensitive
+        (default ``False``).
+    """
+    required = [source_col, target_col] + ([weight_col] if weight_col is not None else [])
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise KeyError(f"Missing required column(s) in regulon DataFrame: {missing}")
+
+    def _norm(sym: str) -> str:
+        return sym if case_sensitive else sym.upper()
+
+    if weight_col is None:
+        unsigned_out: dict[str, list[str]] = {}
+        seen_per_src: dict[str, set[str]] = defaultdict(set)
+        for src, tgt in zip(df[source_col], df[target_col], strict=True):
+            if pd.isna(src) or pd.isna(tgt):
+                continue
+            s_str, t_str = str(src).strip(), str(tgt).strip()
+            if not s_str or not t_str:
+                continue
+            t_key = _norm(t_str)
+            if exclude_self and _norm(s_str) == t_key:
+                continue
+            if t_key not in seen_per_src[s_str]:
+                seen_per_src[s_str].add(t_key)
+                unsigned_out.setdefault(s_str, []).append(t_str)
+        return unsigned_out
+
+    weights_raw = pd.to_numeric(df[weight_col], errors="raise").to_numpy(dtype=np.float64)
+    if not np.isfinite(weights_raw).all():
+        raise ValueError(f"Column {weight_col!r} contains NaN or infinite weights.")
+
+    sums_per_src: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    canon_tgt: dict[str, dict[str, str]] = defaultdict(dict)
+    for src, tgt, w in zip(df[source_col], df[target_col], weights_raw, strict=True):
+        if pd.isna(src) or pd.isna(tgt):
+            continue
+        s_str, t_str = str(src).strip(), str(tgt).strip()
+        if not s_str or not t_str:
+            continue
+        t_key = _norm(t_str)
+        if exclude_self and _norm(s_str) == t_key:
+            continue
+        if t_key not in canon_tgt[s_str]:
+            canon_tgt[s_str][t_key] = t_str
+        sums_per_src[s_str][t_key] += float(w)
+
+    signed_out: dict[str, dict[str, float]] = {}
+    for s_str, t_map in sums_per_src.items():
+        targets: dict[str, float] = {}
+        for t_key, w_sum in t_map.items():
+            sgn = float(np.sign(w_sum))
+            if sgn != 0.0:
+                targets[canon_tgt[s_str][t_key]] = sgn
+        if targets:
+            signed_out[s_str] = targets
+    return signed_out
+
+
 def add_gene_programs(
     adata: AnnData,
-    gene_sets: Mapping[str, Iterable[str]] | str | Path = "reactome",
+    gene_sets: Mapping[str, Iterable[str] | Mapping[str, float]] | str | Path = "reactome",
     *,
     min_genes: int = 12,
     max_genes: int | None = None,
@@ -482,7 +576,11 @@ def add_gene_programs(
         Built-in panel name (``"reactome"`` [default, CC0 1.0],
         ``"hallmark"`` [CC BY 4.0], or ``"go_bp"`` [CC BY 4.0]; see
         :func:`list_builtin_gene_sets`), path to a local GMT file, or a
-        mapping from program name to genes.
+        mapping from program name to either an unsigned iterable of gene
+        symbols (``["G1", "G2"]``) or a signed target mapping
+        (``{"G1": +1.0, "G2": -1.0}``), e.g. from :func:`regulons_from_dataframe`.
+        Mixed dictionaries combining unsigned pathways and signed regulons are
+        supported.
     min_genes, max_genes
         Keep programs with at least ``min_genes`` (and at most ``max_genes``)
         genes present in ``adata``.
@@ -490,8 +588,8 @@ def add_gene_programs(
         Optional number of block-diagonal unannotated residual factors covering
         genes absent from every annotated program (default ``0``). Useful when
         working with small or sparse gene-set collections (e.g. WikiPathways or
-        a focused pathway panel) so high-variance unannotated genes still
-        inform Regime 2 velocity without stealing variance from annotated
+        a TF regulon panel in splicing mode) so high-variance unannotated genes
+        still inform Regime 2 velocity without stealing variance from annotated
         programs.
     case_sensitive
         Match gene symbols exactly. The default ignores case, which lets human
@@ -500,7 +598,10 @@ def add_gene_programs(
     Notes
     -----
     Stores the mask in ``adata.varm[mask_key]`` (``n_vars x n_programs``) and the
-    program names in ``adata.uns[names_key]``. Genes are not removed; use
+    program names in ``adata.uns[names_key]``. When any kept program provides
+    signed target weights, stores unit ``{-1, 0, +1}`` prior signs in
+    ``adata.varm[f"{mask_key}_signs"]`` (``0`` on unsigned programs and any
+    unannotated factors). Genes are not removed; use
     :func:`filter_genes_in_programs` for that.
     """
     if n_unannotated < 0:
@@ -511,18 +612,50 @@ def add_gene_programs(
         return gene if case_sensitive else gene.upper()
 
     position = {norm(g): i for i, g in enumerate(adata.var_names)}
-    names, columns = [], []
+    names: list[str] = []
+    columns: list[list[int]] = []
+    col_signs: list[dict[int, int] | None] = []
+    has_any_signs = False
+
     for name, genes in gene_sets.items():
-        rows = sorted({position[norm(g)] for g in genes if norm(g) in position})
-        if len(rows) >= min_genes and (max_genes is None or len(rows) <= max_genes):
-            names.append(name)
-            columns.append(rows)
+        if isinstance(genes, Mapping):
+            row_sums: dict[int, float] = defaultdict(float)
+            for g, w in genes.items():
+                w_f = float(w)
+                if not np.isfinite(w_f):
+                    raise ValueError(
+                        f"Non-finite sign/weight ({w!r}) for gene {g!r} in program {name!r}."
+                    )
+                idx = position.get(norm(str(g)))
+                if idx is not None:
+                    row_sums[idx] += w_f
+            signed_rows: dict[int, int] = {}
+            for idx in sorted(row_sums):
+                sgn = int(np.sign(row_sums[idx]))
+                if sgn != 0:
+                    signed_rows[idx] = sgn
+            rows = list(signed_rows.keys())
+            if len(rows) >= min_genes and (max_genes is None or len(rows) <= max_genes):
+                names.append(name)
+                columns.append(rows)
+                col_signs.append(signed_rows)
+                has_any_signs = True
+        else:
+            rows = sorted({position[norm(str(g))] for g in genes if norm(str(g)) in position})
+            if len(rows) >= min_genes and (max_genes is None or len(rows) <= max_genes):
+                names.append(name)
+                columns.append(rows)
+                col_signs.append(None)
     if not names:
         raise ValueError("No gene set passed the size filters; check gene symbols and min_genes.")
 
     mask = np.zeros((adata.n_vars, len(names)), dtype=np.int8)
-    for j, rows in enumerate(columns):
+    mask_signs = np.zeros((adata.n_vars, len(names)), dtype=np.int8) if has_any_signs else None
+    for j, (rows, s_map) in enumerate(zip(columns, col_signs, strict=True)):
         mask[rows, j] = 1
+        if mask_signs is not None and s_map is not None:
+            for r_idx, sgn in s_map.items():
+                mask_signs[r_idx, j] = sgn
 
     n_annotated = len(names)
     if n_unannotated > 0:
@@ -533,12 +666,21 @@ def add_gene_programs(
             extra = np.zeros((adata.n_vars, r), dtype=np.int8)
             extra[orphans, :] = 1
             mask = np.concatenate([mask, extra], axis=1)
+            if mask_signs is not None:
+                mask_signs = np.concatenate(
+                    [mask_signs, np.zeros((adata.n_vars, r), dtype=np.int8)], axis=1
+                )
             names = names + [f"unannotated_{i}" for i in range(r)]
         _set_n_annotated(adata, mask_key, n_annotated)
     else:
         _set_n_annotated(adata, mask_key, None)
 
     adata.varm[mask_key] = mask
+    signs_key = f"{mask_key}_signs"
+    if mask_signs is not None:
+        adata.varm[signs_key] = mask_signs
+    elif signs_key in adata.varm:
+        del adata.varm[signs_key]
     adata.uns[names_key] = names
 
 
@@ -592,6 +734,9 @@ def filter_genes_in_programs(
         )
     adata.uns[names_key] = [n for n, k in zip(adata.uns[names_key], keep, strict=True) if k]
     adata.varm[mask_key] = mask[:, keep]
+    signs_key = f"{mask_key}_signs"
+    if signs_key in adata.varm and np.asarray(adata.varm[signs_key]).shape == mask.shape:
+        adata.varm[signs_key] = np.asarray(adata.varm[signs_key])[:, keep]
     if n_ann is not None:
         new_n_ann = int(keep[:n_ann].sum())
         has_unann = int(keep[n_ann:].sum()) > 0
@@ -693,6 +838,9 @@ def remove_redundant_programs(
     names = list(adata.uns[names_key])
     adata.uns[names_key] = [n for n, k in zip(names, keep, strict=True) if k]
     adata.varm[mask_key] = mask[:, keep]
+    signs_key = f"{mask_key}_signs"
+    if signs_key in adata.varm and np.asarray(adata.varm[signs_key]).shape == mask.shape:
+        adata.varm[signs_key] = np.asarray(adata.varm[signs_key])[:, keep]
     if n_ann is not None:
         _set_n_annotated(adata, mask_key, int(keep[:n_ann].sum()))
     return [n for n, k in zip(names, keep, strict=True) if not k]
@@ -711,7 +859,11 @@ def shuffle_gene_programs(
     itself contributes.
     """
     permutation = np.random.default_rng(seed).permutation(adata.n_vars)
-    adata.varm[key_added] = np.asarray(adata.varm[mask_key])[permutation]
+    src_mask = np.asarray(adata.varm[mask_key])
+    adata.varm[key_added] = src_mask[permutation]
+    signs_key = f"{mask_key}_signs"
+    if signs_key in adata.varm and np.asarray(adata.varm[signs_key]).shape == src_mask.shape:
+        adata.varm[f"{key_added}_signs"] = np.asarray(adata.varm[signs_key])[permutation]
 
 
 def knn_indices(
@@ -1091,6 +1243,8 @@ def _finalize_program_mask(
         )
     adata.uns["terms"] = [n for n, k_ in zip(adata.uns["terms"], keep, strict=True) if k_]
     adata.varm["mask"] = mask[:, keep]
+    if "mask_signs" in adata.varm and np.asarray(adata.varm["mask_signs"]).shape == mask.shape:
+        adata.varm["mask_signs"] = np.asarray(adata.varm["mask_signs"])[:, keep]
     if max_program_overlap is not None:
         remove_redundant_programs(adata, max_program_overlap)
     mask = np.asarray(adata.varm["mask"], dtype=np.int8)
@@ -1102,13 +1256,21 @@ def _finalize_program_mask(
         extra = np.zeros((adata.n_vars, r), dtype=np.int8)
         extra[orphans, :] = 1
         adata.varm["mask"] = np.concatenate([mask, extra], axis=1)
+        if "mask_signs" in adata.varm and np.asarray(adata.varm["mask_signs"]).shape == mask.shape:
+            adata.varm["mask_signs"] = np.concatenate(
+                [
+                    np.asarray(adata.varm["mask_signs"], dtype=np.int8),
+                    np.zeros((adata.n_vars, r), dtype=np.int8),
+                ],
+                axis=1,
+            )
         adata.uns["terms"] = list(adata.uns["terms"]) + [f"unannotated_{i}" for i in range(r)]
     _set_n_annotated(adata, "mask", n_annotated)
 
 
 def preprocess(
     adata: AnnData,
-    gene_sets: Mapping[str, Iterable[str]] | str | Path = "reactome",
+    gene_sets: Mapping[str, Iterable[str] | Mapping[str, float]] | str | Path = "reactome",
     *,
     mode: str = "auto",
     layer: str | None = None,

@@ -191,7 +191,7 @@ PathVelo bundles three offline pathway panels (case-insensitive symbol matching 
 - **`"hallmark"`**: MSigDB Hallmarks 2020 (CC BY 4.0).
 - **`"go_bp"`**: Gene Ontology Biological Process 2025 (CC BY 4.0).
 
-You can also pass any local `.gmt` file or Python `dict[str, list[str]]`, add `n_unannotated=16` when using narrow/sparse custom GMTs, and compare against a degree-preserving shuffled mask control:
+You can also pass any local `.gmt` file, Python `dict[str, list[str]]`, or signed regulator-target dictionary (`dict[str, dict[str, float]]`, e.g., via `pv.pp.regulons_from_dataframe(df, exclude_self=True)` for soft `Convex1S-MAP` prior signs), add `n_unannotated=16` when using narrow/sparse GMTs or TF regulon panels in splicing mode, and compare against a degree-preserving shuffled mask control:
 
 ```python
 pv.pp.list_builtin_gene_sets()  # ['reactome', 'hallmark', 'go_bp']
@@ -208,7 +208,7 @@ control = pv.PathVelo(adata, mask_key="mask_shuffled")
 | --- | --- |
 | `pv.PathVelo` | `fit`, `map_query`, `fit_residual_programs`, `get_outputs`, `annotate`, `to_program_adata`, `program_weights`, `residual_weights`, `residual_summary`, `program_contributions`, `perturb_programs`, `velocity_uncertainty`, `diagnostics`, `save` / `load` / `load_reference` |
 | `pv.convex_program_signs` | deterministic `Convex1S` per-membership `+1 / -1` decoder sign rule |
-| `pv.pp` | `preprocess`, `list_builtin_gene_sets`, `load_builtin_gene_sets`, `list_builtin_cell_type_priors`, `load_builtin_cell_type_prior`, `parse_asctb_json`, `splicing_signal_quality`, `add_gene_programs`, `moments`, `neighbor_graph`, `knn_indices`, `read_gmt`, Enrichr & redundancy/shuffle helpers |
+| `pv.pp` | `preprocess`, `list_builtin_gene_sets`, `load_builtin_gene_sets`, `regulons_from_dataframe`, `list_builtin_cell_type_priors`, `load_builtin_cell_type_prior`, `parse_asctb_json`, `splicing_signal_quality`, `add_gene_programs`, `moments`, `neighbor_graph`, `knn_indices`, `read_gmt`, Enrichr & redundancy/shuffle helpers |
 | `pv.tl` | `pseudotime` (Markov roots/terminals + Helmholtz-Hodge potential + `gradient_fraction`), `differential` (one-vs-rest test), `annotate_cell_types` (prior-guided *de novo* marker annotation) |
 | `pv.metrics` | `cross_boundary_correctness` (`score`, `reverse`, `net`), `steady_state_agreement`, `in_cluster_coherence`, `trend_consistency`, `velocity_agreement` |
 | `pv.pl` | `phase_plane`, `program_trends`, `program_scatter`, `program_hist`, `loss_curves` |
