@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reproducibly build PathVelo's bundled CC BY 4.0 offline cell-type prior packs.
 
-Sources (all permissive / commercial-safe CC BY 4.0 or CC0):
+Sources (all permissive-license CC BY 4.0 or CC0 1.0):
   1. HuBMAP Human Reference Atlas ASCT+B tables (CC BY 4.0):
        - pancreas v1.5 : https://purl.humanatlas.io/asct-b/pancreas
        - lung v1.6     : https://purl.humanatlas.io/asct-b/lung

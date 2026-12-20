@@ -1,7 +1,7 @@
 """Preprocessing: gene programs, neighbour graph and a full pipeline.
 
 Which gene programs to use is a modelling decision. PathVelo ships three
-offline, commercial-safe (CC0 / CC BY 4.0) built-in collections
+offline, permissive-license (CC0 1.0 / CC BY 4.0) built-in collections
 (:func:`list_builtin_gene_sets`: ``"reactome"`` [default], ``"hallmark"``,
 and ``"go_bp"``) so you can run :func:`preprocess` without hunting for GMT
 files or relying on web APIs. The helpers here also support custom GMT files
@@ -448,7 +448,9 @@ def list_enrichr_libraries() -> pd.DataFrame:
 def download_enrichr_library(name: str, path: str | Path) -> Path:
     """Download an Enrichr gene-set library (e.g. ``MSigDB_Hallmark_2020``) as GMT.
 
-    See :func:`list_enrichr_libraries` for the available names.
+    See :func:`list_enrichr_libraries` for the available names. Online Enrichr
+    libraries are subject to Enrichr's terms of service and each upstream
+    database's license.
     """
     from urllib.parse import urlencode
     from urllib.request import urlopen

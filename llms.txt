@@ -5,7 +5,7 @@
 - Package: `pathvelo` (`pip install pathvelo`, `import pathvelo as pv`), MIT license, Python >= 3.10
 - PyPI: https://pypi.org/project/pathvelo/
 - Repository: https://github.com/leonardogolinelli/PathVelo
-- Built-in offline gene-set panels (commercial-safe, zero network required): `"reactome"` (default, CC0 1.0), `"hallmark"` (CC BY 4.0), `"go_bp"` (CC BY 4.0)
+- Built-in offline gene-set panels (permissive-license CC0 1.0 / CC BY 4.0, zero network required): `"reactome"` (default, CC0 1.0), `"hallmark"` (CC BY 4.0), `"go_bp"` (CC BY 4.0)
 - Built-in offline cell-type marker priors (CC BY 4.0, human HGNC symbols, zero network required): `"broad_lineages"`, `"pbmc"`, `"immune"` (Cell Ontology canonical markers), `"asctb_pancreas"`, `"asctb_lung"` (HuBMAP ASCT+B); plus `pv.pp.parse_asctb_json()` and custom species-matched `.json`/`.gmt`/dict support in `pv.tl.annotate_cell_types()`
 
 ## Documentation & Guides
