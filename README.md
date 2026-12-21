@@ -137,9 +137,10 @@ q_model = ref.map_query(
 q_model.annotate()
 
 # Prior-guided de novo marker annotation in gene-program space (no labeled reference needed):
-pv.pp.list_builtin_cell_type_priors()  # CC BY 4.0 (human): "broad_lineages", "pbmc", "immune", "asctb_pancreas", "asctb_lung"
+pv.pp.list_builtin_cell_type_priors()  # CC BY 4.0 (5 human + 4 mouse: *_mouse packs)
 summary = pv.tl.annotate_cell_types(
-    adata, prior="pbmc"
+    adata,
+    prior="pbmc",  # or e.g. "immune_mouse", "broad_lineages_mouse", "pancreas_mouse", "brain_mouse"
 )  # writes labels, status ('confident'/'ambiguous'/'unassigned'), runner_up
 ```
 

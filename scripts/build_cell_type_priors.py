@@ -7,9 +7,12 @@ Sources (all permissive-license CC BY 4.0 or CC0 1.0):
        - lung v1.6     : https://purl.humanatlas.io/asct-b/lung
   2. HGNC Complete Gene Set (CC0 1.0 Public Domain):
        - https://storage.googleapis.com/public-download-files/hgnc/tsv/tsv/hgnc_complete_set.txt
-  3. Cell Ontology (CL, CC BY 4.0) canonical lineage markers for pan-tissue broad
-     compartments (``broad_lineages``) and human PBMC / Bone Marrow immune
-     compartments (``pbmc`` and ``immune`` packs).
+  3. Mouse Genome Informatics (MGI) Official Gene List (CC BY 4.0):
+       - https://www.informatics.jax.org/downloads/reports/MRK_List2.rpt
+  4. Cell Ontology (CL, CC BY 4.0) canonical lineage markers for human
+     (``broad_lineages``, ``pbmc``, ``immune``) and MGI-verified mouse
+     (``broad_lineages_mouse``, ``immune_mouse``, ``pancreas_mouse``,
+     ``brain_mouse``) packs.
 
 Usage:
   python scripts/build_cell_type_priors.py [--cache-dir PATH] [--out-dir PATH]
@@ -26,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 HGNC_URL = "https://storage.googleapis.com/public-download-files/hgnc/tsv/tsv/hgnc_complete_set.txt"
+MGI_URL = "https://www.informatics.jax.org/downloads/reports/MRK_List2.rpt"
 ASCTB_ORGANS = {
     "asctb_pancreas": "pancreas",
     "asctb_lung": "lung",
@@ -174,6 +178,252 @@ CANONICAL_IMMUNE: dict[str, dict[str, Any]] = {
     },
 }
 
+# Canonical mouse Cell Ontology (CL, CC BY 4.0) + official MGI (CC BY 4.0) lineage
+# marker priors using mouse-native orthologs (e.g. Ins1/Ins2, H2-Aa/H2-Ab1, Fcgr4,
+# Ly6c2, Ncr1/Klrb1c, Siglech/Bst2, Lyz2, Hbb-bs/Hba-a1). All symbols are verified
+# against MGI MRK_List2.rpt (Status == 'O', Marker Type == 'Gene') and stable across
+# both mm10 and mm39 annotations.
+CANONICAL_BROAD_LINEAGES_MOUSE: dict[str, dict[str, Any]] = {
+    "Epithelial": {
+        "cl_id": "CL:0000066",
+        "pos": ["Epcam", "Krt8", "Krt18", "Krt19", "Cdh1", "Cldn7"],
+        "neg": ["Ptprc", "Pecam1", "Col1a1", "Pdgfrb"],
+    },
+    "Endothelial": {
+        "cl_id": "CL:0000115",
+        "pos": ["Pecam1", "Cdh5", "Cldn5", "Vwf", "Ramp2", "Emcn", "Kdr"],
+        "neg": ["Ptprc", "Epcam", "Col1a1", "Acta2"],
+    },
+    "Fibroblast / Stromal": {
+        "cl_id": "CL:0000057",
+        "pos": ["Col1a1", "Col1a2", "Col3a1", "Dcn", "Lum", "Pdgfra"],
+        "neg": ["Ptprc", "Epcam", "Pecam1", "Cdh5", "Hbb-bs"],
+    },
+    "Smooth muscle / Mural": {
+        "cl_id": "CL:0000192",
+        "pos": ["Acta2", "Myh11", "Tagln", "Rgs5", "Pdgfrb", "Notch3", "Myl9"],
+        "neg": ["Ptprc", "Epcam", "Pecam1", "Cdh5"],
+    },
+    "T / NK cells": {
+        "cl_id": "CL:0000814",
+        "pos": ["Cd3d", "Cd3e", "Trac", "Il7r", "Nkg7", "Ncr1", "Klrb1c", "Ccl5"],
+        "neg": ["Ms4a1", "Cd79a", "Epcam", "Pecam1", "Col1a1", "Hbb-bs", "Csf1r"],
+    },
+    "B cells": {
+        "cl_id": "CL:0000236",
+        "pos": ["Ms4a1", "Cd79a", "Cd79b", "Cd19", "Bank1", "Pax5"],
+        "neg": ["Cd3d", "Csf1r", "Epcam", "Pecam1", "Col1a1", "Sdc1"],
+    },
+    "Plasma cells": {
+        "cl_id": "CL:0000786",
+        "pos": ["Mzb1", "Sdc1", "Jchain", "Derl3", "Xbp1", "Tnfrsf17", "Igkc"],
+        "neg": ["Cd3d", "Csf1r", "Ms4a1", "Epcam", "Pecam1", "Col1a1"],
+    },
+    "Myeloid": {
+        "cl_id": "CL:0000766",
+        "pos": ["Lyz2", "Cst3", "Csf1r", "Cd68", "C1qa", "Aif1", "Tyrobp", "Fcer1g", "S100a8"],
+        "neg": ["Cd3d", "Cd3e", "Ms4a1", "Epcam", "Pecam1", "Col1a1", "Cpa3"],
+    },
+    "Mast cells": {
+        "cl_id": "CL:0000097",
+        "pos": ["Cpa3", "Mcpt4", "Tpsb2", "Kit", "Ms4a2", "Hdc"],
+        "neg": ["Cd3d", "Ms4a1", "Epcam", "Pecam1", "Col1a1"],
+    },
+    "Erythroid": {
+        "cl_id": "CL:0000764",
+        "pos": ["Hbb-bs", "Hbb-bt", "Hba-a1", "Hba-a2", "Alas2", "Gypa"],
+        "neg": ["Ptprc", "Epcam", "Pecam1", "Col1a1"],
+    },
+    "Neural / Glial": {
+        "cl_id": "CL:0002319",
+        "pos": ["Sox10", "S100b", "Plp1", "Mbp", "Mpz", "Gfap", "Aqp4"],
+        "neg": ["Ptprc", "Epcam", "Pecam1", "Col1a1"],
+    },
+}
+
+CANONICAL_IMMUNE_MOUSE: dict[str, dict[str, Any]] = {
+    "CD4+ T cells": {
+        "cl_id": "CL:0000624",
+        "pos": ["Cd3d", "Cd3e", "Trac", "Il7r", "Cd4", "Cd40lg"],
+        "neg": ["Cd8a", "Cd8b1", "Ms4a1", "Csf1r", "Ncr1", "Klrb1c"],
+    },
+    "CD8+ T cells": {
+        "cl_id": "CL:0000625",
+        "pos": ["Cd3d", "Cd3e", "Trac", "Il7r", "Cd8a", "Cd8b1", "Gzmk"],
+        "neg": ["Cd4", "Ms4a1", "Csf1r", "Ncr1", "Cd19"],
+    },
+    "NK cells": {
+        "cl_id": "CL:0000623",
+        "pos": ["Ncr1", "Klrb1c", "Klrk1", "Klrd1", "Prf1", "Gzmb", "Nkg7", "Ccl5"],
+        "neg": ["Cd3d", "Cd3e", "Ms4a1", "Csf1r", "Cd19"],
+    },
+    "B cells": {
+        "cl_id": "CL:0000236",
+        "pos": ["Ms4a1", "Cd79a", "Cd79b", "Cd19", "Cd74", "H2-Aa", "H2-Ab1", "Pax5"],
+        "neg": ["Cd3d", "Cd3e", "Csf1r", "Ncr1", "Sdc1", "Dntt", "Igll1", "Rag1"],
+    },
+    "B-cell progenitors": {
+        "cl_id": "CL:0000816",
+        "pos": ["Dntt", "Vpreb3", "Igll1", "Rag1", "Rag2", "Cd79a", "Pax5"],
+        "neg": ["Cd3d", "Csf1r", "Hbb-bs", "Sdc1", "Ms4a1"],
+    },
+    "Plasma cells": {
+        "cl_id": "CL:0000786",
+        "pos": ["Mzb1", "Sdc1", "Derl3", "Jchain", "Xbp1", "Tnfrsf17"],
+        "neg": ["Cd3d", "Csf1r", "Ms4a1", "Hbb-bs"],
+    },
+    "Classical Monocytes": {
+        "cl_id": "CL:0000860",
+        "pos": ["Ly6c2", "Ccr2", "Lyz2", "Fn1", "Csf1r", "Itgam", "F13a1"],
+        "neg": ["Cd3d", "Cd3e", "Ms4a1", "Ncr1", "Fcgr4", "Csf3r", "C1qa"],
+    },
+    "Non-classical Monocytes": {
+        "cl_id": "CL:0000875",
+        "pos": ["Fcgr4", "Cx3cr1", "Nr4a1", "Treml4", "Spn", "Csf1r", "Ms4a7"],
+        "neg": ["Cd3d", "Cd3e", "Ms4a1", "Ncr1", "Ly6c2", "Csf3r"],
+    },
+    "Macrophages": {
+        "cl_id": "CL:0000235",
+        "pos": ["Adgre1", "C1qa", "C1qb", "C1qc", "Cd68", "Mrc1", "Apoe", "Csf1r"],
+        "neg": ["Cd3d", "Cd3e", "Ms4a1", "Ncr1", "Csf3r"],
+    },
+    "Neutrophils": {
+        "cl_id": "CL:0000775",
+        "pos": ["S100a8", "S100a9", "Csf3r", "Cxcr2", "Retnlg", "Mmp9", "Ly6g"],
+        "neg": ["Cd3d", "Cd3e", "Ms4a1", "Ncr1", "C1qa", "H2-Aa"],
+    },
+    "Dendritic cells": {
+        "cl_id": "CL:0000451",
+        "pos": ["H2-Aa", "H2-Ab1", "Cd74", "Flt3", "Zbtb46", "Itgax", "Cd209a", "Clec9a"],
+        "neg": ["Cd3d", "Cd3e", "Ms4a1", "Cd19", "Ncr1", "Csf3r", "Siglech"],
+    },
+    "Plasmacytoid dendritic cells": {
+        "cl_id": "CL:0000784",
+        "pos": ["Siglech", "Bst2", "Ccr9", "Irf8", "Tcf4", "Pacsin1"],
+        "neg": ["Cd3d", "Ms4a1", "Ncr1", "Csf3r", "S100a8"],
+    },
+    "Erythroid": {
+        "cl_id": "CL:0000764",
+        "pos": ["Hbb-bs", "Hbb-bt", "Hba-a1", "Hba-a2", "Alas2", "Gypa", "Tfrc", "Klf1", "Gata1"],
+        "neg": ["Ptprc", "Cd3d", "Ms4a1", "Csf1r", "Mpo"],
+    },
+    "HSPCs": {
+        "cl_id": "CL:0000037",
+        "pos": ["Cd34", "Kit", "Ly6a", "Hlf", "Mecom", "Procr"],
+        "neg": ["Cd3d", "Ms4a1", "Csf3r", "Ncr1", "Hbb-bs"],
+    },
+    "Megakaryocyte progenitors": {
+        "cl_id": "CL:0000553",
+        "pos": ["Pf4", "Ppbp", "Itga2b", "Gp9", "Clec1b", "Gata2"],
+        "neg": ["Cd3d", "Ms4a1", "Csf3r"],
+    },
+}
+
+CANONICAL_PANCREAS_MOUSE: dict[str, dict[str, Any]] = {
+    # Secreted hormones (Ins1/Ins2/Gcg/Sst/Ppy/Ghrl) and digestive enzymes (Prss2/Cpa1)
+    # are intentionally excluded from `neg` lists because droplet pancreas libraries carry
+    # strong ambient RNA for secreted transcripts; only cell-intrinsic lineage markers are
+    # used for negative exclusions.
+    "Beta cells": {
+        "cl_id": "CL:0000169",
+        "pos": ["Ins1", "Ins2", "Iapp", "Slc2a2", "Nkx6-1", "G6pc2", "Pdx1"],
+        "neg": ["Krt19", "Sox9", "Pecam1", "Col1a1", "Ptprc"],
+    },
+    "Alpha cells": {
+        "cl_id": "CL:0000171",
+        "pos": ["Gcg", "Ttr", "Arx", "Irx2", "Mafb", "Slc7a2"],
+        "neg": ["Krt19", "Sox9", "Pecam1", "Col1a1", "Ptprc"],
+    },
+    "Delta cells": {
+        "cl_id": "CL:0000173",
+        "pos": ["Sst", "Hhex", "Rbp4"],
+        "neg": ["Krt19", "Sox9", "Pecam1", "Col1a1", "Ptprc"],
+    },
+    "PP cells": {
+        "cl_id": "CL:0002275",
+        "pos": ["Ppy", "Sertm1", "Etv1", "Meis2"],
+        "neg": ["Krt19", "Sox9", "Pecam1", "Col1a1", "Ptprc"],
+    },
+    "Epsilon cells": {
+        "cl_id": "CL:0005019",
+        "pos": ["Ghrl", "Mboat4", "Arx"],
+        "neg": ["Krt19", "Sox9", "Pecam1", "Col1a1", "Ptprc"],
+    },
+    "Acinar cells": {
+        "cl_id": "CL:0002064",
+        "pos": ["Prss2", "Cpa1", "Ctrb1", "Pnlip", "Cela2a", "Amy2a5"],
+        "neg": ["Krt19", "Sox9", "Pecam1", "Col1a1", "Ptprc"],
+    },
+    "Ductal cells": {
+        "cl_id": "CL:0002079",
+        "pos": ["Krt19", "Sox9", "Spp1", "Cftr", "Onecut1", "Krt8"],
+        "neg": ["Pecam1", "Col1a1", "Ptprc"],
+    },
+    "Endothelial cells": {
+        "cl_id": "CL:0000115",
+        "pos": ["Pecam1", "Cdh5", "Cldn5", "Kdr", "Flt1", "Emcn"],
+        "neg": ["Epcam", "Ptprc", "Col1a1"],
+    },
+    "Stellate / Mesenchymal cells": {
+        "cl_id": "CL:0002410",
+        "pos": ["Col1a1", "Col1a2", "Pdgfrb", "Pdgfra", "Rgs5", "Dcn", "Acta2"],
+        "neg": ["Epcam", "Pecam1", "Ptprc"],
+    },
+    "Immune cells": {
+        "cl_id": "CL:0000738",
+        "pos": ["Ptprc", "Lyz2", "Cd68", "C1qa", "Cd3e", "Cd79a", "H2-Aa"],
+        "neg": ["Epcam", "Pecam1", "Col1a1"],
+    },
+}
+
+CANONICAL_BRAIN_MOUSE: dict[str, dict[str, Any]] = {
+    "Excitatory neurons": {
+        "cl_id": "CL:0008030",
+        "pos": ["Slc17a7", "Satb2", "Neurod6", "Camk2a", "Tbr1", "Snap25", "Syt1"],
+        "neg": ["Gad1", "Gad2", "Slc32a1", "Aqp4", "Plp1", "Pdgfra", "Cx3cr1", "Cldn5"],
+    },
+    "Inhibitory neurons": {
+        "cl_id": "CL:0000498",
+        "pos": ["Gad1", "Gad2", "Slc32a1", "Dlx1", "Dlx2", "Snap25", "Syt1"],
+        "neg": ["Slc17a7", "Neurod6", "Aqp4", "Plp1", "Pdgfra", "Cx3cr1", "Cldn5"],
+    },
+    "Astrocytes": {
+        "cl_id": "CL:0000127",
+        "pos": ["Aqp4", "Aldh1l1", "Slc1a3", "Slc1a2", "Gja1", "Gfap", "Sox9"],
+        "neg": ["Snap25", "Plp1", "Mog", "Pdgfra", "Cx3cr1", "Cldn5", "Pdgfrb"],
+    },
+    "Oligodendrocytes": {
+        "cl_id": "CL:0000128",
+        "pos": ["Plp1", "Mbp", "Mog", "Mag", "Mobp", "Cnp"],
+        "neg": ["Snap25", "Aqp4", "Pdgfra", "Cspg4", "Cx3cr1", "Cldn5"],
+    },
+    "Oligodendrocyte precursor cells": {
+        "cl_id": "CL:0002453",
+        "pos": ["Pdgfra", "Cspg4", "Vcan", "Olig1", "Olig2", "Sox10"],
+        "neg": ["Mog", "Mag", "Mobp", "Aqp4", "Snap25", "Cx3cr1", "Cldn5"],
+    },
+    "Microglia": {
+        "cl_id": "CL:0000129",
+        "pos": ["Cx3cr1", "P2ry12", "Tmem119", "Hexb", "C1qa", "Csf1r", "Aif1"],
+        "neg": ["Snap25", "Aqp4", "Plp1", "Cldn5", "Pdgfrb", "Cd3e"],
+    },
+    "Endothelial cells": {
+        "cl_id": "CL:0000115",
+        "pos": ["Cldn5", "Pecam1", "Flt1", "Kdr", "Cdh5", "Ly6c1"],
+        "neg": ["Snap25", "Aqp4", "Plp1", "Cx3cr1", "Pdgfrb"],
+    },
+    "Mural / Pericytes": {
+        "cl_id": "CL:0000669",
+        "pos": ["Pdgfrb", "Rgs5", "Vtn", "Acta2", "Tagln", "Notch3"],
+        "neg": ["Cldn5", "Pecam1", "Snap25", "Aqp4", "Plp1", "Cx3cr1"],
+    },
+    "Ependymal cells": {
+        "cl_id": "CL:0000065",
+        "pos": ["Foxj1", "Tmem212", "Dynlrb2", "Rsph1", "Rarres2", "Hydin"],
+        "neg": ["Snap25", "Plp1", "Cx3cr1", "Cldn5", "Pdgfrb"],
+    },
+}
+
 
 def _load_hgnc_map(cache_dir: Path) -> tuple[dict[str, str], dict[str, str]]:
     hgnc_path = cache_dir / "hgnc_complete_set.txt"
@@ -195,6 +445,21 @@ def _load_hgnc_map(cache_dir: Path) -> tuple[dict[str, str], dict[str, str]]:
                         if alias and alias.upper() not in alias_to_sym:
                             alias_to_sym[alias.upper()] = sym
     return id_to_sym, alias_to_sym
+
+
+def _load_mgi_symbols(cache_dir: Path) -> set[str]:
+    mgi_path = cache_dir / "MRK_List2.rpt"
+    if not mgi_path.exists():
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        urllib.request.urlretrieve(MGI_URL, mgi_path)
+    official: set[str] = set()
+    with mgi_path.open("r", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh, delimiter="\t"):
+            if row.get("Status") == "O" and row.get("Marker Type") == "Gene":
+                sym = row.get("Marker Symbol", "").strip()
+                if sym:
+                    official.add(sym)
+    return official
 
 
 def _fetch_asctb_json(organ: str, cache_dir: Path) -> dict[str, Any]:
@@ -293,8 +558,18 @@ def _build_asctb_pack(
 
 
 def _build_canonical_pack(
-    name: str, title: str, entries: dict[str, dict[str, Any]]
+    name: str,
+    title: str,
+    entries: dict[str, dict[str, Any]],
+    *,
+    species: str = "human",
+    valid_symbols: set[str] | None = None,
 ) -> dict[str, Any]:
+    if valid_symbols is not None:
+        all_genes = sorted({g for info in entries.values() for g in info["pos"] + info["neg"]})
+        missing = [g for g in all_genes if g not in valid_symbols]
+        if missing:
+            raise ValueError(f"Pack {name!r} ({species}) contains unverified symbols: {missing}")
     cell_types = {
         lbl: {
             "cl_id": info["cl_id"],
@@ -303,17 +578,23 @@ def _build_canonical_pack(
         }
         for lbl, info in entries.items()
     }
+    build_params: dict[str, Any] = {"has_negatives": True}
+    if species == "mouse":
+        source = "Cell Ontology + MGI canonical markers (PathVelo)"
+        build_params["mgi_verified"] = valid_symbols is not None
+    else:
+        source = "Cell Ontology canonical markers (PathVelo)"
     return {
         "format": "pathvelo_cell_type_prior_v1",
         "name": name,
-        "source": "Cell Ontology canonical markers (PathVelo)",
+        "source": source,
         "source_url": "https://obophenotype.github.io/cell-ontology/",
         "title": title,
-        "species": "human",
+        "species": species,
         "version": "1.0",
         "license": "CC BY 4.0",
         "license_url": "https://creativecommons.org/licenses/by/4.0/",
-        "build_params": {"has_negatives": True},
+        "build_params": build_params,
         "cell_types": cell_types,
     }
 
@@ -337,6 +618,7 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     id_to_sym, alias_to_sym = _load_hgnc_map(args.cache_dir)
+    mgi_symbols = _load_mgi_symbols(args.cache_dir)
 
     for pack_name, organ in ASCTB_ORGANS.items():
         raw = _fetch_asctb_json(organ, args.cache_dir)
@@ -345,23 +627,55 @@ def main() -> None:
         dest.write_text(json.dumps(pack, indent=2) + "\n", encoding="utf-8")
         print(f"Wrote {dest.name}: {len(pack['cell_types'])} cell types ({pack['version']})")
 
-    for pack_name, title, entries in [
+    for pack_name, title, entries, species in [
         (
             "broad_lineages",
             "Human pan-tissue broad cell lineages (Cell Ontology)",
             CANONICAL_BROAD_LINEAGES,
+            "human",
         ),
-        ("pbmc", "Human PBMC canonical lineages (Cell Ontology)", CANONICAL_PBMC),
+        ("pbmc", "Human PBMC canonical lineages (Cell Ontology)", CANONICAL_PBMC, "human"),
         (
             "immune",
             "Human PBMC and bone marrow immune lineages (Cell Ontology)",
             CANONICAL_IMMUNE,
+            "human",
+        ),
+        (
+            "broad_lineages_mouse",
+            "Mouse pan-tissue broad cell lineages (Cell Ontology + MGI)",
+            CANONICAL_BROAD_LINEAGES_MOUSE,
+            "mouse",
+        ),
+        (
+            "immune_mouse",
+            "Mouse blood, spleen, tissue, and bone marrow immune lineages (Cell Ontology + MGI)",
+            CANONICAL_IMMUNE_MOUSE,
+            "mouse",
+        ),
+        (
+            "pancreas_mouse",
+            "Mouse pancreas endocrine, exocrine, and stromal lineages (Cell Ontology + MGI)",
+            CANONICAL_PANCREAS_MOUSE,
+            "mouse",
+        ),
+        (
+            "brain_mouse",
+            "Mouse brain neuronal, glial, vascular, and ependymal lineages (Cell Ontology + MGI)",
+            CANONICAL_BRAIN_MOUSE,
+            "mouse",
         ),
     ]:
-        pack = _build_canonical_pack(pack_name, title, entries)
+        pack = _build_canonical_pack(
+            pack_name,
+            title,
+            entries,
+            species=species,
+            valid_symbols=mgi_symbols if species == "mouse" else None,
+        )
         dest = args.out_dir / f"{pack_name}.json"
         dest.write_text(json.dumps(pack, indent=2) + "\n", encoding="utf-8")
-        print(f"Wrote {dest.name}: {len(pack['cell_types'])} cell types")
+        print(f"Wrote {dest.name} ({species}): {len(pack['cell_types'])} cell types")
 
 
 if __name__ == "__main__":

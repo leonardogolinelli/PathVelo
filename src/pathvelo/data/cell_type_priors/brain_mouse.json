@@ -1,0 +1,195 @@
+{
+  "format": "pathvelo_cell_type_prior_v1",
+  "name": "brain_mouse",
+  "source": "Cell Ontology + MGI canonical markers (PathVelo)",
+  "source_url": "https://obophenotype.github.io/cell-ontology/",
+  "title": "Mouse brain neuronal, glial, vascular, and ependymal lineages (Cell Ontology + MGI)",
+  "species": "mouse",
+  "version": "1.0",
+  "license": "CC BY 4.0",
+  "license_url": "https://creativecommons.org/licenses/by/4.0/",
+  "build_params": {
+    "has_negatives": true,
+    "mgi_verified": true
+  },
+  "cell_types": {
+    "Excitatory neurons": {
+      "cl_id": "CL:0008030",
+      "pos": [
+        "Slc17a7",
+        "Satb2",
+        "Neurod6",
+        "Camk2a",
+        "Tbr1",
+        "Snap25",
+        "Syt1"
+      ],
+      "neg": [
+        "Gad1",
+        "Gad2",
+        "Slc32a1",
+        "Aqp4",
+        "Plp1",
+        "Pdgfra",
+        "Cx3cr1",
+        "Cldn5"
+      ]
+    },
+    "Inhibitory neurons": {
+      "cl_id": "CL:0000498",
+      "pos": [
+        "Gad1",
+        "Gad2",
+        "Slc32a1",
+        "Dlx1",
+        "Dlx2",
+        "Snap25",
+        "Syt1"
+      ],
+      "neg": [
+        "Slc17a7",
+        "Neurod6",
+        "Aqp4",
+        "Plp1",
+        "Pdgfra",
+        "Cx3cr1",
+        "Cldn5"
+      ]
+    },
+    "Astrocytes": {
+      "cl_id": "CL:0000127",
+      "pos": [
+        "Aqp4",
+        "Aldh1l1",
+        "Slc1a3",
+        "Slc1a2",
+        "Gja1",
+        "Gfap",
+        "Sox9"
+      ],
+      "neg": [
+        "Snap25",
+        "Plp1",
+        "Mog",
+        "Pdgfra",
+        "Cx3cr1",
+        "Cldn5",
+        "Pdgfrb"
+      ]
+    },
+    "Oligodendrocytes": {
+      "cl_id": "CL:0000128",
+      "pos": [
+        "Plp1",
+        "Mbp",
+        "Mog",
+        "Mag",
+        "Mobp",
+        "Cnp"
+      ],
+      "neg": [
+        "Snap25",
+        "Aqp4",
+        "Pdgfra",
+        "Cspg4",
+        "Cx3cr1",
+        "Cldn5"
+      ]
+    },
+    "Oligodendrocyte precursor cells": {
+      "cl_id": "CL:0002453",
+      "pos": [
+        "Pdgfra",
+        "Cspg4",
+        "Vcan",
+        "Olig1",
+        "Olig2",
+        "Sox10"
+      ],
+      "neg": [
+        "Mog",
+        "Mag",
+        "Mobp",
+        "Aqp4",
+        "Snap25",
+        "Cx3cr1",
+        "Cldn5"
+      ]
+    },
+    "Microglia": {
+      "cl_id": "CL:0000129",
+      "pos": [
+        "Cx3cr1",
+        "P2ry12",
+        "Tmem119",
+        "Hexb",
+        "C1qa",
+        "Csf1r",
+        "Aif1"
+      ],
+      "neg": [
+        "Snap25",
+        "Aqp4",
+        "Plp1",
+        "Cldn5",
+        "Pdgfrb",
+        "Cd3e"
+      ]
+    },
+    "Endothelial cells": {
+      "cl_id": "CL:0000115",
+      "pos": [
+        "Cldn5",
+        "Pecam1",
+        "Flt1",
+        "Kdr",
+        "Cdh5",
+        "Ly6c1"
+      ],
+      "neg": [
+        "Snap25",
+        "Aqp4",
+        "Plp1",
+        "Cx3cr1",
+        "Pdgfrb"
+      ]
+    },
+    "Mural / Pericytes": {
+      "cl_id": "CL:0000669",
+      "pos": [
+        "Pdgfrb",
+        "Rgs5",
+        "Vtn",
+        "Acta2",
+        "Tagln",
+        "Notch3"
+      ],
+      "neg": [
+        "Cldn5",
+        "Pecam1",
+        "Snap25",
+        "Aqp4",
+        "Plp1",
+        "Cx3cr1"
+      ]
+    },
+    "Ependymal cells": {
+      "cl_id": "CL:0000065",
+      "pos": [
+        "Foxj1",
+        "Tmem212",
+        "Dynlrb2",
+        "Rsph1",
+        "Rarres2",
+        "Hydin"
+      ],
+      "neg": [
+        "Snap25",
+        "Plp1",
+        "Cx3cr1",
+        "Cldn5",
+        "Pdgfrb"
+      ]
+    }
+  }
+}

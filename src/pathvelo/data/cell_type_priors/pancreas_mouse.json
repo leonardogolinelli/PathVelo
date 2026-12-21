@@ -1,0 +1,184 @@
+{
+  "format": "pathvelo_cell_type_prior_v1",
+  "name": "pancreas_mouse",
+  "source": "Cell Ontology + MGI canonical markers (PathVelo)",
+  "source_url": "https://obophenotype.github.io/cell-ontology/",
+  "title": "Mouse pancreas endocrine, exocrine, and stromal lineages (Cell Ontology + MGI)",
+  "species": "mouse",
+  "version": "1.0",
+  "license": "CC BY 4.0",
+  "license_url": "https://creativecommons.org/licenses/by/4.0/",
+  "build_params": {
+    "has_negatives": true,
+    "mgi_verified": true
+  },
+  "cell_types": {
+    "Beta cells": {
+      "cl_id": "CL:0000169",
+      "pos": [
+        "Ins1",
+        "Ins2",
+        "Iapp",
+        "Slc2a2",
+        "Nkx6-1",
+        "G6pc2",
+        "Pdx1"
+      ],
+      "neg": [
+        "Krt19",
+        "Sox9",
+        "Pecam1",
+        "Col1a1",
+        "Ptprc"
+      ]
+    },
+    "Alpha cells": {
+      "cl_id": "CL:0000171",
+      "pos": [
+        "Gcg",
+        "Ttr",
+        "Arx",
+        "Irx2",
+        "Mafb",
+        "Slc7a2"
+      ],
+      "neg": [
+        "Krt19",
+        "Sox9",
+        "Pecam1",
+        "Col1a1",
+        "Ptprc"
+      ]
+    },
+    "Delta cells": {
+      "cl_id": "CL:0000173",
+      "pos": [
+        "Sst",
+        "Hhex",
+        "Rbp4"
+      ],
+      "neg": [
+        "Krt19",
+        "Sox9",
+        "Pecam1",
+        "Col1a1",
+        "Ptprc"
+      ]
+    },
+    "PP cells": {
+      "cl_id": "CL:0002275",
+      "pos": [
+        "Ppy",
+        "Sertm1",
+        "Etv1",
+        "Meis2"
+      ],
+      "neg": [
+        "Krt19",
+        "Sox9",
+        "Pecam1",
+        "Col1a1",
+        "Ptprc"
+      ]
+    },
+    "Epsilon cells": {
+      "cl_id": "CL:0005019",
+      "pos": [
+        "Ghrl",
+        "Mboat4",
+        "Arx"
+      ],
+      "neg": [
+        "Krt19",
+        "Sox9",
+        "Pecam1",
+        "Col1a1",
+        "Ptprc"
+      ]
+    },
+    "Acinar cells": {
+      "cl_id": "CL:0002064",
+      "pos": [
+        "Prss2",
+        "Cpa1",
+        "Ctrb1",
+        "Pnlip",
+        "Cela2a",
+        "Amy2a5"
+      ],
+      "neg": [
+        "Krt19",
+        "Sox9",
+        "Pecam1",
+        "Col1a1",
+        "Ptprc"
+      ]
+    },
+    "Ductal cells": {
+      "cl_id": "CL:0002079",
+      "pos": [
+        "Krt19",
+        "Sox9",
+        "Spp1",
+        "Cftr",
+        "Onecut1",
+        "Krt8"
+      ],
+      "neg": [
+        "Pecam1",
+        "Col1a1",
+        "Ptprc"
+      ]
+    },
+    "Endothelial cells": {
+      "cl_id": "CL:0000115",
+      "pos": [
+        "Pecam1",
+        "Cdh5",
+        "Cldn5",
+        "Kdr",
+        "Flt1",
+        "Emcn"
+      ],
+      "neg": [
+        "Epcam",
+        "Ptprc",
+        "Col1a1"
+      ]
+    },
+    "Stellate / Mesenchymal cells": {
+      "cl_id": "CL:0002410",
+      "pos": [
+        "Col1a1",
+        "Col1a2",
+        "Pdgfrb",
+        "Pdgfra",
+        "Rgs5",
+        "Dcn",
+        "Acta2"
+      ],
+      "neg": [
+        "Epcam",
+        "Pecam1",
+        "Ptprc"
+      ]
+    },
+    "Immune cells": {
+      "cl_id": "CL:0000738",
+      "pos": [
+        "Ptprc",
+        "Lyz2",
+        "Cd68",
+        "C1qa",
+        "Cd3e",
+        "Cd79a",
+        "H2-Aa"
+      ],
+      "neg": [
+        "Epcam",
+        "Pecam1",
+        "Col1a1"
+      ]
+    }
+  }
+}

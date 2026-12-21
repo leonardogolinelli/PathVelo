@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 from pathlib import Path
 
 import anndata as ad
@@ -122,7 +123,7 @@ def _make_synthetic_tissue_adata(
 
 
 def test_builtin_cell_type_priors_and_asctb_parser(tmp_path: Path):
-    """Bundled CC BY 4.0 priors load offline; parse_asctb_json resolves HGNC & drops subsets."""
+    """Bundled CC BY 4.0 human & mouse priors load offline; parse_asctb_json resolves HGNC."""
     df = pv.pp.list_builtin_cell_type_priors()
     assert set(df["name"]) == {
         "broad_lineages",
@@ -130,17 +131,39 @@ def test_builtin_cell_type_priors_and_asctb_parser(tmp_path: Path):
         "immune",
         "asctb_pancreas",
         "asctb_lung",
+        "broad_lineages_mouse",
+        "immune_mouse",
+        "pancreas_mouse",
+        "brain_mouse",
     }
-    assert (df["species"] == "human").all()
+    assert set(df["species"]) == {"human", "mouse"}
     assert (df["license"] == "CC BY 4.0").all()
     assert (df["n_cell_types"] >= 7).all()
-    # Sources distinguish HuBMAP ASCT+B from Cell Ontology canonical packs.
+
+    # Species filter returns exact subsets and rejects invalid species names.
+    df_h = pv.pp.list_builtin_cell_type_priors(species="human")
+    df_m = pv.pp.list_builtin_cell_type_priors(species="mouse")
+    assert set(df_h["name"]) == {"broad_lineages", "pbmc", "immune", "asctb_pancreas", "asctb_lung"}
+    assert set(df_m["name"]) == {
+        "broad_lineages_mouse",
+        "immune_mouse",
+        "pancreas_mouse",
+        "brain_mouse",
+    }
+    assert (df_h["species"] == "human").all()
+    assert (df_m["species"] == "mouse").all()
+    with pytest.raises(ValueError, match="Unknown species"):
+        pv.pp.list_builtin_cell_type_priors(species="zebrafish")
+
+    # Sources distinguish HuBMAP ASCT+B, human Cell Ontology, and mouse Cell Ontology + MGI.
     src_map = dict(zip(df["name"], df["source"], strict=True))
     assert src_map["asctb_pancreas"] == "HuBMAP ASCT+B"
     assert src_map["asctb_lung"] == "HuBMAP ASCT+B"
     assert "Cell Ontology" in src_map["broad_lineages"]
     assert "Cell Ontology" in src_map["pbmc"]
     assert "Cell Ontology" in src_map["immune"]
+    for mpack in ("broad_lineages_mouse", "immune_mouse", "pancreas_mouse", "brain_mouse"):
+        assert "Cell Ontology" in src_map[mpack] and "MGI" in src_map[mpack]
 
     broad, bmeta = pv.pp.load_builtin_cell_type_prior("broad_lineages", include_metadata=True)
     assert {"Epithelial", "Endothelial", "Fibroblast / Stromal", "Myeloid", "T / NK cells"} <= set(
@@ -161,6 +184,26 @@ def test_builtin_cell_type_priors_and_asctb_parser(tmp_path: Path):
 
     panc = pv.pp.load_builtin_cell_type_prior("asctb_pancreas")
     assert "Beta cell" in panc and "INS" in panc["Beta cell"]["pos"]
+
+    # Mouse packs carry mouse-native orthologs and CC BY 4.0 metadata + CL IDs.
+    panc_m, pm_meta = pv.pp.load_builtin_cell_type_prior("pancreas_mouse", include_metadata=True)
+    assert {"Ins1", "Ins2", "Slc2a2"} <= set(panc_m["Beta cells"]["pos"])
+    assert "Prss2" not in panc_m["Beta cells"]["neg"]  # secreted enzymes stay out of neg
+    assert pm_meta["species"] == "mouse" and pm_meta["license"] == "CC BY 4.0"
+    assert "Beta cells" in pm_meta["cl_ids"]
+
+    imm_m, im_meta = pv.pp.load_builtin_cell_type_prior("immune_mouse", include_metadata=True)
+    assert {"Ncr1", "Klrb1c", "Ccl5"} <= set(imm_m["NK cells"]["pos"])
+    assert {"H2-Aa", "H2-Ab1"} <= set(imm_m["B cells"]["pos"])
+    assert "Fcgr4" in imm_m["Non-classical Monocytes"]["pos"]
+    assert "Siglech" in imm_m["Plasmacytoid dendritic cells"]["pos"]
+    assert im_meta["species"] == "mouse"
+
+    brain_m, bm_meta = pv.pp.load_builtin_cell_type_prior("brain_mouse", include_metadata=True)
+    assert {"Slc17a7", "Gad1", "Aqp4", "Plp1", "Pdgfra", "P2ry12", "Cldn5", "Pdgfrb", "Foxj1"} <= {
+        g for info in brain_m.values() for g in info["pos"]
+    }
+    assert bm_meta["species"] == "mouse"
 
     with pytest.raises(ValueError, match="Unknown built-in cell-type prior"):
         pv.pp.load_builtin_cell_type_prior("nonexistent_organ")
@@ -588,11 +631,60 @@ def test_status_gating_specific_markers_dual_lineage_and_mouse_warning():
     assert st_nkt == ["confident", "confident", "ambiguous"]
     assert ru_nkt[2] == "TypeNK"
 
-    # 3. Species-mismatch warning when scoring a built-in human pack against mouse gene symbols.
+    # 3. Bidirectional species-mismatch warnings and clean matched mouse scoring.
     ad_mouse = ad.AnnData(
-        X=np.tile(np.array([[2.5, 2.5, 2.5, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32), (6, 1))
+        X=np.array(
+            [
+                [3.0, 3.0, 3.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [3.0, 3.0, 3.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 3.0, 3.0, 3.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 3.0, 3.0, 3.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 3.0, 3.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 3.0, 3.0],
+            ],
+            dtype=np.float32,
+        )
     )
-    ad_mouse.var_names = ["Cd3d", "Cd3e", "Il7r", "Ins1", "Ins2", "H2-Aa", "Ptprc"]
+    ad_mouse.var_names = [
+        "Ins1",
+        "Ins2",
+        "Slc2a2",
+        "G6pc2",
+        "Gcg",
+        "Arx",
+        "Irx2",
+        "Prss2",
+        "Cpa1",
+        "Ctrb1",
+    ]
     ad_mouse.uns["log1p"] = {"base": None}
-    with pytest.warns(UserWarning, match="mouse-style gene symbols"):
-        pv.tl.annotate_cell_types(ad_mouse, "pbmc", use_rep=None, ambient_correction=False)
+    # Human pack on mouse symbols warns and recommends the built-in mouse pack.
+    with pytest.warns(UserWarning, match="mouse-style gene symbols.*pancreas_mouse"):
+        pv.tl.annotate_cell_types(
+            ad_mouse, "asctb_pancreas", use_rep=None, ambient_correction=False
+        )
+    # Matching mouse pack scores accurately without any species-mismatch warning.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        pv.tl.annotate_cell_types(
+            ad_mouse, "pancreas_mouse", use_rep=None, ambient_correction=False
+        )
+    assert not any("species='mouse'" in str(w.message) for w in caught)
+    assert ad_mouse.obs["pathvelo_cell_type"].astype(str).tolist() == [
+        "Beta cells",
+        "Beta cells",
+        "Alpha cells",
+        "Alpha cells",
+        "Acinar cells",
+        "Acinar cells",
+    ]
+    assert (ad_mouse.obs["pathvelo_cell_type_status"].astype(str) == "confident").all()
+
+    # Mouse pack on human ALL-CAPS symbols warns and recommends the built-in human pack.
+    ad_human = ad.AnnData(
+        X=np.tile(np.array([[2.5, 2.5, 2.5, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32), (4, 1))
+    )
+    ad_human.var_names = ["CD3D", "CD3E", "IL7R", "HLA-DRA", "HLA-DPB1", "MS4A1", "PTPRC"]
+    ad_human.uns["log1p"] = {"base": None}
+    with pytest.warns(UserWarning, match="human-style ALL-CAPS gene symbols.*'immune'"):
+        pv.tl.annotate_cell_types(ad_human, "immune_mouse", use_rep=None, ambient_correction=False)

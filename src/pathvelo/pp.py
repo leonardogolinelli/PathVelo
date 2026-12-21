@@ -41,6 +41,10 @@ BUILTIN_CELL_TYPE_PRIORS: dict[str, str] = {
     "immune": "immune.json",
     "asctb_pancreas": "asctb_pancreas.json",
     "asctb_lung": "asctb_lung.json",
+    "broad_lineages_mouse": "broad_lineages_mouse.json",
+    "immune_mouse": "immune_mouse.json",
+    "pancreas_mouse": "pancreas_mouse.json",
+    "brain_mouse": "brain_mouse.json",
 }
 
 
@@ -132,17 +136,32 @@ def _read_builtin_prior_payload(name: str) -> dict[str, Any]:
         return json.loads(path.read_text(encoding="utf-8"))
 
 
-def list_builtin_cell_type_priors() -> pd.DataFrame:
+def list_builtin_cell_type_priors(*, species: str | None = None) -> pd.DataFrame:
     """Return metadata for PathVelo's bundled offline CC BY 4.0 cell-type priors.
 
-    Any name in the returned ``name`` column (``"broad_lineages"``, ``"pbmc"``,
-    ``"immune"``, ``"asctb_pancreas"``, ``"asctb_lung"``) can be passed directly
-    to :func:`load_builtin_cell_type_prior` or :func:`pathvelo.tl.annotate_cell_types`
+    Any name in the returned ``name`` column (human: ``"broad_lineages"``,
+    ``"pbmc"``, ``"immune"``, ``"asctb_pancreas"``, ``"asctb_lung"``; mouse:
+    ``"broad_lineages_mouse"``, ``"immune_mouse"``, ``"pancreas_mouse"``,
+    ``"brain_mouse"``) can be passed directly to
+    :func:`load_builtin_cell_type_prior` or :func:`pathvelo.tl.annotate_cell_types`
     without internet access.
+
+    Parameters
+    ----------
+    species
+        Optional filter: ``None`` (default, all packs), ``"human"``, or ``"mouse"``.
     """
+    sp_filter: str | None = None
+    if species is not None:
+        sp_filter = str(species).strip().lower()
+        if sp_filter not in ("human", "mouse"):
+            raise ValueError(f"Unknown species {species!r}; choose 'human', 'mouse', or None.")
     rows = []
     for name in BUILTIN_CELL_TYPE_PRIORS:
         payload = _read_builtin_prior_payload(name)
+        pack_species = str(payload.get("species", "human"))
+        if sp_filter is not None and pack_species.lower() != sp_filter:
+            continue
         cts = payload.get("cell_types", {})
         all_genes = {
             g
@@ -153,7 +172,7 @@ def list_builtin_cell_type_priors() -> pd.DataFrame:
         rows.append(
             {
                 "name": name,
-                "species": str(payload.get("species", "human")),
+                "species": pack_species,
                 "n_cell_types": len(cts),
                 "n_genes": len(all_genes),
                 "has_negatives": has_neg,
@@ -176,8 +195,9 @@ def load_builtin_cell_type_prior(
     ----------
     name
         One of ``"broad_lineages"``, ``"pbmc"``, ``"immune"``,
-        ``"asctb_pancreas"``, or ``"asctb_lung"``
-        (see :func:`list_builtin_cell_type_priors`).
+        ``"asctb_pancreas"``, ``"asctb_lung"`` (human) or
+        ``"broad_lineages_mouse"``, ``"immune_mouse"``, ``"pancreas_mouse"``,
+        ``"brain_mouse"`` (mouse; see :func:`list_builtin_cell_type_priors`).
     include_metadata
         If ``True``, return ``(prior_dict, metadata)`` including species, source,
         version, license, and Cell Ontology ``cl_id`` mappings.

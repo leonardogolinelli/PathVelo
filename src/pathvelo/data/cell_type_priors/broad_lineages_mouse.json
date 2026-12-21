@@ -1,0 +1,225 @@
+{
+  "format": "pathvelo_cell_type_prior_v1",
+  "name": "broad_lineages_mouse",
+  "source": "Cell Ontology + MGI canonical markers (PathVelo)",
+  "source_url": "https://obophenotype.github.io/cell-ontology/",
+  "title": "Mouse pan-tissue broad cell lineages (Cell Ontology + MGI)",
+  "species": "mouse",
+  "version": "1.0",
+  "license": "CC BY 4.0",
+  "license_url": "https://creativecommons.org/licenses/by/4.0/",
+  "build_params": {
+    "has_negatives": true,
+    "mgi_verified": true
+  },
+  "cell_types": {
+    "Epithelial": {
+      "cl_id": "CL:0000066",
+      "pos": [
+        "Epcam",
+        "Krt8",
+        "Krt18",
+        "Krt19",
+        "Cdh1",
+        "Cldn7"
+      ],
+      "neg": [
+        "Ptprc",
+        "Pecam1",
+        "Col1a1",
+        "Pdgfrb"
+      ]
+    },
+    "Endothelial": {
+      "cl_id": "CL:0000115",
+      "pos": [
+        "Pecam1",
+        "Cdh5",
+        "Cldn5",
+        "Vwf",
+        "Ramp2",
+        "Emcn",
+        "Kdr"
+      ],
+      "neg": [
+        "Ptprc",
+        "Epcam",
+        "Col1a1",
+        "Acta2"
+      ]
+    },
+    "Fibroblast / Stromal": {
+      "cl_id": "CL:0000057",
+      "pos": [
+        "Col1a1",
+        "Col1a2",
+        "Col3a1",
+        "Dcn",
+        "Lum",
+        "Pdgfra"
+      ],
+      "neg": [
+        "Ptprc",
+        "Epcam",
+        "Pecam1",
+        "Cdh5",
+        "Hbb-bs"
+      ]
+    },
+    "Smooth muscle / Mural": {
+      "cl_id": "CL:0000192",
+      "pos": [
+        "Acta2",
+        "Myh11",
+        "Tagln",
+        "Rgs5",
+        "Pdgfrb",
+        "Notch3",
+        "Myl9"
+      ],
+      "neg": [
+        "Ptprc",
+        "Epcam",
+        "Pecam1",
+        "Cdh5"
+      ]
+    },
+    "T / NK cells": {
+      "cl_id": "CL:0000814",
+      "pos": [
+        "Cd3d",
+        "Cd3e",
+        "Trac",
+        "Il7r",
+        "Nkg7",
+        "Ncr1",
+        "Klrb1c",
+        "Ccl5"
+      ],
+      "neg": [
+        "Ms4a1",
+        "Cd79a",
+        "Epcam",
+        "Pecam1",
+        "Col1a1",
+        "Hbb-bs",
+        "Csf1r"
+      ]
+    },
+    "B cells": {
+      "cl_id": "CL:0000236",
+      "pos": [
+        "Ms4a1",
+        "Cd79a",
+        "Cd79b",
+        "Cd19",
+        "Bank1",
+        "Pax5"
+      ],
+      "neg": [
+        "Cd3d",
+        "Csf1r",
+        "Epcam",
+        "Pecam1",
+        "Col1a1",
+        "Sdc1"
+      ]
+    },
+    "Plasma cells": {
+      "cl_id": "CL:0000786",
+      "pos": [
+        "Mzb1",
+        "Sdc1",
+        "Jchain",
+        "Derl3",
+        "Xbp1",
+        "Tnfrsf17",
+        "Igkc"
+      ],
+      "neg": [
+        "Cd3d",
+        "Csf1r",
+        "Ms4a1",
+        "Epcam",
+        "Pecam1",
+        "Col1a1"
+      ]
+    },
+    "Myeloid": {
+      "cl_id": "CL:0000766",
+      "pos": [
+        "Lyz2",
+        "Cst3",
+        "Csf1r",
+        "Cd68",
+        "C1qa",
+        "Aif1",
+        "Tyrobp",
+        "Fcer1g",
+        "S100a8"
+      ],
+      "neg": [
+        "Cd3d",
+        "Cd3e",
+        "Ms4a1",
+        "Epcam",
+        "Pecam1",
+        "Col1a1",
+        "Cpa3"
+      ]
+    },
+    "Mast cells": {
+      "cl_id": "CL:0000097",
+      "pos": [
+        "Cpa3",
+        "Mcpt4",
+        "Tpsb2",
+        "Kit",
+        "Ms4a2",
+        "Hdc"
+      ],
+      "neg": [
+        "Cd3d",
+        "Ms4a1",
+        "Epcam",
+        "Pecam1",
+        "Col1a1"
+      ]
+    },
+    "Erythroid": {
+      "cl_id": "CL:0000764",
+      "pos": [
+        "Hbb-bs",
+        "Hbb-bt",
+        "Hba-a1",
+        "Hba-a2",
+        "Alas2",
+        "Gypa"
+      ],
+      "neg": [
+        "Ptprc",
+        "Epcam",
+        "Pecam1",
+        "Col1a1"
+      ]
+    },
+    "Neural / Glial": {
+      "cl_id": "CL:0002319",
+      "pos": [
+        "Sox10",
+        "S100b",
+        "Plp1",
+        "Mbp",
+        "Mpz",
+        "Gfap",
+        "Aqp4"
+      ],
+      "neg": [
+        "Ptprc",
+        "Epcam",
+        "Pecam1",
+        "Col1a1"
+      ]
+    }
+  }
+}

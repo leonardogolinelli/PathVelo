@@ -1,0 +1,310 @@
+{
+  "format": "pathvelo_cell_type_prior_v1",
+  "name": "immune_mouse",
+  "source": "Cell Ontology + MGI canonical markers (PathVelo)",
+  "source_url": "https://obophenotype.github.io/cell-ontology/",
+  "title": "Mouse blood, spleen, tissue, and bone marrow immune lineages (Cell Ontology + MGI)",
+  "species": "mouse",
+  "version": "1.0",
+  "license": "CC BY 4.0",
+  "license_url": "https://creativecommons.org/licenses/by/4.0/",
+  "build_params": {
+    "has_negatives": true,
+    "mgi_verified": true
+  },
+  "cell_types": {
+    "CD4+ T cells": {
+      "cl_id": "CL:0000624",
+      "pos": [
+        "Cd3d",
+        "Cd3e",
+        "Trac",
+        "Il7r",
+        "Cd4",
+        "Cd40lg"
+      ],
+      "neg": [
+        "Cd8a",
+        "Cd8b1",
+        "Ms4a1",
+        "Csf1r",
+        "Ncr1",
+        "Klrb1c"
+      ]
+    },
+    "CD8+ T cells": {
+      "cl_id": "CL:0000625",
+      "pos": [
+        "Cd3d",
+        "Cd3e",
+        "Trac",
+        "Il7r",
+        "Cd8a",
+        "Cd8b1",
+        "Gzmk"
+      ],
+      "neg": [
+        "Cd4",
+        "Ms4a1",
+        "Csf1r",
+        "Ncr1",
+        "Cd19"
+      ]
+    },
+    "NK cells": {
+      "cl_id": "CL:0000623",
+      "pos": [
+        "Ncr1",
+        "Klrb1c",
+        "Klrk1",
+        "Klrd1",
+        "Prf1",
+        "Gzmb",
+        "Nkg7",
+        "Ccl5"
+      ],
+      "neg": [
+        "Cd3d",
+        "Cd3e",
+        "Ms4a1",
+        "Csf1r",
+        "Cd19"
+      ]
+    },
+    "B cells": {
+      "cl_id": "CL:0000236",
+      "pos": [
+        "Ms4a1",
+        "Cd79a",
+        "Cd79b",
+        "Cd19",
+        "Cd74",
+        "H2-Aa",
+        "H2-Ab1",
+        "Pax5"
+      ],
+      "neg": [
+        "Cd3d",
+        "Cd3e",
+        "Csf1r",
+        "Ncr1",
+        "Sdc1",
+        "Dntt",
+        "Igll1",
+        "Rag1"
+      ]
+    },
+    "B-cell progenitors": {
+      "cl_id": "CL:0000816",
+      "pos": [
+        "Dntt",
+        "Vpreb3",
+        "Igll1",
+        "Rag1",
+        "Rag2",
+        "Cd79a",
+        "Pax5"
+      ],
+      "neg": [
+        "Cd3d",
+        "Csf1r",
+        "Hbb-bs",
+        "Sdc1",
+        "Ms4a1"
+      ]
+    },
+    "Plasma cells": {
+      "cl_id": "CL:0000786",
+      "pos": [
+        "Mzb1",
+        "Sdc1",
+        "Derl3",
+        "Jchain",
+        "Xbp1",
+        "Tnfrsf17"
+      ],
+      "neg": [
+        "Cd3d",
+        "Csf1r",
+        "Ms4a1",
+        "Hbb-bs"
+      ]
+    },
+    "Classical Monocytes": {
+      "cl_id": "CL:0000860",
+      "pos": [
+        "Ly6c2",
+        "Ccr2",
+        "Lyz2",
+        "Fn1",
+        "Csf1r",
+        "Itgam",
+        "F13a1"
+      ],
+      "neg": [
+        "Cd3d",
+        "Cd3e",
+        "Ms4a1",
+        "Ncr1",
+        "Fcgr4",
+        "Csf3r",
+        "C1qa"
+      ]
+    },
+    "Non-classical Monocytes": {
+      "cl_id": "CL:0000875",
+      "pos": [
+        "Fcgr4",
+        "Cx3cr1",
+        "Nr4a1",
+        "Treml4",
+        "Spn",
+        "Csf1r",
+        "Ms4a7"
+      ],
+      "neg": [
+        "Cd3d",
+        "Cd3e",
+        "Ms4a1",
+        "Ncr1",
+        "Ly6c2",
+        "Csf3r"
+      ]
+    },
+    "Macrophages": {
+      "cl_id": "CL:0000235",
+      "pos": [
+        "Adgre1",
+        "C1qa",
+        "C1qb",
+        "C1qc",
+        "Cd68",
+        "Mrc1",
+        "Apoe",
+        "Csf1r"
+      ],
+      "neg": [
+        "Cd3d",
+        "Cd3e",
+        "Ms4a1",
+        "Ncr1",
+        "Csf3r"
+      ]
+    },
+    "Neutrophils": {
+      "cl_id": "CL:0000775",
+      "pos": [
+        "S100a8",
+        "S100a9",
+        "Csf3r",
+        "Cxcr2",
+        "Retnlg",
+        "Mmp9",
+        "Ly6g"
+      ],
+      "neg": [
+        "Cd3d",
+        "Cd3e",
+        "Ms4a1",
+        "Ncr1",
+        "C1qa",
+        "H2-Aa"
+      ]
+    },
+    "Dendritic cells": {
+      "cl_id": "CL:0000451",
+      "pos": [
+        "H2-Aa",
+        "H2-Ab1",
+        "Cd74",
+        "Flt3",
+        "Zbtb46",
+        "Itgax",
+        "Cd209a",
+        "Clec9a"
+      ],
+      "neg": [
+        "Cd3d",
+        "Cd3e",
+        "Ms4a1",
+        "Cd19",
+        "Ncr1",
+        "Csf3r",
+        "Siglech"
+      ]
+    },
+    "Plasmacytoid dendritic cells": {
+      "cl_id": "CL:0000784",
+      "pos": [
+        "Siglech",
+        "Bst2",
+        "Ccr9",
+        "Irf8",
+        "Tcf4",
+        "Pacsin1"
+      ],
+      "neg": [
+        "Cd3d",
+        "Ms4a1",
+        "Ncr1",
+        "Csf3r",
+        "S100a8"
+      ]
+    },
+    "Erythroid": {
+      "cl_id": "CL:0000764",
+      "pos": [
+        "Hbb-bs",
+        "Hbb-bt",
+        "Hba-a1",
+        "Hba-a2",
+        "Alas2",
+        "Gypa",
+        "Tfrc",
+        "Klf1",
+        "Gata1"
+      ],
+      "neg": [
+        "Ptprc",
+        "Cd3d",
+        "Ms4a1",
+        "Csf1r",
+        "Mpo"
+      ]
+    },
+    "HSPCs": {
+      "cl_id": "CL:0000037",
+      "pos": [
+        "Cd34",
+        "Kit",
+        "Ly6a",
+        "Hlf",
+        "Mecom",
+        "Procr"
+      ],
+      "neg": [
+        "Cd3d",
+        "Ms4a1",
+        "Csf3r",
+        "Ncr1",
+        "Hbb-bs"
+      ]
+    },
+    "Megakaryocyte progenitors": {
+      "cl_id": "CL:0000553",
+      "pos": [
+        "Pf4",
+        "Ppbp",
+        "Itga2b",
+        "Gp9",
+        "Clec1b",
+        "Gata2"
+      ],
+      "neg": [
+        "Cd3d",
+        "Ms4a1",
+        "Csf3r"
+      ]
+    }
+  }
+}

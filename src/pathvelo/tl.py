@@ -648,6 +648,20 @@ _HUMAN_UPPER_RE = re.compile(r"^[A-Z][A-Z0-9.-]+$")
 _MOUSE_ORTHOLOG_SIGNATURES = frozenset(
     {"Ins1", "Ins2", "H2-Aa", "H2-Ab1", "H2-Eb1", "H2-D1", "H2-K1", "Ly6c1", "Ly6c2", "Fcgr4"}
 )
+_HUMAN_ORTHOLOG_SIGNATURES = frozenset(
+    {"INS", "HLA-DRA", "HLA-DRB1", "HLA-DPB1", "HLA-DQA1", "GNLY", "LILRA4", "FCGR3A", "TPSAB1"}
+)
+_HUMAN_TO_MOUSE_PRIOR: dict[str, str] = {
+    "broad_lineages": "broad_lineages_mouse",
+    "pbmc": "immune_mouse",
+    "immune": "immune_mouse",
+    "asctb_pancreas": "pancreas_mouse",
+}
+_MOUSE_TO_HUMAN_PRIOR: dict[str, str] = {
+    "broad_lineages_mouse": "broad_lineages",
+    "immune_mouse": "immune",
+    "pancreas_mouse": "asctb_pancreas",
+}
 
 
 def _looks_like_mouse_symbols(var_names: Sequence[str]) -> bool:
@@ -666,6 +680,24 @@ def _looks_like_mouse_symbols(var_names: Sequence[str]) -> bool:
     if n_title >= 50 and n_title > 2 * n_upper:
         return True
     return n_title >= 5 and (n_title / max(n_title + n_upper, 1)) >= 0.65
+
+
+def _looks_like_human_symbols(var_names: Sequence[str]) -> bool:
+    """Detect human-style ALL-CAPS HGNC symbols (or human-specific orthologs)."""
+    if not var_names:
+        return False
+    if len(_HUMAN_ORTHOLOG_SIGNATURES.intersection(var_names)) >= 2:
+        return True
+    n_title = 0
+    n_upper = 0
+    for g in var_names:
+        if _MOUSE_TITLE_RE.match(g):
+            n_title += 1
+        elif _HUMAN_UPPER_RE.match(g):
+            n_upper += 1
+    if n_upper >= 50 and n_upper > 2 * n_title:
+        return True
+    return n_upper >= 5 and (n_upper / max(n_title + n_upper, 1)) >= 0.65
 
 
 def _extract_marker_matrix_cp10k(
@@ -931,10 +963,11 @@ def annotate_cell_types(
         Annotated data, typically after :func:`pathvelo.pp.preprocess` and
         ``model.annotate()``. Modified in place.
     prior
-        Built-in prior pack name (``"broad_lineages"``, ``"pbmc"``, ``"immune"``,
-        ``"asctb_pancreas"``, ``"asctb_lung"``; see
-        :func:`pathvelo.pp.list_builtin_cell_type_priors`), path to a ``.json`` /
-        HuBMAP ASCT+B / ``.gmt`` file, or a Python mapping
+        Built-in prior pack name (human: ``"broad_lineages"``, ``"pbmc"``,
+        ``"immune"``, ``"asctb_pancreas"``, ``"asctb_lung"``; mouse:
+        ``"broad_lineages_mouse"``, ``"immune_mouse"``, ``"pancreas_mouse"``,
+        ``"brain_mouse"``; see :func:`pathvelo.pp.list_builtin_cell_type_priors`),
+        path to a ``.json`` / HuBMAP ASCT+B / ``.gmt`` file, or a Python mapping
         ``{cell_type: ['G1', 'G2']}`` or ``{cell_type: {'pos': [...], 'neg': [...]}}``.
     use_rep
         ``adata.obsm`` key used to denoise single-cell dropout and detect OOD clusters
@@ -1069,16 +1102,40 @@ def annotate_cell_types(
         case_sensitive=case_sensitive,
     )
 
-    if str(prior_meta.get("species", "")).lower() == "human" and _looks_like_mouse_symbols(
-        src_var_names
-    ):
-        prior_label = prior_meta.get("name") or prior_meta.get("title") or "selected prior"
+    prior_species = str(prior_meta.get("species", "")).lower()
+    prior_name = str(prior_meta.get("name", "")).lower()
+    prior_label = prior_meta.get("name") or prior_meta.get("title") or "selected prior"
+    if prior_species == "human" and _looks_like_mouse_symbols(src_var_names):
+        rec = _HUMAN_TO_MOUSE_PRIOR.get(prior_name)
+        hint = (
+            f"Pass prior={rec!r} (built-in MGI-verified mouse pack) or a custom mouse prior "
+            "for reliable mouse annotation."
+            if rec
+            else "Pass a built-in mouse pack ('broad_lineages_mouse', 'immune_mouse', "
+            "'pancreas_mouse', 'brain_mouse') or a custom mouse-matched dict/.json/.gmt."
+        )
         warnings.warn(
             f"Prior {prior_label!r} uses human HGNC gene symbols (species='human'), but "
             f"{source_desc} appears to use mouse-style gene symbols. Non-1:1 mouse orthologs "
             "(e.g. Ins1/Ins2 vs INS, H2-Aa/H2-Ab1 vs HLA-DR*, Fcgr4 vs FCGR3A, absent GNLY) "
-            "will be missed even with case_sensitive=False. Pass a mouse-matched dict, .json, "
-            "or .gmt marker prior for reliable mouse annotation.",
+            f"will be missed even with case_sensitive=False. {hint}",
+            UserWarning,
+            stacklevel=2,
+        )
+    elif prior_species == "mouse" and _looks_like_human_symbols(src_var_names):
+        rec = _MOUSE_TO_HUMAN_PRIOR.get(prior_name)
+        hint = (
+            f"Pass prior={rec!r} (built-in human pack) or a custom human prior "
+            "for reliable human annotation."
+            if rec
+            else "Pass a built-in human pack ('broad_lineages', 'pbmc', 'immune', "
+            "'asctb_pancreas', 'asctb_lung') or a custom human-matched dict/.json/.gmt."
+        )
+        warnings.warn(
+            f"Prior {prior_label!r} uses mouse MGI gene symbols (species='mouse'), but "
+            f"{source_desc} appears to use human-style ALL-CAPS gene symbols. Non-1:1 orthologs "
+            "(e.g. INS vs Ins1/Ins2, HLA-DR* vs H2-Aa/H2-Ab1, FCGR3A vs Fcgr4) "
+            f"will be missed even with case_sensitive=False. {hint}",
             UserWarning,
             stacklevel=2,
         )
