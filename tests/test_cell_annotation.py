@@ -688,3 +688,12 @@ def test_status_gating_specific_markers_dual_lineage_and_mouse_warning():
     ad_human.uns["log1p"] = {"base": None}
     with pytest.warns(UserWarning, match="human-style ALL-CAPS gene symbols.*'immune'"):
         pv.tl.annotate_cell_types(ad_human, "immune_mouse", use_rep=None, ambient_correction=False)
+
+    # Synthetic mouse fixture mixing mouse orthologs with uppercase placeholder names (G0..G20)
+    # must not trigger the human-symbol warning (and vice versa).
+    synth_mouse_vars = ["Ins1", "Ins2", "Slc2a2"] + [f"G{i}" for i in range(20)]
+    assert pv.tl._looks_like_mouse_symbols(synth_mouse_vars)
+    assert not pv.tl._looks_like_human_symbols(synth_mouse_vars)
+    synth_human_vars = ["INS", "HLA-DRA", "MS4A1"] + [f"Gene{i}" for i in range(20)]
+    assert pv.tl._looks_like_human_symbols(synth_human_vars)
+    assert not pv.tl._looks_like_mouse_symbols(synth_human_vars)

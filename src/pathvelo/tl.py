@@ -670,6 +670,8 @@ def _looks_like_mouse_symbols(var_names: Sequence[str]) -> bool:
         return False
     if len(_MOUSE_ORTHOLOG_SIGNATURES.intersection(var_names)) >= 2:
         return True
+    if len(_HUMAN_ORTHOLOG_SIGNATURES.intersection(var_names)) >= 2:
+        return False
     n_title = 0
     n_upper = 0
     for g in var_names:
@@ -688,6 +690,8 @@ def _looks_like_human_symbols(var_names: Sequence[str]) -> bool:
         return False
     if len(_HUMAN_ORTHOLOG_SIGNATURES.intersection(var_names)) >= 2:
         return True
+    if len(_MOUSE_ORTHOLOG_SIGNATURES.intersection(var_names)) >= 2:
+        return False
     n_title = 0
     n_upper = 0
     for g in var_names:
