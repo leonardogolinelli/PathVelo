@@ -15,6 +15,7 @@
 - [tutorials/pancreas_quickstart.ipynb](tutorials/pancreas_quickstart.ipynb): Executed end-to-end walkthrough on mouse pancreatic endocrinogenesis.
 - [tutorials/metabolic_labeling.ipynb](tutorials/metabolic_labeling.ipynb): Executed end-to-end walkthrough for `mode="labeling"` pulse-chase assays.
 - [tutorials/expression_programs.ipynb](tutorials/expression_programs.ipynb): Executed end-to-end walkthrough for `mode="static"` (PBMC 3k, no splicing layers) with `program_scatter`, `program_hist`, and `annotate_cell_types`.
+- [tutorials/atlas_integration_and_query_mapping.ipynb](tutorials/atlas_integration_and_query_mapping.ipynb): Executed multi-donor mouse pancreas walkthrough (Tabula Muris Senis, CC BY 4.0) covering `batch_key` integration, `pancreas_mouse` *de novo* annotation, frozen-reference cross-platform `map_query()` with 10% missing genes, and mixed Reactome + signed TF regulons (`regulons_from_dataframe`, `Convex1S-MAP`, repressor `Rest`).
 - [examples/pancreas.py](examples/pancreas.py): Headless CLI-style script on pancreas.
 - [examples/direction_of_time.py](examples/direction_of_time.py): Direction-of-time benchmark from random rate initialization on simulated trajectories.
 - [examples/gene_program_sensitivity.py](examples/gene_program_sensitivity.py): Multi-panel + `mask_shuffled` sensitivity comparison.

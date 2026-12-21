@@ -151,6 +151,7 @@ Interactive notebooks with rendered figures:
 - **Mouse pancreas quickstart (splicing):** [`tutorials/pancreas_quickstart.ipynb`](tutorials/pancreas_quickstart.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/leonardogolinelli/PathVelo/blob/main/tutorials/pancreas_quickstart.ipynb)
 - **Metabolic labeling (`mode="labeling"`):** [`tutorials/metabolic_labeling.ipynb`](tutorials/metabolic_labeling.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/leonardogolinelli/PathVelo/blob/main/tutorials/metabolic_labeling.ipynb)
 - **Static gene programs & marker annotation (PBMC 3k, `mode="static"`):** [`tutorials/expression_programs.ipynb`](tutorials/expression_programs.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/leonardogolinelli/PathVelo/blob/main/tutorials/expression_programs.ipynb)
+- **Multi-batch atlas integration, cross-platform query mapping, mouse annotation & signed TF regulons:** [`tutorials/atlas_integration_and_query_mapping.ipynb`](tutorials/atlas_integration_and_query_mapping.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/leonardogolinelli/PathVelo/blob/main/tutorials/atlas_integration_and_query_mapping.ipynb)
 
 Command-line interface and standalone scripts:
 
