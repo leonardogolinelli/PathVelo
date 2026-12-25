@@ -3,7 +3,7 @@
 [![CI](https://github.com/leonardogolinelli/PathVelo/actions/workflows/ci.yml/badge.svg)](https://github.com/leonardogolinelli/PathVelo/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/pathvelo.svg)](https://pypi.org/project/pathvelo/)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/leonardogolinelli/PathVelo/blob/main/tutorials/pancreas_quickstart.ipynb)
-[![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.25304640-blue.svg)](https://doi.org/10.5281/zenodo.25304640)
+[![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.25304639-blue.svg)](https://doi.org/10.5281/zenodo.25304639)
 
 RNA velocity resolved at the level of **gene programs**.
 
@@ -237,7 +237,7 @@ PathVelo builds on masked gene-program autoencoders from VEGA (Seninge et al., 2
 
 If you use PathVelo in your research, please cite the preprint:
 
-> Golinelli, L. (2026). *Mapping program-level transcriptional dynamics across development with PathVelo*. Zenodo. https://doi.org/10.5281/zenodo.25304640
+> Golinelli, L. (2026). *Mapping program-level transcriptional dynamics across development with PathVelo*. Zenodo. https://doi.org/10.5281/zenodo.25304639
 
 ```bibtex
 @misc{golinelli2026pathvelo,
@@ -246,8 +246,8 @@ If you use PathVelo in your research, please cite the preprint:
   year         = {2026},
   month        = dec,
   publisher    = {Zenodo},
-  doi          = {10.5281/zenodo.25304640},
-  url          = {https://doi.org/10.5281/zenodo.25304640}
+  doi          = {10.5281/zenodo.25304639},
+  url          = {https://doi.org/10.5281/zenodo.25304639}
 }
 ```
 

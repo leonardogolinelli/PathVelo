@@ -44,7 +44,7 @@ pathvelo = "pathvelo.cli:main"
 Homepage = "https://github.com/leonardogolinelli/PathVelo"
 Repository = "https://github.com/leonardogolinelli/PathVelo"
 Issues = "https://github.com/leonardogolinelli/PathVelo/issues"
-Preprint = "https://doi.org/10.5281/zenodo.25304640"
+Preprint = "https://doi.org/10.5281/zenodo.25304639"
 
 [tool.setuptools.dynamic]
 version = { attr = "pathvelo.__version__" }
